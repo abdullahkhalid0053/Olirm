@@ -5,8 +5,8 @@ const STATIC_ASSETS = [
   "./icon-512.png?v=9",
   "./favicon.png?v=9",
   "./favicon.svg?v=9",
-  "./audio-worklet.js?v=6",
   "./home-gate.js?v=1",
+  "./audio-worklet.js?v=6",
   "./app.js?v=44",
 ];
 
