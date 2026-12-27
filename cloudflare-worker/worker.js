@@ -2131,6 +2131,10 @@ const MODE_DEFAULT_VOICES = {
   tutor: "Zephyr",
   translator: "Aoede",
 };
+const FISH_VOICE_MODELS = {
+  Achernar: "98655a12fa944e26b274c535e5e03842", // Cute (E-girl) — default for FAST Guide
+};
+const FISH_TTS_MODEL = "s2.1-pro-free";
 const MODE_GREETINGS = {
   assistant: "Hey, I am Olirm, your FAST AI Guide. How can I help you?",
   tutor: "Hey, I am Olirm, your Past Papers Guide. Which subject or past paper would you like to practice?",
@@ -4476,11 +4480,16 @@ async function handleCreateSession(request, env) {
           "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
           encodeURIComponent(data.name);
 
+        const fishRefId = FISH_VOICE_MODELS[voice] || "";
+        const ttsProvider =
+          fishRefId && String(env.FISH_API_KEY || "").trim() && att.tx ? "fish" : "gemini";
+
         console.log(
           JSON.stringify({
             event: "session_created",
             model,
             voice,
+            ttsProvider,
             fastVad: att.fastVad,
             noThink: att.noThink,
             guest: guestMode,
@@ -4496,6 +4505,7 @@ async function handleCreateSession(request, env) {
           token: data.name,
           model,
           voice,
+          tts_provider: ttsProvider,
           mode: activeMode,
           low_latency: att.fastVad,
           no_think: att.noThink,
@@ -4511,6 +4521,94 @@ async function handleCreateSession(request, env) {
 
   console.error(JSON.stringify({ event: "session_failed", error: lastErr }));
   return jsonResponse({ ok: false, error: lastErr }, 502);
+}
+
+async function handleFishTts(request, env) {
+  const guestMode = isGuestRequest(request) && !extractBearerToken(request);
+  const auth = guestMode ? null : await requireAuth(request, env);
+  if (!auth && !guestMode) {
+    return jsonResponse({ ok: false, error: "Please log in to use Olirm." }, 401);
+  }
+  const ipHash = await getClientIpHash(request);
+  if (guestMode) {
+    const rlGuest = enforceGuestIpRateLimit(
+      "guest:tts:10m:" + ipHash,
+      60,
+      10 * 60 * 1000
+    );
+    if (!rlGuest.allowed) {
+      return jsonResponse(
+        { ok: false, guest_rate_limited: true, error: "Guest voice limit reached. Try again shortly." },
+        429,
+        { "Retry-After": String(rlGuest.retryAfterSec) }
+      );
+    }
+  } else {
+    const [rlUser, rlIp] = await Promise.all([
+      enforceRateLimit(env, "rl:tts:u:" + auth.user.id, 180, 10 * 60 * 1000),
+      enforceRateLimit(env, "rl:tts:ip:" + ipHash, 240, 10 * 60 * 1000),
+    ]);
+    if (!rlUser.allowed) return rateLimitResponse(rlUser.retryAfterSec);
+    if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+  }
+
+  const fishKey = String(env.FISH_API_KEY || "").trim();
+  if (!fishKey) {
+    return jsonResponse({ ok: false, error: "Voice synthesis unavailable." }, 503);
+  }
+
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const text = String(body.text || "").trim();
+  if (!text || text.length > 1200) {
+    return jsonResponse({ ok: false, error: "Invalid text length." }, 400);
+  }
+  const voice = String(body.voice || "Achernar").trim();
+  const referenceId = FISH_VOICE_MODELS[voice] || "";
+  if (!referenceId) {
+    return jsonResponse({ ok: false, error: "Unsupported voice." }, 400);
+  }
+
+  try {
+    const upstream = await fetch("https://api.fish.audio/v1/tts", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + fishKey,
+        "Content-Type": "application/json",
+        model: FISH_TTS_MODEL,
+      },
+      body: JSON.stringify({
+        text,
+        reference_id: referenceId,
+        format: "pcm",
+        sample_rate: 24000,
+        latency: "balanced",
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!upstream.ok || !upstream.body) {
+      console.warn(
+        JSON.stringify({ event: "fish_tts_failed", status: upstream.status, voice })
+      );
+      return jsonResponse({ ok: false, error: "Voice synthesis failed." }, 502);
+    }
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/pcm;rate=24000",
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: "fish_tts_error",
+        voice,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return jsonResponse({ ok: false, error: "Voice synthesis failed." }, 502);
+  }
 }
 
 async function handleToolCall(request, env) {
@@ -5406,6 +5504,8 @@ export default {
         resp = await handleUpdatePreferences(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/session") {
         resp = await handleCreateSession(request, env);
+      } else if (request.method === "POST" && url.pathname === "/api/tts/fish") {
+        resp = await handleFishTts(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/tool") {
         resp = await handleToolCall(request, env);
       } else {

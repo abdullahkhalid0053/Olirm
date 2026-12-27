@@ -2339,7 +2339,7 @@
 
     function checkSpeakingDone() {
       if (!callLive || voiceState !== "speaking") return;
-      if (!isAgentPlaying() && (serverTurnDone || activeTransport === "ws")) {
+      if (!isAgentPlaying() && !isFishBusy() && (serverTurnDone || activeTransport === "ws")) {
         serverTurnDone = false;
         userSpokeSinceTurn = false;
         setVoiceState(isMuted ? "muted" : "listening");
@@ -2410,6 +2410,17 @@
     let bargeInAwaitingServerInterrupt = false;
     let bargeInIgnoreUntil = 0;
     let cancelledToolCallIds = new Set();
+    let activeTtsProvider = "gemini";
+    let activeSessionVoice = "";
+    let fishTurnGen = 0;
+    let fishPendingText = "";
+    let fishSpeakQueue = [];
+    let fishDraining = false;
+    let fishActiveAborts = new Set();
+    let fishFallbackPcm = [];
+    let fishSucceededThisTurn = false;
+    let fishFailedThisTurn = false;
+    let fishHasTurnStarted = false;
     const playbackAudioEl = document.getElementById("nuvosPlaybackAudio");
     let silentGain = null;
     let torchTrack = null;
@@ -2616,7 +2627,173 @@
       try { ws.send(JSON.stringify(payload)); } catch (_) {}
     }
 
+    function isFishTtsActive() {
+      return activeTransport === "edge" && activeTtsProvider === "fish" && Boolean(activeEdgeUrl);
+    }
+
+    function isFishBusy() {
+      return isFishTtsActive() && (fishDraining || fishSpeakQueue.length > 0);
+    }
+
+    function cancelFishTts() {
+      fishTurnGen++;
+      for (const ac of fishActiveAborts) {
+        try { ac.abort(); } catch (_) {}
+      }
+      fishActiveAborts.clear();
+      fishPendingText = "";
+      fishSpeakQueue = [];
+      fishDraining = false;
+      fishFallbackPcm = [];
+      fishSucceededThisTurn = false;
+      fishFailedThisTurn = false;
+      fishHasTurnStarted = false;
+    }
+
+    function sanitizeFishText(raw) {
+      return String(raw || "")
+        .replace(/[*_`#]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    function flushFishFallbackAudio() {
+      if (!fishFallbackPcm.length) return;
+      const chunks = fishFallbackPcm;
+      fishFallbackPcm = [];
+      for (let i = 0; i < chunks.length; i++) {
+        playPcm24kChunk(chunks[i]);
+      }
+    }
+
+    function enqueueFishTranscription(delta, flushAll) {
+      if (delta) fishPendingText += delta;
+      while (fishPendingText.length > 0) {
+        const m = fishPendingText.match(/^([\s\S]*?[.!?۔؟\n]+)(?:\s+|$)/);
+        if (m) {
+          const cleaned = sanitizeFishText(m[1]);
+          if (cleaned.length >= 14 || flushAll) {
+            if (cleaned) fishSpeakQueue.push(cleaned);
+            fishPendingText = fishPendingText.slice(m[0].length);
+            continue;
+          }
+          break;
+        }
+        if (fishPendingText.length >= 160) {
+          const slice = fishPendingText.slice(0, 160);
+          let cut = slice.lastIndexOf(",");
+          if (cut < 40) cut = slice.lastIndexOf(" ");
+          if (cut < 40) cut = 160;
+          const cleaned = sanitizeFishText(fishPendingText.slice(0, cut));
+          if (cleaned) fishSpeakQueue.push(cleaned);
+          fishPendingText = fishPendingText.slice(cut).trimStart();
+          continue;
+        }
+        break;
+      }
+      if (flushAll && fishPendingText.trim()) {
+        const cleaned = sanitizeFishText(fishPendingText);
+        fishPendingText = "";
+        if (cleaned) fishSpeakQueue.push(cleaned);
+      }
+      if (fishSpeakQueue.length > 0) {
+        drainFishSpeakQueue();
+      }
+    }
+
+    async function drainFishSpeakQueue() {
+      if (fishDraining) return;
+      fishDraining = true;
+      const myGen = fishTurnGen;
+      try {
+        while (
+          fishSpeakQueue.length > 0 &&
+          callLive &&
+          myGen === fishTurnGen &&
+          !bargeInAwaitingServerInterrupt
+        ) {
+          const sentence = fishSpeakQueue.shift();
+          if (!sentence) continue;
+          const ac = window.AbortController ? new AbortController() : null;
+          if (ac) fishActiveAborts.add(ac);
+          try {
+            const resp = await fetch(`${activeEdgeUrl}/api/tts/fish`, {
+              method: "POST",
+              credentials: guestMode ? "omit" : "include",
+              headers: buildApiHeaders(true, guestMode ? "" : authToken),
+              body: JSON.stringify({
+                text: sentence,
+                voice: activeSessionVoice || selectedVoice,
+              }),
+              signal: ac ? ac.signal : undefined,
+            });
+            if (!resp.ok || !resp.body) {
+              throw new Error("Fish TTS HTTP " + resp.status);
+            }
+            const reader = resp.body.getReader();
+            let carry = null;
+            while (myGen === fishTurnGen && callLive && !bargeInAwaitingServerInterrupt) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!value || !value.byteLength) continue;
+              let merged;
+              if (carry && carry.byteLength) {
+                merged = new Uint8Array(carry.byteLength + value.byteLength);
+                merged.set(carry, 0);
+                merged.set(value, carry.byteLength);
+                carry = null;
+              } else {
+                merged = value;
+              }
+              const evenLen = merged.byteLength & ~1;
+              if (merged.byteLength > evenLen) {
+                carry = merged.slice(evenLen);
+              }
+              if (evenLen >= 2) {
+                if (!fishSucceededThisTurn) {
+                  fishSucceededThisTurn = true;
+                  fishFallbackPcm = [];
+                }
+                const ab = merged.slice(0, evenLen).buffer;
+                playPcm24kChunk(ab);
+              }
+            }
+            if (myGen !== fishTurnGen || !callLive || bargeInAwaitingServerInterrupt) {
+              try { reader.cancel(); } catch (_) {}
+              break;
+            }
+          } catch (err) {
+            if ((err && err.name === "AbortError") || myGen !== fishTurnGen) {
+              break;
+            }
+            fishFailedThisTurn = true;
+            fishSpeakQueue = [];
+            if (!fishSucceededThisTurn) {
+              flushFishFallbackAudio();
+            }
+            break;
+          } finally {
+            if (ac) fishActiveAborts.delete(ac);
+          }
+        }
+      } finally {
+        if (myGen === fishTurnGen) {
+          fishDraining = false;
+          if (serverTurnDone && fishSpeakQueue.length === 0) {
+            if (!fishSucceededThisTurn && fishFallbackPcm.length > 0) {
+              flushFishFallbackAudio();
+            }
+            if (playbackWorkletNode) {
+              try { playbackWorkletNode.port.postMessage({ type: "turnEnd" }); } catch (_) {}
+            }
+            checkSpeakingDone();
+          }
+        }
+      }
+    }
+
     function clearPlayback(immediate = false, preserveSpeech = false) {
+      cancelFishTts();
       if (playbackWorkletNode) {
         try { playbackWorkletNode.port.postMessage({ type: "clear" }); } catch (_) {}
       }
@@ -3410,6 +3587,8 @@
           if (!sData.ok || !sData.ws_url) throw new Error(sData.error || "Reconnect failed");
           if (typeof sData.memory_count === "number") knownMemoryCount = sData.memory_count;
           if (sData.location) Object.assign(cachedLocation, sData.location);
+          activeTtsProvider = sData.tts_provider === "fish" ? "fish" : "gemini";
+          activeSessionVoice = sData.voice || selectedVoice;
           openVoiceWebSocket(sData.ws_url, sData.model || "", gen, true);
         } catch (_) {
           isReconnecting = false;
@@ -3524,17 +3703,35 @@
               clearPlayback(true, Date.now() - lastUserSpeechAt < 1000);
               setVoiceState(isMuted ? "muted" : "listening");
             }
+            if (sc.outputTranscription || sc.modelTurn) {
+              if (!fishHasTurnStarted) {
+                fishHasTurnStarted = true;
+                fishSucceededThisTurn = false;
+                fishFailedThisTurn = false;
+                fishFallbackPcm = [];
+                fishPendingText = "";
+              }
+            }
             if (sc.inputTranscription && sc.inputTranscription.text) {
               turnUserTranscript += sc.inputTranscription.text;
               noteUserSpeech();
             }
             if (sc.outputTranscription && sc.outputTranscription.text) {
               turnAssistantTranscript += sc.outputTranscription.text;
+              if (isFishTtsActive() && !bargeInAwaitingServerInterrupt && !fishFailedThisTurn) {
+                enqueueFishTranscription(sc.outputTranscription.text, false);
+              }
             }
             const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
             for (const p of parts) {
               if (p.inlineData && p.inlineData.data) {
-                playPcm24kChunk(base64ToArrayBuffer(p.inlineData.data));
+                if (isFishTtsActive() && !fishFailedThisTurn) {
+                  if (!fishSucceededThisTurn && fishFallbackPcm.length < 600) {
+                    fishFallbackPcm.push(base64ToArrayBuffer(p.inlineData.data));
+                  }
+                } else {
+                  playPcm24kChunk(base64ToArrayBuffer(p.inlineData.data));
+                }
               }
             }
             if (sc.turnComplete) {
@@ -3543,10 +3740,26 @@
                 bargeInIgnoreUntil = 0;
               }
               serverTurnDone = true;
-              if (playbackWorkletNode) {
-                try { playbackWorkletNode.port.postMessage({ type: "turnEnd" }); } catch (_) {}
+              if (isFishTtsActive()) {
+                if (!fishFailedThisTurn) {
+                  enqueueFishTranscription("", true);
+                }
+                if (!fishDraining && fishSpeakQueue.length === 0) {
+                  if (!fishSucceededThisTurn && fishFallbackPcm.length > 0) {
+                    flushFishFallbackAudio();
+                  }
+                  if (playbackWorkletNode) {
+                    try { playbackWorkletNode.port.postMessage({ type: "turnEnd" }); } catch (_) {}
+                  }
+                  checkSpeakingDone();
+                }
+              } else {
+                if (playbackWorkletNode) {
+                  try { playbackWorkletNode.port.postMessage({ type: "turnEnd" }); } catch (_) {}
+                }
+                checkSpeakingDone();
               }
-              checkSpeakingDone();
+              fishHasTurnStarted = false;
               flushTurnMemoryExtraction();
             }
           }
@@ -3748,6 +3961,8 @@
           if (!sData.ok || !sData.ws_url) throw new Error(sData.error || "Unable to initialize voice session");
           wsUrl = sData.ws_url;
           edgeModel = sData.model || "";
+          activeTtsProvider = sData.tts_provider === "fish" ? "fish" : "gemini";
+          activeSessionVoice = sData.voice || selectedVoice;
           if (typeof sData.memory_count === "number") knownMemoryCount = sData.memory_count;
           if (sData.location) Object.assign(cachedLocation, sData.location);
         } else {
@@ -3797,6 +4012,8 @@
       bargeInAwaitingServerInterrupt = false;
       bargeInIgnoreUntil = 0;
       cancelledToolCallIds.clear();
+      activeTtsProvider = "gemini";
+      activeSessionVoice = "";
       flushTurnMemoryExtraction();
       activeConversationId = "";
       if (activeSessionAbort) {
