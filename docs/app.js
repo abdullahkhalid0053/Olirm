@@ -643,12 +643,12 @@
         const lockPill = document.getElementById("ownerVoiceLockPill");
         if (lockPill) lockPill.classList.toggle("hidden", ownerUnlocked);
         const ownerTag = document.getElementById("ownerVoiceTag");
-        if (ownerTag) ownerTag.textContent = ownerUnlocked ? "Owner Only" : "Locked";
+        if (ownerTag) ownerTag.textContent = ownerUnlocked ? "Exclusive" : "Coming soon";
         const ownerSub = document.getElementById("ownerVoiceSub");
         if (ownerSub) {
           ownerSub.textContent = ownerUnlocked
-            ? "Exclusive playful custom voice \u2014 unlocked for your account"
-            : "Private exclusive voice \u2014 owner access only";
+            ? "Playful custom voice \u2014 ready to use"
+            : "Coming soon";
         }
         voicePicker.querySelectorAll("[data-voice-choice]").forEach((btn) => {
           const val = btn.getAttribute("data-voice-choice");
@@ -2210,9 +2210,9 @@
         if (OWNER_ONLY_VOICE_LIST.indexOf(v) !== -1 && !canUseOwnerVoice()) {
           if (!callLive && statusText) {
             const prev = statusText.textContent;
-            statusText.textContent = "This voice is locked (owner only).";
+            statusText.textContent = "E-girl voice is coming soon.";
             setTimeout(() => {
-              if (!callLive && statusText.textContent === "This voice is locked (owner only).") {
+              if (!callLive && statusText.textContent === "E-girl voice is coming soon.") {
                 statusText.textContent = prev || "Tap Start Call to talk";
               }
             }, 2200);

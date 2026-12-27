@@ -2212,7 +2212,7 @@ async function handleUpdatePreferences(request, env) {
     OWNER_ONLY_VOICES.has(body.voice_style) &&
     !isOwnerVoiceAllowed(auth.user, env)
   ) {
-    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
+    return jsonResponse({ ok: false, error: "Coming soon." }, 403);
   }
 
   const current = await loadUserPreferences(env, auth.user.id, auth.user);
@@ -4421,7 +4421,7 @@ async function handleCreateSession(request, env) {
       severity: "warning",
       details: "Blocked locked voice request on /api/session",
     });
-    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
+    return jsonResponse({ ok: false, error: "Coming soon." }, 403);
   }
   const requestedMode = String(body.mode || "assistant").trim().toLowerCase();
   const activeMode = ALLOWED_MODES.has(requestedMode) ? requestedMode : "assistant";
@@ -4589,7 +4589,7 @@ async function handleFishTts(request, env) {
       severity: "warning",
       details: "Blocked locked voice request on /api/tts/fish",
     });
-    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
+    return jsonResponse({ ok: false, error: "Coming soon." }, 403);
   }
   const ipHash = await getClientIpHash(request);
   const [rlUser, rlIp] = await Promise.all([
