@@ -1796,7 +1796,8 @@
     .icon-rail {
       position: fixed;
       top: 50%;
-      left: 16px;
+      left: auto;
+      right: 18px;
       transform: translateY(-50%);
       width: auto;
       height: auto;
@@ -1854,7 +1855,7 @@
     /* Floating Cream Pill Top Bar */
     .top-bar {
       width: 100%;
-      max-width: min(640px, calc(100vw - 160px));
+      max-width: min(760px, calc(100vw - 160px));
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1924,7 +1925,8 @@
     .side-drawer {
       top: 16px;
       bottom: 16px;
-      left: 84px;
+      left: auto;
+      right: 86px;
       height: auto;
       width: min(336px, calc(100vw - 102px));
       border-radius: 28px;
@@ -2700,7 +2702,8 @@
     /* Separate Floating Paper AI Chat & Voice Window */
     .paper-ai-box {
       position: fixed;
-      right: 22px;
+      left: 22px;
+      right: auto;
       top: 78px;
       bottom: 22px;
       width: min(440px, calc(100vw - 448px));
@@ -3031,6 +3034,7 @@
       }
       .icon-rail {
         left: 50%;
+        right: auto;
         top: auto;
         bottom: calc(12px + env(safe-area-inset-bottom, 0px));
         transform: translateX(-50%);
@@ -3814,31 +3818,36 @@
     .top-cmdk-btn {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 5px 10px;
+      justify-content: flex-start;
+      gap: 8px;
+      min-width: 210px;
+      padding: 6px 16px;
       border-radius: 999px;
       border: 1.5px solid rgba(22, 20, 18, 0.14);
       background: var(--jelly-glass);
-      color: #161412;
+      color: rgba(22, 20, 18, 0.72);
       font-family: "Plus Jakarta Sans", sans-serif;
-      font-size: 0.74rem;
-      font-weight: 700;
+      font-size: 0.78rem;
+      font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
       box-shadow: var(--jelly-shadow-sm);
-      transition: transform 0.16s ease, border-color 0.16s ease;
+      transition: transform 0.16s ease, border-color 0.16s ease, color 0.16s ease;
     }
     .top-cmdk-btn:hover {
       border-color: #1a4ed8;
+      color: #161412;
       transform: translateY(-1px);
     }
-    .top-cmdk-kbd {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.68rem;
-      padding: 1px 5px;
-      border-radius: 5px;
-      background: rgba(22, 20, 18, 0.08);
-      color: rgba(22, 20, 18, 0.72);
+    .top-cmdk-icon {
+      flex-shrink: 0;
+      opacity: 0.7;
+    }
+    @media (max-width: 860px) {
+      .top-cmdk-btn {
+        min-width: 140px;
+        padding: 6px 12px;
+      }
     }
     .drawer-head-actions {
       display: inline-flex;
@@ -4127,6 +4136,38 @@
       padding: 12px 14px;
       border-bottom: 1px solid rgba(22, 20, 18, 0.08);
     }
+    .cmdk-search-icon {
+      flex-shrink: 0;
+      color: rgba(22, 20, 18, 0.48);
+    }
+    .cmdk-crumb {
+      padding: 7px 14px;
+      border-bottom: 1px solid rgba(22, 20, 18, 0.07);
+      background: rgba(26, 78, 216, 0.04);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .cmdk-back-btn {
+      border: 1px solid rgba(22, 20, 18, 0.14);
+      background: #ffffff;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: #161412;
+      cursor: pointer;
+    }
+    .cmdk-back-btn:hover {
+      border-color: #1a4ed8;
+      color: #1a4ed8;
+    }
+    .cmdk-crumb-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #1a4ed8;
+    }
     .cmdk-input {
       flex: 1;
       border: none;
@@ -4164,6 +4205,66 @@
     .cmdk-item.is-selected {
       background: rgba(26, 78, 216, 0.12);
       color: #1e3a8a;
+    }
+    .cmdk-item-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+    .cmdk-item-badge {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.78rem;
+      font-weight: 700;
+      background: rgba(26, 78, 216, 0.10);
+      color: #1a4ed8;
+      flex-shrink: 0;
+    }
+    .cmdk-item-text {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .cmdk-item-title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cmdk-item-sub {
+      font-size: 0.72rem;
+      font-weight: 500;
+      color: rgba(22, 20, 18, 0.56);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cmdk-item-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .cmdk-active-pill {
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.14);
+      color: #047857;
+    }
+    .cmdk-chevron {
+      font-size: 0.9rem;
+      color: rgba(22, 20, 18, 0.42);
+      font-weight: 700;
     }
     .cmdk-item-group {
       font-size: 0.69rem;
@@ -4266,9 +4367,10 @@
         z-index: 300;
       }
       .icon-rail [data-tooltip]::after {
-        left: calc(100% + 10px);
+        left: auto;
+        right: calc(100% + 10px);
         bottom: 50%;
-        transform: translateY(50%) translateX(-3px);
+        transform: translateY(50%) translateX(3px);
       }
       [data-tooltip]:hover::after,
       [data-tooltip]:focus-visible::after {
@@ -4586,9 +4688,12 @@
         Olirm
       </span>
       <div class="top-pills">
-        <button type="button" class="top-cmdk-btn" id="topCmdPaletteBtn" data-tooltip="Quick jump (Ctrl+K)" aria-label="Open command palette">
-          <span>Search</span>
-          <span class="top-cmdk-kbd">Ctrl+K</span>
+        <button type="button" class="top-cmdk-btn" id="topCmdPaletteBtn" data-tooltip="Search voices, models, chats &amp; papers" aria-label="Search Olirm">
+          <svg class="top-cmdk-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7.5"/>
+            <line x1="20" y1="20" x2="16.4" y2="16.4"/>
+          </svg>
+          <span>Search Olirm...</span>
         </button>
         <span class="top-mode-chip" id="topModeChip">FAST Guide</span>
         <button type="button" class="guest-badge hidden" id="guestBadgePill" title="Guest session (stored locally)" aria-label="Guest mode details">Guest</button>
@@ -5104,18 +5209,25 @@
       </div>
     </div>
 
-    <!-- Command Palette (Ctrl+K / Cmd+K) -->
+    <!-- Search Menu Modal -->
     <div class="cmdk-backdrop hidden" id="cmdPaletteBackdrop"></div>
-    <div class="cmdk-modal hidden" id="cmdPaletteModal" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="cmdk-modal hidden" id="cmdPaletteModal" role="dialog" aria-modal="true" aria-label="Search Olirm">
       <div class="cmdk-input-wrap">
-        <span aria-hidden="true">&#8984;</span>
-        <input class="cmdk-input" id="cmdPaletteInput" type="text" placeholder="Jump to Past Papers, themes, voices, modes, or chats..." autocomplete="off" />
-        <button class="drawer-close-btn" id="cmdPaletteCloseBtn" type="button" aria-label="Close command palette">&times;</button>
+        <svg class="cmdk-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7.5"/>
+          <line x1="20" y1="20" x2="16.4" y2="16.4"/>
+        </svg>
+        <input class="cmdk-input" id="cmdPaletteInput" type="text" placeholder="Search voices, models, chats, history, or past papers..." autocomplete="off" />
+        <button class="drawer-close-btn" id="cmdPaletteCloseBtn" type="button" aria-label="Close search menu">&times;</button>
+      </div>
+      <div class="cmdk-crumb hidden" id="cmdPaletteCrumb">
+        <button type="button" class="cmdk-back-btn" id="cmdPaletteBackBtn">&larr; All Options</button>
+        <span class="cmdk-crumb-title" id="cmdPaletteCrumbTitle"></span>
       </div>
       <div class="cmdk-list" id="cmdPaletteList" role="listbox"></div>
       <div class="cmdk-foot">
-        <span>&uarr;/&darr; navigate &middot; Enter select</span>
-        <span>Esc to close</span>
+        <span>&uarr;/&darr; navigate &middot; Enter open &middot; Backspace back</span>
+        <span>Esc close</span>
       </div>
     </div>
 
@@ -5133,6 +5245,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=44" defer></script>
+  <script src="./app.js?v=45" defer></script>
 </body>
 </html>
