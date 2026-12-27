@@ -7839,35 +7839,36 @@
     }
 
     // ===== Admin 2FA Setup & Verification Screen =====
-    const admin2faSection = document.getElementById("admin2faSection");
-    const admin2faBadge = document.getElementById("admin2faBadge");
-    const admin2faRefreshBtn = document.getElementById("admin2faRefreshBtn");
-    const admin2faMsg = document.getElementById("admin2faMsg");
-    const admin2faEnrollWrap = document.getElementById("admin2faEnrollWrap");
-    const admin2faSetupBtn = document.getElementById("admin2faSetupBtn");
-    const admin2faSetupBox = document.getElementById("admin2faSetupBox");
-    const admin2faQrCanvas = document.getElementById("admin2faQrCanvas");
-    const admin2faSecretText = document.getElementById("admin2faSecretText");
-    const admin2faCopySecretBtn = document.getElementById("admin2faCopySecretBtn");
-    const admin2faCopyUriBtn = document.getElementById("admin2faCopyUriBtn");
-    const admin2faEnableCode = document.getElementById("admin2faEnableCode");
-    const admin2faEnableBtn = document.getElementById("admin2faEnableBtn");
-    const admin2faRecoveryBox = document.getElementById("admin2faRecoveryBox");
-    const admin2faRecoveryList = document.getElementById("admin2faRecoveryList");
-    const admin2faCopyCodesBtn = document.getElementById("admin2faCopyCodesBtn");
-    const admin2faDownloadCodesBtn = document.getElementById("admin2faDownloadCodesBtn");
-    const admin2faDoneCodesBtn = document.getElementById("admin2faDoneCodesBtn");
-    const admin2faVerifyBox = document.getElementById("admin2faVerifyBox");
-    const admin2faVerifyCode = document.getElementById("admin2faVerifyCode");
-    const admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
-    const admin2faEnabledBox = document.getElementById("admin2faEnabledBox");
-    const admin2faRcCount = document.getElementById("admin2faRcCount");
-    const admin2faDisableCode = document.getElementById("admin2faDisableCode");
-    const admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
+    // Declared with var so hoisted references never hit TDZ when runAuthGate() runs earlier in this file.
+    var admin2faSection = document.getElementById("admin2faSection");
+    var admin2faBadge = document.getElementById("admin2faBadge");
+    var admin2faRefreshBtn = document.getElementById("admin2faRefreshBtn");
+    var admin2faMsg = document.getElementById("admin2faMsg");
+    var admin2faEnrollWrap = document.getElementById("admin2faEnrollWrap");
+    var admin2faSetupBtn = document.getElementById("admin2faSetupBtn");
+    var admin2faSetupBox = document.getElementById("admin2faSetupBox");
+    var admin2faQrCanvas = document.getElementById("admin2faQrCanvas");
+    var admin2faSecretText = document.getElementById("admin2faSecretText");
+    var admin2faCopySecretBtn = document.getElementById("admin2faCopySecretBtn");
+    var admin2faCopyUriBtn = document.getElementById("admin2faCopyUriBtn");
+    var admin2faEnableCode = document.getElementById("admin2faEnableCode");
+    var admin2faEnableBtn = document.getElementById("admin2faEnableBtn");
+    var admin2faRecoveryBox = document.getElementById("admin2faRecoveryBox");
+    var admin2faRecoveryList = document.getElementById("admin2faRecoveryList");
+    var admin2faCopyCodesBtn = document.getElementById("admin2faCopyCodesBtn");
+    var admin2faDownloadCodesBtn = document.getElementById("admin2faDownloadCodesBtn");
+    var admin2faDoneCodesBtn = document.getElementById("admin2faDoneCodesBtn");
+    var admin2faVerifyBox = document.getElementById("admin2faVerifyBox");
+    var admin2faVerifyCode = document.getElementById("admin2faVerifyCode");
+    var admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
+    var admin2faEnabledBox = document.getElementById("admin2faEnabledBox");
+    var admin2faRcCount = document.getElementById("admin2faRcCount");
+    var admin2faDisableCode = document.getElementById("admin2faDisableCode");
+    var admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
 
-    let admin2faPendingSecret = "";
-    let admin2faPendingUri = "";
-    let admin2faRecoveryCodesMem = [];
+    var admin2faPendingSecret = "";
+    var admin2faPendingUri = "";
+    var admin2faRecoveryCodesMem = [];
 
     function resetAdmin2faTempMemory() {
       admin2faPendingSecret = "";
@@ -7893,14 +7894,16 @@
     }
 
     function syncAdmin2faVisibility() {
-      if (!admin2faSection) return;
-      const show = !guestMode && Boolean(currentUser && currentUser.is_admin === true);
-      admin2faSection.classList.toggle("hidden", !show);
+      var sec = admin2faSection || document.getElementById("admin2faSection");
+      if (!sec) return;
+      var show = !guestMode && Boolean(currentUser && currentUser.is_admin === true);
+      sec.classList.toggle("hidden", !show);
       if (!show) {
         resetAdmin2faTempMemory();
         showAdmin2faMsg("", "");
       }
     }
+    syncAdmin2faVisibility();
 
     function applyAdmin2faView(state) {
       [admin2faEnrollWrap, admin2faSetupBox, admin2faRecoveryBox, admin2faVerifyBox, admin2faEnabledBox].forEach((el) => {

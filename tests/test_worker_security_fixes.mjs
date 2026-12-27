@@ -1340,6 +1340,25 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     assert.equal(mat[tr + 3][tc + 3], 1);
     assert.equal(mat[tr + 1][tc + 1], 0);
   }
+
+  // Boot-order TDZ regression: runAuthGate() runs before admin2fa DOM bindings, so they must use var (never const/let)
+  const gatePos = appSrc.indexOf("runAuthGate();");
+  assert.ok(gatePos > 0, "Could not locate runAuthGate() call in docs/app.js");
+  const afterGate = appSrc.slice(gatePos);
+  assert.ok(!/\b(?:const|let)\s+admin2fa\w*/.test(afterGate), "admin2fa* variables declared after runAuthGate() must use var to prevent TDZ ReferenceError on boot");
+  const tdzCtx = vm.createContext({
+    guestMode: false,
+    currentUser: null,
+    Boolean,
+    document: { getElementById: () => ({ classList: { toggle() {} } }) },
+  });
+  const blockStart = appSrc.indexOf("var admin2faSection =");
+  const blockEnd = appSrc.indexOf("    syncAdmin2faVisibility();", blockStart);
+  assert.ok(blockStart > gatePos && blockEnd > blockStart, "Could not locate admin2fa hoisted block");
+  vm.runInContext(
+    "syncAdmin2faVisibility();\n" + appSrc.slice(blockStart, blockEnd),
+    tdzCtx
+  );
 }
 
 console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR).");
