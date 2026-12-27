@@ -615,10 +615,16 @@
     }
 
     function resetClientAccountState() {
+      const prevUserId = currentUser && currentUser.id ? String(currentUser.id).trim() : "";
       clearAuthSession();
       activeConversationId = "";
       viewingConversationId = "";
       viewingConversationData = null;
+      lastLoadedChats = [];
+      if (selectedChatIds && typeof selectedChatIds.clear === "function") selectedChatIds.clear();
+      if (selectedBookmarkKeys && typeof selectedBookmarkKeys.clear === "function") selectedBookmarkKeys.clear();
+      chatBulkMode = false;
+      bmBulkMode = false;
       currentUser = null;
       knownMemoryCount = 0;
       activeTheme = "light";
@@ -633,10 +639,16 @@
         localStorage.removeItem(THEME_STORAGE_KEY);
         localStorage.removeItem(VOICE_STORAGE_KEY);
         localStorage.removeItem(MODE_STORAGE_KEY);
+        localStorage.removeItem(DRAFTS_STORAGE_KEY);
+        if (prevUserId) {
+          localStorage.removeItem("olirm_prefs_" + prevUserId);
+          localStorage.removeItem("olirm_prefs_u_" + prevUserId);
+        }
       } catch (_) {}
       applyDesignTheme("light", false, true);
       refreshPickerChips();
       if (chatSearchInput) chatSearchInput.value = "";
+      if (chatThreadTitle) chatThreadTitle.textContent = "Conversation";
       if (chatListHost) {
         chatListHost.textContent = "";
         const empty = document.createElement("div");
@@ -645,6 +657,12 @@
         chatListHost.appendChild(empty);
       }
       if (chatBubblesHost) chatBubblesHost.textContent = "";
+      const activeDevicesHost = document.getElementById("activeDevicesList");
+      if (activeDevicesHost) activeDevicesHost.textContent = "";
+      if (typeof loginPasswordInput !== "undefined" && loginPasswordInput) loginPasswordInput.value = "";
+      if (typeof signupPasswordInput !== "undefined" && signupPasswordInput) signupPasswordInput.value = "";
+      if (typeof signupConfirmInput !== "undefined" && signupConfirmInput) signupConfirmInput.value = "";
+      if (typeof verifyEmailPwInput !== "undefined" && verifyEmailPwInput) verifyEmailPwInput.value = "";
       if (typeof resetPaperAiState === "function") resetPaperAiState();
       showChatListMode();
     }
@@ -4544,8 +4562,10 @@
 
     function expireClientCsrfCookies() {
       try {
+        document.cookie = "olirm_csrf=; Path=/; Max-Age=0; SameSite=Lax";
         document.cookie = "olirm_csrf=; Path=/; Max-Age=0; Secure; SameSite=Lax";
         document.cookie = "olirm_csrf=; Path=/; Max-Age=0; Secure; SameSite=None";
+        document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; SameSite=Lax";
         document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; Secure; SameSite=Lax";
         document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; Secure; SameSite=None";
       } catch (_) {}
