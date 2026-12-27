@@ -593,13 +593,12 @@
     }
 
     function syncUserPreferencesToServer() {
-      if (guestMode || !AUTH_REQUIRED || !authToken) return;
-      const tok = authToken;
+      if (guestMode || !AUTH_REQUIRED || !isAuthenticated) return;
       const edgeBase = authEdgeBase || getDefaultEdgeOrigin();
       fetchWithTimeout(`${edgeBase}/api/user/preferences`, {
         method: "POST",
         credentials: "include",
-        headers: buildApiHeaders(true, tok),
+        headers: buildApiHeaders(true),
         body: JSON.stringify({
           design_theme: activeTheme || "light",
           voice_style: selectedVoice || getVoiceForMode(selectedCallMode),
@@ -609,7 +608,7 @@
     }
 
     function resetClientAccountState() {
-      setStoredToken("");
+      clearAuthSession();
       activeConversationId = "";
       viewingConversationId = "";
       viewingConversationData = null;
@@ -872,12 +871,12 @@
               messages: Array.isArray(localConv.messages) ? localConv.messages : [],
             };
           } else {
-            if (!AUTH_REQUIRED || !authToken) return;
+            if (!AUTH_REQUIRED || !isAuthenticated) return;
             const edgeBase = await ensureAuthEdgeBase();
             if (!edgeBase) return;
             const resp = await fetchWithTimeout(`${edgeBase}/api/chats/messages?conversation_id=${encodeURIComponent(convId)}`, {
               credentials: "include",
-              headers: buildApiHeaders(false, authToken),
+              headers: buildApiHeaders(false),
               cache: "no-store",
             }, 5000);
             if (resp.status === 401) { handleExpiredSession(); return; }
@@ -1125,14 +1124,14 @@
         loadChatConversations(q);
         return;
       }
-      if (!AUTH_REQUIRED || !authToken) return;
+      if (!AUTH_REQUIRED || !isAuthenticated) return;
       try {
         const edgeBase = await ensureAuthEdgeBase();
         if (!edgeBase) return;
         const resp = await fetchWithTimeout(`${edgeBase}/api/chats/delete`, {
           method: "POST",
           credentials: "include",
-          headers: buildApiHeaders(true, authToken),
+          headers: buildApiHeaders(true),
           body: JSON.stringify({ conversation_id: convId }),
         }, 5000);
         if (resp.status === 401) { handleExpiredSession(); return; }
@@ -1181,7 +1180,7 @@
         renderChatRows(mapped);
         return;
       }
-      if (!AUTH_REQUIRED || !authToken) {
+      if (!AUTH_REQUIRED || !isAuthenticated) {
         renderChatEmpty("Sign in to view your personal conversation history.");
         return;
       }
@@ -1192,7 +1191,7 @@
         const qs = query ? `?q=${encodeURIComponent(query)}` : "";
         const resp = await fetchWithTimeout(`${edgeBase}/api/chats${qs}`, {
           credentials: "include",
-          headers: buildApiHeaders(false, authToken),
+          headers: buildApiHeaders(false),
           cache: "no-store",
         }, 5000);
         if (resp.status === 401) { handleExpiredSession(); return; }
@@ -1257,10 +1256,10 @@
       }
       try {
         const edgeBase = await ensureAuthEdgeBase();
-        if (!edgeBase || !authToken) return;
+        if (!edgeBase || !isAuthenticated) return;
         const resp = await fetchWithTimeout(`${edgeBase}/api/chats/messages?conversation_id=${encodeURIComponent(convId)}`, {
           credentials: "include",
-          headers: buildApiHeaders(false, authToken),
+          headers: buildApiHeaders(false),
           cache: "no-store",
         }, 5000);
         if (resp.status === 401) { handleExpiredSession(); return; }
@@ -1633,7 +1632,7 @@
     async function sendPaperAiQuestion(rawQuestion) {
       const question = String(rawQuestion || "").trim();
       if (!question || paperAiBusy) return;
-      if (AUTH_REQUIRED && !authToken && !guestMode) {
+      if (AUTH_REQUIRED && !isAuthenticated && !guestMode) {
         appendPaperAiBubble("assistant", "Please sign in or continue as guest to ask Olirm Paper AI.", true);
         return;
       }
@@ -1649,7 +1648,7 @@
         const resp = await fetchWithTimeout(`${edgeBase}/api/papers/ask`, {
           method: "POST",
           credentials: guestMode ? "omit" : "include",
-          headers: buildApiHeaders(true, guestMode ? "" : authToken),
+          headers: buildApiHeaders(true),
           body: JSON.stringify({
             conversation_id: paperAiConversationId,
             folder_name: paperAiContext.folderName,
@@ -2443,18 +2442,17 @@
         changePwSubmitBtn.disabled = true;
         try {
           const edgeBase = await ensureAuthEdgeBase();
-          if (!edgeBase || !authToken) return;
+          if (!edgeBase || !isAuthenticated) return;
           const resp = await fetch(`${edgeBase}/api/auth/change-password`, {
             method: "POST",
             credentials: "include",
-            headers: buildApiHeaders(true, authToken),
+            headers: buildApiHeaders(true),
             body: JSON.stringify({ current_password: curPw, new_password: newPw }),
           });
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok || !data.ok) {
             showAccountMsg(changePwMsg, data.error || "Unable to update password.", "err");
           } else {
-            if (data.token) setStoredToken(data.token);
             if (data.csrf_token) setStoredCsrf(data.csrf_token);
             if (curPwInput) curPwInput.value = "";
             if (newPwInput) newPwInput.value = "";
@@ -2982,7 +2980,7 @@
             const resp = await fetch(`${activeEdgeUrl}/api/tts/fish`, {
               method: "POST",
               credentials: guestMode ? "omit" : "include",
-              headers: buildApiHeaders(true, guestMode ? "" : authToken),
+              headers: buildApiHeaders(true),
               body: JSON.stringify({
                 text: sentence,
                 voice: activeSessionVoice || selectedVoice,
@@ -3384,12 +3382,12 @@
         if (res && res.conversation_id) activeConversationId = String(res.conversation_id);
         return;
       }
-      if (activeTransport !== "edge" || !activeEdgeUrl || !authToken) return;
+      if (activeTransport !== "edge" || !activeEdgeUrl || !isAuthenticated) return;
       try {
         fetch(`${activeEdgeUrl}/api/chats/messages`, {
           method: "POST",
           credentials: "include",
-          headers: buildApiHeaders(true, authToken),
+          headers: buildApiHeaders(true),
           body: JSON.stringify({
             conversation_id: activeConversationId || "",
             user_text: uTxt,
@@ -3414,12 +3412,12 @@
       turnAssistantTranscript = "";
       saveTurnToChatHistory(uTxt, aTxt);
       if (guestMode) return;
-      if (activeTransport !== "edge" || !activeEdgeUrl || !authToken || uTxt.length < 6) return;
+      if (activeTransport !== "edge" || !activeEdgeUrl || !isAuthenticated || uTxt.length < 6) return;
       try {
         fetch(`${activeEdgeUrl}/api/memory/extract`, {
           method: "POST",
           credentials: "include",
-          headers: buildApiHeaders(true, authToken),
+          headers: buildApiHeaders(true),
           body: JSON.stringify({ user_text: uTxt, assistant_text: aTxt }),
           keepalive: true,
         })
@@ -3489,7 +3487,7 @@
       const r = await fetch(`${sessionUrl}/api/tool`, {
         method: "POST",
         credentials: guestMode ? "omit" : "include",
-        headers: buildApiHeaders(true, guestMode ? "" : authToken),
+        headers: buildApiHeaders(true),
         body: JSON.stringify({ tool, args: args || {}, location: cachedLocation }),
       });
       if (r.status === 401 && AUTH_REQUIRED) {
@@ -3760,7 +3758,7 @@
       activeSessionAbort = window.AbortController ? new AbortController() : null;
       let sResp = null;
       let lastFetchErr = null;
-      const sessionHeaders = buildApiHeaders(true, guestMode ? "" : authToken);
+      const sessionHeaders = buildApiHeaders(true);
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const fetchOpts = {
@@ -4179,7 +4177,7 @@
         let edgeModel = "";
         let stream = null;
         if (activeTransport === "edge") {
-          if (AUTH_REQUIRED && !authToken && !guestMode) {
+          if (AUTH_REQUIRED && !isAuthenticated && !guestMode) {
             const m = await micPromise;
             if (m && !m.__micErr) stopStreamTracks(m);
             showAuthScreen("login", "Please log in to continue.", "info");
@@ -4375,9 +4373,14 @@
     interruptBtn.addEventListener("click", () => triggerLocalBargeIn(false));
 
     const AUTH_REQUIRED = Boolean(INITIAL_CFG.authRequired);
-    const TOKEN_STORAGE_KEY = "nuvos_auth_token";
+    const LEGACY_TOKEN_STORAGE_KEY = "nuvos_auth_token";
     const USER_STORAGE_KEY = "nuvos_auth_user";
-    const CSRF_STORAGE_KEY = "olirm_csrf_token";
+    const LEGACY_CSRF_STORAGE_KEY = "olirm_csrf_token";
+    // Purge any legacy bearer session token or persisted CSRF token from localStorage.
+    try {
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_CSRF_STORAGE_KEY);
+    } catch (_) {}
     const authShell = document.getElementById("authShell");
     const appShell = document.getElementById("appShell");
     const authChecking = document.getElementById("authChecking");
@@ -4385,6 +4388,13 @@
     const signupPane = document.getElementById("signupPane");
     const resetRequestPane = document.getElementById("resetRequestPane");
     const resetConfirmPane = document.getElementById("resetConfirmPane");
+    const verifyEmailPane = document.getElementById("verifyEmailPane");
+    const verifyEmailForm = document.getElementById("verifyEmailForm");
+    const verifyEmailPwInput = document.getElementById("verifyEmailPwInput");
+    const verifyEmailMessage = document.getElementById("verifyEmailMessage");
+    const verifyEmailSubmitBtn = document.getElementById("verifyEmailSubmitBtn");
+    const backToLoginFromVerifyLink = document.getElementById("backToLoginFromVerifyLink");
+    let pendingVerifyToken = "";
     const switchToSignupLink = document.getElementById("switchToSignupLink");
     const switchToLoginLink = document.getElementById("switchToLoginLink");
     const forgotPwLink = document.getElementById("forgotPwLink");
@@ -4411,54 +4421,85 @@
     const signupMessage = document.getElementById("signupMessage");
     const resetRequestMessage = document.getElementById("resetRequestMessage");
     const resetConfirmMessage = document.getElementById("resetConfirmMessage");
+    const verifyEmailResendRow = document.getElementById("verifyEmailResendRow");
+    const resendVerifyBtn = document.getElementById("resendVerifyBtn");
+    const loginTurnstileSlot = document.getElementById("loginTurnstileSlot");
+    const signupTurnstileSlot = document.getElementById("signupTurnstileSlot");
+    const resetTurnstileSlot = document.getElementById("resetTurnstileSlot");
     const logoutBtn = document.getElementById("logoutBtn");
     const googleLoginBtn = document.getElementById("googleLoginBtn");
     const googleSignupBtn = document.getElementById("googleSignupBtn");
     const appleLoginBtn = document.getElementById("appleLoginBtn");
     const appleSignupBtn = document.getElementById("appleSignupBtn");
 
-    let authToken = "";
-    try { authToken = localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (_) { authToken = ""; }
+    let isAuthenticated = false;
     let csrfToken = "";
-    try { csrfToken = localStorage.getItem(CSRF_STORAGE_KEY) || ""; } catch (_) { csrfToken = ""; }
+    let authSessionEpoch = 0;
     let pendingResetToken = "";
     let currentAuthPane = "login";
     let authEdgeBase = "";
-    let oauthProviders = { google: { enabled: false, client_id: "" }, apple: { enabled: false, client_id: "" } };
+    let oauthProviders = {
+      google: { enabled: false, client_id: "" },
+      apple: { enabled: false, client_id: "" },
+      turnstile: { enabled: false, site_key: "" },
+    };
+    const turnstileState = {
+      siteKey: "",
+      scriptPromise: null,
+      widgets: { login: null, signup: null, reset_request: null },
+      tokens: { login: "", signup: "", reset_request: "" },
+    };
+
+    function readCookieValue(name) {
+      try {
+        const prefix = name + "=";
+        const parts = String(document.cookie || "").split(";");
+        for (let i = 0; i < parts.length; i++) {
+          const item = parts[i].trim();
+          if (item.startsWith(prefix)) {
+            return decodeURIComponent(item.slice(prefix.length));
+          }
+        }
+      } catch (_) {}
+      return "";
+    }
+
+    function getEffectiveCsrfToken() {
+      return csrfToken || readCookieValue("olirm_csrf") || "";
+    }
 
     function setStoredCsrf(val) {
       csrfToken = String(val || "").trim();
-      try {
-        if (csrfToken) localStorage.setItem(CSRF_STORAGE_KEY, csrfToken);
-        else localStorage.removeItem(CSRF_STORAGE_KEY);
-      } catch (_) {}
     }
 
-    function buildApiHeaders(withJson = false, tokOverride = null) {
+    function buildApiHeaders(withJson = false) {
       const headers = {};
       if (withJson) headers["Content-Type"] = "application/json";
-      const tok = tokOverride === null ? authToken : tokOverride;
-      if (tok) {
-        headers["Authorization"] = "Bearer " + tok;
-        if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
-      } else if (guestMode) {
+      const csrf = guestMode ? "" : getEffectiveCsrfToken();
+      if (guestMode) {
         headers["X-Olirm-Guest"] = "1";
-      } else if (csrfToken) {
-        headers["X-CSRF-Token"] = csrfToken;
+      } else if (csrf) {
+        headers["X-CSRF-Token"] = csrf;
       }
       return headers;
     }
 
-    function setStoredToken(token) {
-      authToken = token || "";
+    function setAuthSession(user, csrf) {
+      isAuthenticated = true;
+      currentUser = user || null;
+      if (csrf) setStoredCsrf(csrf);
+      if (user) setStoredUser(user);
+    }
+
+    function clearAuthSession() {
+      authSessionEpoch += 1;
+      isAuthenticated = false;
+      currentUser = null;
+      csrfToken = "";
       try {
-        if (authToken) localStorage.setItem(TOKEN_STORAGE_KEY, authToken);
-        else {
-          localStorage.removeItem(TOKEN_STORAGE_KEY);
-          localStorage.removeItem(USER_STORAGE_KEY);
-          localStorage.removeItem(CSRF_STORAGE_KEY);
-          csrfToken = "";
-        }
+        localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_CSRF_STORAGE_KEY);
+        localStorage.removeItem(USER_STORAGE_KEY);
       } catch (_) {}
     }
 
@@ -4492,18 +4533,24 @@
     }
 
     function switchAuthPane(pane) {
-      const allowed = ["login", "signup", "reset_request", "reset_confirm"];
+      const allowed = ["login", "signup", "reset_request", "reset_confirm", "verify_email"];
       currentAuthPane = allowed.includes(pane) ? pane : "login";
       if (authChecking) authChecking.classList.add("hidden");
       if (loginPane) loginPane.classList.toggle("hidden", currentAuthPane !== "login");
       if (signupPane) signupPane.classList.toggle("hidden", currentAuthPane !== "signup");
       if (resetRequestPane) resetRequestPane.classList.toggle("hidden", currentAuthPane !== "reset_request");
       if (resetConfirmPane) resetConfirmPane.classList.toggle("hidden", currentAuthPane !== "reset_confirm");
+      if (verifyEmailPane) verifyEmailPane.classList.toggle("hidden", currentAuthPane !== "verify_email");
       if (currentAuthPane === "signup" && typeof setSignupStep === "function") setSignupStep(1);
+      if (verifyEmailResendRow && currentAuthPane !== "login") {
+        verifyEmailResendRow.classList.add("hidden");
+      }
       showAuthBanner(authMessage, "");
       showAuthBanner(signupMessage, "");
       showAuthBanner(resetRequestMessage, "");
       showAuthBanner(resetConfirmMessage, "");
+      showAuthBanner(verifyEmailMessage, "");
+      renderActiveTurnstileWidget();
     }
 
     function showAuthScreen(pane = "login", bannerMsg = "", bannerKind = "info") {
@@ -4519,6 +4566,8 @@
           ? resetRequestMessage
           : pane === "reset_confirm"
           ? resetConfirmMessage
+          : pane === "verify_email"
+          ? verifyEmailMessage
           : authMessage;
       if (bannerMsg) showAuthBanner(targetEl, bannerMsg, bannerKind);
     }
@@ -4560,22 +4609,25 @@
     }
 
     function performLogoutFlow(pane = "login", bannerMsg = "", bannerKind = "info", reason = "logout", apiPath = "") {
-      const tok = authToken;
+      const wasAuthenticated = isAuthenticated;
+      const savedCsrf = getEffectiveCsrfToken();
       setStoredGuestMode(false);
       if (typeof toggleAccountPopover === "function") toggleAccountPopover(false);
       // Immediately hide #appShell and reveal #authShell BEFORE resetting theme/state (zero flash)
       showAuthScreen(pane, bannerMsg, bannerKind);
       teardownAudioAndMic(reason);
       resetClientAccountState();
-      if (apiPath && tok) {
+      if (apiPath && wasAuthenticated) {
         ensureAuthEdgeBase()
           .then((edgeBase) => {
             if (!edgeBase) return;
+            const headers = {};
+            if (savedCsrf) headers["X-CSRF-Token"] = savedCsrf;
             fetchWithTimeout(`${edgeBase}${apiPath}`, {
               method: "POST",
               credentials: "include",
               keepalive: true,
-              headers: buildApiHeaders(false, tok),
+              headers,
             }, 4000).catch(() => {});
           })
           .catch(() => {});
@@ -4666,6 +4718,72 @@
       return "";
     }
 
+    function getTurnstileSlotForPane(pane) {
+      if (pane === "login") return loginTurnstileSlot;
+      if (pane === "signup") return signupTurnstileSlot;
+      if (pane === "reset_request") return resetTurnstileSlot;
+      return null;
+    }
+
+    function loadTurnstileScript() {
+      if (window.turnstile && typeof window.turnstile.render === "function") {
+        return Promise.resolve(true);
+      }
+      if (turnstileState.scriptPromise) return turnstileState.scriptPromise;
+      turnstileState.scriptPromise = new Promise((resolve) => {
+        const s = document.createElement("script");
+        s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        s.async = true;
+        s.defer = true;
+        s.onload = () => resolve(Boolean(window.turnstile));
+        s.onerror = () => {
+          turnstileState.scriptPromise = null;
+          resolve(false);
+        };
+        document.head.appendChild(s);
+      });
+      return turnstileState.scriptPromise;
+    }
+
+    async function renderActiveTurnstileWidget() {
+      const siteKey = turnstileState.siteKey;
+      const slots = [loginTurnstileSlot, signupTurnstileSlot, resetTurnstileSlot];
+      if (!siteKey) {
+        slots.forEach((el) => { if (el) el.classList.add("hidden"); });
+        return;
+      }
+      const pane = currentAuthPane;
+      const slot = getTurnstileSlotForPane(pane);
+      if (!slot) return;
+      slot.classList.remove("hidden");
+      const loaded = await loadTurnstileScript();
+      if (!loaded || !window.turnstile || currentAuthPane !== pane) return;
+      if (turnstileState.widgets[pane] !== null) return;
+      try {
+        turnstileState.widgets[pane] = window.turnstile.render(slot, {
+          sitekey: siteKey,
+          theme: "auto",
+          callback: (tok) => {
+            turnstileState.tokens[pane] = String(tok || "");
+          },
+          "expired-callback": () => {
+            turnstileState.tokens[pane] = "";
+          },
+          "error-callback": () => {
+            turnstileState.tokens[pane] = "";
+          },
+        });
+      } catch (_) {}
+    }
+
+    function resetTurnstileWidget(pane) {
+      turnstileState.tokens[pane] = "";
+      const wid = turnstileState.widgets[pane];
+      if (wid !== null && window.turnstile && typeof window.turnstile.reset === "function") {
+        try { window.turnstile.reset(wid); } catch (_) {}
+      }
+    }
+
     async function loadOAuthProviders(edgeBase) {
       if (!edgeBase) return;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -4675,6 +4793,14 @@
             const data = await r.json();
             if (data.google) oauthProviders.google = data.google;
             if (data.apple) oauthProviders.apple = data.apple;
+            if (data.turnstile) {
+              oauthProviders.turnstile = data.turnstile;
+              turnstileState.siteKey =
+                data.turnstile.enabled && data.turnstile.site_key
+                  ? String(data.turnstile.site_key).trim()
+                  : "";
+              renderActiveTurnstileWidget();
+            }
             const showApple = Boolean(data.apple && data.apple.enabled);
             if (appleLoginBtn) appleLoginBtn.classList.toggle("hidden", !showApple);
             if (appleSignupBtn) appleSignupBtn.classList.toggle("hidden", !showApple);
@@ -4827,10 +4953,45 @@
     if (guestPromptSignInBtn) guestPromptSignInBtn.addEventListener("click", () => openAuthFromGuest("login"));
     if (guestPromptSignupBtn) guestPromptSignupBtn.addEventListener("click", () => openAuthFromGuest("signup"));
 
+    if (resendVerifyBtn) {
+      resendVerifyBtn.addEventListener("click", async () => {
+        const loginId = (loginIdInput && loginIdInput.value || "").trim();
+        if (!loginId || !loginId.includes("@")) {
+          showAuthBanner(authMessage, "Enter your email address above first.", "error");
+          return;
+        }
+        resendVerifyBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase) throw new Error("Unable to reach server.");
+          const payload = { login_id: loginId };
+          if (turnstileState.tokens.login) payload.turnstile_token = turnstileState.tokens.login;
+          const res = await fetch(`${edgeBase}/api/auth/verify-email/resend`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => ({}));
+          showAuthBanner(
+            authMessage,
+            data.message || "If an unverified account exists for that email, a fresh verification link has been sent.",
+            res.ok ? "info" : "error"
+          );
+          resetTurnstileWidget("login");
+        } catch (err) {
+          showAuthBanner(authMessage, err.message || "Unable to resend verification link right now.", "error");
+        } finally {
+          resendVerifyBtn.disabled = false;
+        }
+      });
+    }
+
     if (loginForm) {
       loginForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         showAuthBanner(authMessage, "");
+        if (verifyEmailResendRow) verifyEmailResendRow.classList.add("hidden");
         const loginId = (loginIdInput.value || "").trim();
         const password = loginPasswordInput.value || "";
         if (!loginId || !password) {
@@ -4842,22 +5003,29 @@
         try {
           const edgeBase = await ensureAuthEdgeBase();
           if (!edgeBase) throw new Error("Unable to reach login server.");
+          const bodyObj = { login_id: loginId, password };
+          if (turnstileState.tokens.login) bodyObj.turnstile_token = turnstileState.tokens.login;
           const res = await fetch(`${edgeBase}/api/auth/login`, {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ login_id: loginId, password }),
+            body: JSON.stringify(bodyObj),
           });
-          const data = await res.json();
-          if (!res.ok || !data.ok || !data.token) {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            if (data.verification_required && verifyEmailResendRow) {
+              verifyEmailResendRow.classList.remove("hidden");
+            }
+            resetTurnstileWidget("login");
             showAuthBanner(authMessage, data.error || "Incorrect login ID or password. Please try again.", "error");
             return;
           }
-          setStoredToken(data.token);
-          if (data.csrf_token) setStoredCsrf(data.csrf_token);
+          setAuthSession(data.user, data.csrf_token);
+          resetTurnstileWidget("login");
           loginPasswordInput.value = "";
           enterApp(data.user, data.preferences);
         } catch (err) {
+          resetTurnstileWidget("login");
           showAuthBanner(authMessage, err.message || "Unable to log in right now.", "error");
         } finally {
           loginSubmitBtn.disabled = false;
@@ -4898,13 +5066,16 @@
         try {
           const edgeBase = await ensureAuthEdgeBase();
           if (!edgeBase) throw new Error("Unable to reach server.");
+          const bodyObj = { login_id: loginId };
+          if (turnstileState.tokens.reset_request) bodyObj.turnstile_token = turnstileState.tokens.reset_request;
           const res = await fetch(`${edgeBase}/api/auth/password-reset/request`, {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ login_id: loginId }),
+            body: JSON.stringify(bodyObj),
           });
           const data = await res.json().catch(() => ({}));
+          resetTurnstileWidget("reset_request");
           showAuthBanner(
             resetRequestMessage,
             data.message || "If an account exists for that email or login ID, a password reset link has been prepared.",
@@ -4961,7 +5132,7 @@
           if (resetNewPwInput) resetNewPwInput.value = "";
           if (resetConfirmPwInput) resetConfirmPwInput.value = "";
           updateResetPasswordChecklist();
-          setStoredToken("");
+          clearAuthSession();
           showAuthScreen("login", data.message || "Password updated. Please log in.", "info");
         } catch (err) {
           showAuthBanner(resetConfirmMessage, err.message || "Unable to update password right now.", "error");
@@ -5034,24 +5205,38 @@
         try {
           const edgeBase = await ensureAuthEdgeBase();
           if (!edgeBase) throw new Error("Unable to reach signup server.");
+          const bodyObj = { full_name: fullName, login_id: loginId, password };
+          if (turnstileState.tokens.signup) bodyObj.turnstile_token = turnstileState.tokens.signup;
           const res = await fetch(`${edgeBase}/api/auth/signup`, {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ full_name: fullName, login_id: loginId, password }),
+            body: JSON.stringify(bodyObj),
           });
-          const data = await res.json();
-          if (!res.ok || !data.ok || !data.token) {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            resetTurnstileWidget("signup");
             showAuthBanner(signupMessage, data.error || "Unable to create account.", "error");
             return;
           }
-          setStoredToken(data.token);
-          if (data.csrf_token) setStoredCsrf(data.csrf_token);
           signupPasswordInput.value = "";
           signupConfirmInput.value = "";
           updatePasswordChecklist();
+          resetTurnstileWidget("signup");
+          if (data.verification_required) {
+            if (loginIdInput) loginIdInput.value = loginId;
+            showAuthScreen(
+              "login",
+              data.message || "Account created! Please check your email and verify your address before logging in.",
+              "info"
+            );
+            if (verifyEmailResendRow) verifyEmailResendRow.classList.remove("hidden");
+            return;
+          }
+          setAuthSession(data.user, data.csrf_token);
           enterApp(data.user, data.preferences);
         } catch (err) {
+          resetTurnstileWidget("signup");
           showAuthBanner(signupMessage, err.message || "Unable to sign up right now.", "error");
         } finally {
           signupSubmitBtn.disabled = false;
@@ -5068,23 +5253,24 @@
 
     function consumeAuthHashParams() {
       const rawHash = String(location.hash || "").replace(/^#/, "");
-      if (!rawHash) return { error: "", resetToken: "", hadFreshToken: false, hashPrefs: null };
+      if (!rawHash) {
+        return { error: "", resetToken: "", verifyToken: "", hadFreshAuth: false, hashPrefs: null };
+      }
       const params = new URLSearchParams(rawHash);
-      const hashToken = params.get("auth_token") || "";
+      const legacyHashToken = params.get("auth_token") || "";
+      const hashAuthOk = params.get("auth_ok") || "";
       const hashError = params.get("auth_error") || "";
       const hashReset = params.get("reset_token") || "";
+      const hashVerify = params.get("verify_token") || "";
       const hashTheme = params.get("auth_theme") || "";
       const hashVoice = params.get("auth_voice") || "";
       const hashMode = params.get("auth_mode") || "";
-      if (hashToken || hashError || hashReset || hashTheme || hashVoice || hashMode) {
+      if (legacyHashToken || hashAuthOk || hashError || hashReset || hashVerify || hashTheme || hashVoice || hashMode) {
         try {
           history.replaceState(null, "", location.pathname + location.search);
         } catch (_) {
           location.hash = "";
         }
-      }
-      if (hashToken) {
-        setStoredToken(hashToken);
       }
       const hashPrefs = (hashTheme || hashVoice || hashMode)
         ? {
@@ -5093,7 +5279,83 @@
             call_mode: hashMode || undefined,
           }
         : null;
-      return { error: hashError, resetToken: hashReset, hadFreshToken: Boolean(hashToken), hashPrefs };
+      return {
+        error: hashError,
+        resetToken: hashReset,
+        verifyToken: hashVerify,
+        hadFreshAuth: hashAuthOk === "1",
+        hashPrefs,
+      };
+    }
+
+    function openVerifyEmailPane(verifyToken) {
+      pendingVerifyToken = String(verifyToken || "").trim();
+      if (verifyEmailPwInput) verifyEmailPwInput.value = "";
+      showAuthScreen("verify_email");
+    }
+
+    if (backToLoginFromVerifyLink) {
+      backToLoginFromVerifyLink.addEventListener("click", () => {
+        pendingVerifyToken = "";
+        if (verifyEmailPwInput) verifyEmailPwInput.value = "";
+        switchAuthPane("login");
+      });
+    }
+
+    if (verifyEmailForm) {
+      verifyEmailForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showAuthBanner(verifyEmailMessage, "");
+        const password = verifyEmailPwInput ? verifyEmailPwInput.value || "" : "";
+        if (!pendingVerifyToken) {
+          showAuthBanner(verifyEmailMessage, "Verification link is missing or expired.", "error");
+          return;
+        }
+        if (!password) {
+          showAuthBanner(verifyEmailMessage, "Please enter your account password to verify your email.", "error");
+          if (verifyEmailPwInput) verifyEmailPwInput.focus();
+          return;
+        }
+        if (verifyEmailSubmitBtn) {
+          verifyEmailSubmitBtn.disabled = true;
+          verifyEmailSubmitBtn.textContent = "Verifying...";
+        }
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase) throw new Error("Unable to reach server.");
+          const res = await fetchWithTimeout(`${edgeBase}/api/auth/verify-email`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: pendingVerifyToken, password }),
+          }, 6000);
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok) {
+            pendingVerifyToken = "";
+            if (verifyEmailPwInput) verifyEmailPwInput.value = "";
+            clearAuthSession();
+            showAuthScreen(
+              "login",
+              data.message || "Your email is verified and older sessions were signed out. Please sign in to continue.",
+              "info"
+            );
+            if (verifyEmailResendRow) verifyEmailResendRow.classList.add("hidden");
+          } else {
+            showAuthBanner(
+              verifyEmailMessage,
+              data.error || "Incorrect password or invalid verification link.",
+              "error"
+            );
+          }
+        } catch (_) {
+          showAuthBanner(verifyEmailMessage, "Unable to verify email right now. Please try again.", "error");
+        } finally {
+          if (verifyEmailSubmitBtn) {
+            verifyEmailSubmitBtn.disabled = false;
+            verifyEmailSubmitBtn.textContent = "Verify Email";
+          }
+        }
+      });
     }
 
     function showAuthCheckingScreen() {
@@ -5103,66 +5365,63 @@
       if (signupPane) signupPane.classList.add("hidden");
       if (resetRequestPane) resetRequestPane.classList.add("hidden");
       if (resetConfirmPane) resetConfirmPane.classList.add("hidden");
+      if (verifyEmailPane) verifyEmailPane.classList.add("hidden");
       if (authChecking) authChecking.classList.remove("hidden");
     }
 
-    function enterWithTokenAndPrefs(edgeBase, expectedToken, hashPrefs) {
+    function enterWithCookieAndPrefs(edgeBase, hashPrefs) {
+      const epoch = authSessionEpoch;
       const storedUser = getStoredUser();
       const cachedPrefs = (storedUser && storedUser.id) ? loadScopedPreferences(storedUser.id) : null;
       if (hashPrefs || cachedPrefs) {
         enterApp(storedUser, hashPrefs || cachedPrefs);
-        hydrateSessionInBackground(edgeBase, expectedToken);
+        hydrateSessionInBackground(edgeBase, epoch);
         return;
       }
-      // No local cached theme or OAuth hash prefs yet: fetch user prefs BEFORE revealing #appShell (zero flash)
       showAuthCheckingScreen();
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
-        headers: { "Authorization": "Bearer " + expectedToken },
         cache: "no-store",
       }, 4500)
         .then(async (res) => {
-          if (authToken !== expectedToken) return;
+          if (authSessionEpoch !== epoch) return;
           if (res.status === 401) {
             handleExpiredSession();
             return;
           }
           if (res.ok) {
             const data = await res.json();
-            if (authToken !== expectedToken) return;
-            if (data.csrf_token) setStoredCsrf(data.csrf_token);
+            if (authSessionEpoch !== epoch) return;
             if (data.ok && data.user) {
+              setAuthSession(data.user, data.csrf_token);
               enterApp(data.user, data.preferences);
               return;
             }
           }
-          enterApp(storedUser);
+          showAuthScreen("login");
         })
         .catch(() => {
-          if (authToken === expectedToken) enterApp(storedUser);
+          if (authSessionEpoch === epoch) showAuthScreen("login");
         });
     }
 
-    function hydrateSessionInBackground(edgeBase, expectedToken) {
-      if (!edgeBase || !expectedToken) return;
+    function hydrateSessionInBackground(edgeBase, expectedEpoch) {
+      if (!edgeBase) return;
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
-        headers: { "Authorization": "Bearer " + expectedToken },
         cache: "no-store",
       }, 4500)
         .then(async (res) => {
-          if (authToken !== expectedToken) return;
+          if (authSessionEpoch !== expectedEpoch) return;
           if (res.status === 401) {
             handleExpiredSession();
             return;
           }
           if (res.ok) {
             const data = await res.json();
-            if (authToken !== expectedToken) return;
-            if (data.csrf_token) setStoredCsrf(data.csrf_token);
+            if (authSessionEpoch !== expectedEpoch) return;
             if (data.ok && data.user) {
-              currentUser = data.user;
-              setStoredUser(data.user);
+              setAuthSession(data.user, data.csrf_token);
               if (data.preferences) applyUserPreferences(data.preferences, data.user.id, true);
             }
           }
@@ -5171,17 +5430,18 @@
     }
 
     function checkCookieSessionInBackground(edgeBase) {
-      if (!edgeBase || !AUTH_REQUIRED || authToken || guestMode) return;
+      if (!edgeBase || !AUTH_REQUIRED || isAuthenticated || guestMode) return;
+      const epoch = authSessionEpoch;
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
       }, 3500)
         .then(async (res) => {
-          if (authToken || guestMode || !res.ok) return;
+          if (authSessionEpoch !== epoch || isAuthenticated || guestMode || !res.ok) return;
           const data = await res.json();
-          if (authToken || guestMode) return;
-          if (data.csrf_token) setStoredCsrf(data.csrf_token);
+          if (authSessionEpoch !== epoch || isAuthenticated || guestMode) return;
           if (data.ok && data.user) {
+            setAuthSession(data.user, data.csrf_token);
             enterApp(data.user, data.preferences);
           }
         })
@@ -5195,16 +5455,25 @@
         return;
       }
       const hashResult = consumeAuthHashParams();
+      const edgeBase = authEdgeBase || getDefaultEdgeOrigin();
+      ensureAuthEdgeBase().then((eb) => loadOAuthProviders(eb || edgeBase)).catch(() => {});
+
+      if (hashResult.verifyToken) {
+        // Do NOT verify on page load — ask user to confirm with their account password first.
+        openVerifyEmailPane(hashResult.verifyToken);
+        return;
+      }
       if (hashResult.resetToken) {
         pendingResetToken = hashResult.resetToken;
         showAuthScreen("reset_confirm");
         return;
       }
-      const edgeBase = authEdgeBase || getDefaultEdgeOrigin();
-      ensureAuthEdgeBase().then((eb) => loadOAuthProviders(eb || edgeBase)).catch(() => {});
-
-      if (authToken) {
-        enterWithTokenAndPrefs(edgeBase, authToken, hashResult.hashPrefs);
+      if (hashResult.hadFreshAuth) {
+        ensureAuthEdgeBase().then((eb) => enterWithCookieAndPrefs(eb || edgeBase, hashResult.hashPrefs));
+        return;
+      }
+      if (isAuthenticated) {
+        enterWithCookieAndPrefs(edgeBase, hashResult.hashPrefs);
         return;
       }
 
@@ -5224,10 +5493,14 @@
     window.addEventListener("pageshow", (ev) => {
       resetSocialButtons();
       const hr = consumeAuthHashParams();
-      if (hr.hadFreshToken || hr.error || hr.resetToken) {
-        if (hr.hadFreshToken && authToken) {
+      if (hr.hadFreshAuth || hr.error || hr.resetToken || hr.verifyToken) {
+        if (hr.verifyToken) {
+          openVerifyEmailPane(hr.verifyToken);
+          return;
+        }
+        if (hr.hadFreshAuth) {
           ensureAuthEdgeBase().then((eb) => {
-            enterWithTokenAndPrefs(eb || getDefaultEdgeOrigin(), authToken, hr.hashPrefs);
+            enterWithCookieAndPrefs(eb || getDefaultEdgeOrigin(), hr.hashPrefs);
           });
           return;
         }
@@ -5253,9 +5526,13 @@
 
     window.addEventListener("hashchange", () => {
       const hr = consumeAuthHashParams();
-      if (hr.hadFreshToken && authToken) {
+      if (hr.verifyToken) {
+        openVerifyEmailPane(hr.verifyToken);
+        return;
+      }
+      if (hr.hadFreshAuth) {
         ensureAuthEdgeBase().then((eb) => {
-          enterWithTokenAndPrefs(eb || getDefaultEdgeOrigin(), authToken, hr.hashPrefs);
+          enterWithCookieAndPrefs(eb || getDefaultEdgeOrigin(), hr.hashPrefs);
         });
         return;
       }
@@ -7236,7 +7513,7 @@
     // ===== Active Logged-In Devices (#8) =====
     async function loadActiveDevices() {
       const host = document.getElementById("activeDevicesList");
-      if (!host || guestMode || !AUTH_REQUIRED || !authToken) return;
+      if (!host || guestMode || !AUTH_REQUIRED || !isAuthenticated) return;
       host.textContent = "";
       const loading = document.createElement("div");
       loading.className = "chat-empty";
@@ -7247,7 +7524,7 @@
         if (!edgeBase) return;
         const resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
           credentials: "include",
-          headers: buildApiHeaders(false, authToken),
+          headers: buildApiHeaders(false),
           cache: "no-store",
         }, 5000);
         if (resp.status === 401) { handleExpiredSession(); return; }
@@ -7297,7 +7574,7 @@
                 const r = await fetchWithTimeout(`${edgeBase}/api/auth/sessions/revoke`, {
                   method: "POST",
                   credentials: "include",
-                  headers: buildApiHeaders(true, authToken),
+                  headers: buildApiHeaders(true),
                   body: JSON.stringify({ session_id: s.session_id }),
                 }, 5000);
                 if (r.ok) loadActiveDevices();

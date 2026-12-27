@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src 'self' https://olirm.pages.dev wss://generativelanguage.googleapis.com; font-src 'self' https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src 'self' https://olirm.pages.dev https://challenges.cloudflare.com wss://generativelanguage.googleapis.com; frame-src 'self' https://challenges.cloudflare.com; font-src 'self' https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests" />
   <meta name="theme-color" content="#78c4f4" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="preconnect" href="https://generativelanguage.googleapis.com" crossorigin />
@@ -1551,6 +1551,18 @@
       background: #e0f2fe;
       border: 1.5px solid #7dd3fc;
       color: #0369a1;
+    }
+    .turnstile-slot {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 65px;
+      margin: 4px 0;
+    }
+    .verify-resend-row {
+      display: flex;
+      justify-content: center;
+      margin: 2px 0;
     }
     .auth-submit {
       position: relative;
@@ -4330,7 +4342,11 @@
                 <button class="pw-toggle" type="button" data-pw-target="loginPasswordInput">Show</button>
               </div>
             </div>
+            <div class="turnstile-slot hidden" id="loginTurnstileSlot"></div>
             <div class="auth-msg hidden" id="authMessage" role="alert"></div>
+            <div class="verify-resend-row hidden" id="verifyEmailResendRow">
+              <button class="auth-link-btn" id="resendVerifyBtn" type="button">Resend verification email</button>
+            </div>
             <button class="auth-submit" id="loginSubmitBtn" type="submit">Log In</button>
           </form>
 
@@ -4356,6 +4372,7 @@
               <label class="field-label" for="resetLoginIdInput">Email or Login ID</label>
               <input class="field-input" id="resetLoginIdInput" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="you@example.com or username" required />
             </div>
+            <div class="turnstile-slot hidden" id="resetTurnstileSlot"></div>
             <div class="auth-msg hidden" id="resetRequestMessage" role="alert"></div>
             <button class="auth-submit" id="resetRequestSubmitBtn" type="submit">Send Reset Link</button>
           </form>
@@ -4394,6 +4411,25 @@
           </form>
           <p class="auth-footer">
             <button class="auth-link-btn" id="backToLoginFromConfLink" type="button">Back to log in</button>
+          </p>
+        </div>
+
+        <div class="hidden" id="verifyEmailPane">
+          <h1 class="auth-title">Confirm your email</h1>
+          <p class="auth-subtitle">Enter your account password to finish verifying your email address. Older sessions will be signed out.</p>
+          <form class="auth-form" id="verifyEmailForm" novalidate>
+            <div class="field-group">
+              <label class="field-label" for="verifyEmailPwInput">Account Password</label>
+              <div class="pw-wrap">
+                <input class="field-input" id="verifyEmailPwInput" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+                <button class="pw-toggle" type="button" data-pw-target="verifyEmailPwInput">Show</button>
+              </div>
+            </div>
+            <div class="auth-msg hidden" id="verifyEmailMessage" role="alert"></div>
+            <button class="auth-submit" id="verifyEmailSubmitBtn" type="submit">Verify Email</button>
+          </form>
+          <p class="auth-footer">
+            <button class="auth-link-btn" id="backToLoginFromVerifyLink" type="button">Back to log in</button>
           </p>
         </div>
 
@@ -4463,6 +4499,7 @@
                 <button class="auth-submit" id="signupSubmitBtn" type="submit" style="flex:1;">Create Account</button>
               </div>
             </div>
+            <div class="turnstile-slot hidden" id="signupTurnstileSlot"></div>
             <div class="auth-msg hidden" id="signupMessage" role="alert"></div>
           </form>
 
