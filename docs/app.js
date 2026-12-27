@@ -8008,6 +8008,8 @@
     var admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
     var admin2faEnabledBox = document.getElementById("admin2faEnabledBox");
     var admin2faRcCount = document.getElementById("admin2faRcCount");
+    var admin2faRegenCode = document.getElementById("admin2faRegenCode");
+    var admin2faRegenBtn = document.getElementById("admin2faRegenBtn");
     var admin2faDisableCode = document.getElementById("admin2faDisableCode");
     var admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
 
@@ -8023,6 +8025,7 @@
       if (admin2faRecoveryList) admin2faRecoveryList.textContent = "";
       if (admin2faEnableCode) admin2faEnableCode.value = "";
       if (admin2faVerifyCode) admin2faVerifyCode.value = "";
+      if (admin2faRegenCode) admin2faRegenCode.value = "";
       if (admin2faDisableCode) admin2faDisableCode.value = "";
     }
 
@@ -8281,6 +8284,48 @@
           showAdmin2faMsg("Network error verifying 2FA.", "err");
         } finally {
           admin2faVerifyBtn.disabled = false;
+        }
+      });
+    }
+    if (admin2faRegenBtn) {
+      admin2faRegenBtn.addEventListener("click", async () => {
+        const code = (admin2faRegenCode && admin2faRegenCode.value || "").replace(/\s+/g, "");
+        if (!/^\d{6}$/.test(code)) {
+          showAdmin2faMsg("Enter a current 6-digit authenticator code to regenerate recovery codes.", "err");
+          return;
+        }
+        admin2faRegenBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/recovery-codes/regenerate`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            showAdmin2faMsg(data.error || "Unable to regenerate recovery codes.", "err");
+            return;
+          }
+          if (admin2faRegenCode) admin2faRegenCode.value = "";
+          admin2faRecoveryCodesMem = Array.isArray(data.recovery_codes) ? data.recovery_codes.map(String) : [];
+          if (admin2faRecoveryList) {
+            admin2faRecoveryList.textContent = "";
+            admin2faRecoveryCodesMem.forEach((rc) => {
+              const el = document.createElement("code");
+              el.textContent = rc;
+              admin2faRecoveryList.appendChild(el);
+            });
+          }
+          applyAdmin2faView({ mode: "recovery" });
+          showAdmin2faMsg("Generated 8 new recovery codes. Old codes no longer work — save these now.", "ok");
+        } catch (_) {
+          showAdmin2faMsg("Network error regenerating recovery codes.", "err");
+        } finally {
+          admin2faRegenBtn.disabled = false;
         }
       });
     }
