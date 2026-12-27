@@ -44,6 +44,7 @@
     const GUEST_CHATS_STORAGE_KEY = "olirm_guest_chats_v1";
     const MAX_GUEST_CHATS = 10;
     let guestMode = false;
+    let currentUser = null;
     let resViewTab = "all";
     const THEME_META_COLORS = {
       light: "#78c4f4",
@@ -4201,7 +4202,6 @@
     let csrfToken = "";
     try { csrfToken = localStorage.getItem(CSRF_STORAGE_KEY) || ""; } catch (_) { csrfToken = ""; }
     let pendingResetToken = "";
-    let currentUser = null;
     let currentAuthPane = "login";
     let authEdgeBase = "";
     let oauthProviders = { google: { enabled: false, client_id: "" }, apple: { enabled: false, client_id: "" } };
