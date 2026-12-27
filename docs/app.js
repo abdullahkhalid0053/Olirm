@@ -7907,97 +7907,439 @@
     window.addEventListener("hashchange", () => applyDeepLinkFromHash());
     setTimeout(() => applyDeepLinkFromHash(), 350);
 
-    // ===== Command Palette (Ctrl+K / Cmd+K) (#21) =====
+    // ===== Hierarchical Search Menu (silent Ctrl+K / Cmd+K shortcut) =====
     const cmdPaletteBackdrop = document.getElementById("cmdPaletteBackdrop");
     const cmdPaletteModal = document.getElementById("cmdPaletteModal");
     const cmdPaletteInput = document.getElementById("cmdPaletteInput");
     const cmdPaletteList = document.getElementById("cmdPaletteList");
     const cmdPaletteCloseBtn = document.getElementById("cmdPaletteCloseBtn");
+    const cmdPaletteCrumb = document.getElementById("cmdPaletteCrumb");
+    const cmdPaletteBackBtn = document.getElementById("cmdPaletteBackBtn");
+    const cmdPaletteCrumbTitle = document.getElementById("cmdPaletteCrumbTitle");
     const topCmdPaletteBtn = document.getElementById("topCmdPaletteBtn");
     let cmdPaletteItems = [];
     let cmdPaletteIdx = 0;
+    let cmdPaletteCategory = null;
+    let cmdPaletteLoadingManifest = false;
 
-    function buildCommandItems() {
-      const items = [
-        { label: "Start Voice Call", group: "Action", run: () => { if (!callLive) startCall(); } },
-        { label: "Open Past Papers & PDFs", group: "Screen", run: () => openRailPanel("resources", false) },
-        { label: "Open Chat History", group: "Screen", run: () => openRailPanel("chats", true) },
-        { label: "Open Themes & Design", group: "Screen", run: () => openRailPanel("design", false) },
-        { label: "Open Voice & Settings", group: "Screen", run: () => openRailPanel("voice", false) },
-        { label: "Open Call Modes", group: "Screen", run: () => openRailPanel("mode", false) },
-        { label: "Open Account & Devices", group: "Screen", run: () => openRailPanel("account", false) },
-        { label: "Ask Olirm Paper AI", group: "Action", run: () => openPaperAiBox({ folderName: activeResourceFolder ? activeResourceFolder.name : "" }, false) },
-        { label: "Replay Quick Tour", group: "Help", run: () => startOnboardingTour(true) },
-        { label: "Mode: FAST Guide", group: "Mode", run: () => { selectedCallMode = "assistant"; selectedVoice = getVoiceForMode("assistant"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
-        { label: "Mode: Past Papers Tutor", group: "Mode", run: () => { selectedCallMode = "tutor"; selectedVoice = getVoiceForMode("tutor"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
-        { label: "Mode: Live Translator", group: "Mode", run: () => { selectedCallMode = "translator"; selectedVoice = getVoiceForMode("translator"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
-      ];
-      ["light", "sunset", "mint", "aurora", "pink", "ocean"].forEach((th) => {
-        const names = { light: "Azure", sunset: "Solara", mint: "Matrix", aurora: "Prism", pink: "Pulse", ocean: "Tide" };
-        items.push({
-          label: `Theme: ${names[th]}`,
-          group: "Theme",
-          run: () => { applyDesignTheme(th, true, false); saveScopedPreferences(); syncUserPreferencesToServer(); },
-        });
-      });
-      if (resourcesManifest && Array.isArray(resourcesManifest.campuses)) {
-        resourcesManifest.campuses.forEach((camp) => {
-          items.push({
-            label: `Campus: ${camp.name}`,
-            group: "Papers",
-            run: () => { activeCampusId = camp.id; activeResourceFolder = null; setResourceViewTab("all"); openRailPanel("resources", false); },
-          });
+    const CMDK_VOICE_LABELS = {
+      Achernar: "Cute",
+      Vindemiatrix: "Sweet",
+      Zephyr: "Bright",
+      Aoede: "Breezy",
+      FishEGirl: "E-Girl",
+      Leda: "Leda",
+      Puck: "Puck",
+    };
+    const CMDK_MODE_LABELS = {
+      assistant: "FAST Guide",
+      tutor: "Past Papers Tutor",
+      translator: "Live Translator",
+    };
+    const CMDK_THEME_LABELS = {
+      light: "Azure",
+      sunset: "Solara",
+      mint: "Matrix",
+      aurora: "Prism",
+      pink: "Pulse",
+      ocean: "Tide",
+    };
+
+    function applyCommandVoiceChoice(voiceId) {
+      if (OWNER_ONLY_VOICE_LIST.indexOf(voiceId) !== -1 && !canUseOwnerVoice()) {
+        if (!callLive && statusText) {
+          const prev = statusText.textContent;
+          statusText.textContent = "E-girl voice is coming soon.";
+          setTimeout(() => {
+            if (!callLive && statusText.textContent === "E-girl voice is coming soon.") {
+              statusText.textContent = prev || "Tap Start Call to talk";
+            }
+          }, 2200);
+        }
+        return;
+      }
+      if (ALLOWED_VOICE_LIST.indexOf(voiceId) === -1) return;
+      selectedVoice = voiceId;
+      modeVoices[selectedCallMode] = voiceId;
+      refreshPickerChips();
+      saveScopedPreferences();
+      syncUserPreferencesToServer();
+    }
+
+    function applyCommandModeChoice(modeId) {
+      if (ALLOWED_MODE_LIST.indexOf(modeId) === -1) return;
+      selectedCallMode = modeId;
+      selectedVoice = getVoiceForMode(modeId);
+      refreshPickerChips();
+      saveScopedPreferences();
+      syncUserPreferencesToServer();
+    }
+
+    function applyCommandChatFilter(filterVal) {
+      chatFilterValue = filterVal || "all";
+      if (chatFilterBar) {
+        chatFilterBar.querySelectorAll("[data-chat-filter]").forEach((b) => {
+          b.classList.toggle("is-active", (b.getAttribute("data-chat-filter") || "all") === chatFilterValue);
         });
       }
-      return items;
+      openRailPanel("chats", true);
+      if (typeof renderChatRows === "function") renderChatRows(lastLoadedChats);
+    }
+
+    function ensureManifestForSearch() {
+      if (resourcesManifest || cmdPaletteLoadingManifest || typeof loadResourcesManifest !== "function") return;
+      cmdPaletteLoadingManifest = true;
+      Promise.resolve(loadResourcesManifest())
+        .catch(() => {})
+        .finally(() => {
+          cmdPaletteLoadingManifest = false;
+          if (cmdPaletteModal && !cmdPaletteModal.classList.contains("hidden")) {
+            renderCommandPaletteList();
+          }
+        });
+    }
+
+    function buildCommandCategories() {
+      const activeVoiceName = CMDK_VOICE_LABELS[selectedVoice] || selectedVoice || "Cute";
+      const activeModeName = CMDK_MODE_LABELS[selectedCallMode] || "FAST Guide";
+      const currentThemeKey = document.body.getAttribute("data-theme") || "light";
+      const activeThemeName = CMDK_THEME_LABELS[currentThemeKey] || "Azure";
+      const chatCount = Array.isArray(lastLoadedChats) ? lastLoadedChats.length : 0;
+      const campusCount = resourcesManifest && Array.isArray(resourcesManifest.campuses) ? resourcesManifest.campuses.length : 0;
+      const folderCount = resourcesManifest && Array.isArray(resourcesManifest.folders) ? resourcesManifest.folders.length : 0;
+
+      return [
+        {
+          id: "voices",
+          title: "Voices",
+          subtitle: `Active: ${activeVoiceName} · Switch or preview voices`,
+          badge: "V",
+          keywords: "voice audio speak sound tone cute sweet bright breezy achernar vindemiatrix zephyr aoede",
+          getSubItems: () => {
+            const list = [
+              { title: "Cute (Achernar)", subtitle: "Soft, playful & friendly · FAST Guide default", badge: "C", group: "Voices", active: selectedVoice === "Achernar", keywords: "voice cute achernar fast guide", run: () => applyCommandVoiceChoice("Achernar") },
+              { title: "Sweet (Vindemiatrix)", subtitle: "Gentle, calm & comforting study tone", badge: "S", group: "Voices", active: selectedVoice === "Vindemiatrix", keywords: "voice sweet vindemiatrix warm", run: () => applyCommandVoiceChoice("Vindemiatrix") },
+              { title: "Bright (Zephyr)", subtitle: "Crisp, energetic & clear · Past Papers default", badge: "B", group: "Voices", active: selectedVoice === "Zephyr", keywords: "voice bright zephyr past papers", run: () => applyCommandVoiceChoice("Zephyr") },
+              { title: "Breezy (Aoede)", subtitle: "Smooth, effortless · Live Translator default", badge: "A", group: "Voices", active: selectedVoice === "Aoede", keywords: "voice breezy aoede translator", run: () => applyCommandVoiceChoice("Aoede") },
+            ];
+            if (canUseOwnerVoice()) {
+              list.push({ title: "E-Girl (FishEGirl)", subtitle: "Owner custom voice", badge: "E", group: "Voices", active: selectedVoice === "FishEGirl", keywords: "voice egirl fishegirl owner", run: () => applyCommandVoiceChoice("FishEGirl") });
+            }
+            list.push({ title: "Open Voice Studio Panel", subtitle: "Preview voice cards & audio settings", badge: "V", group: "Voices", keywords: "voice studio panel settings", run: () => openRailPanel("voice", false) });
+            return list;
+          },
+        },
+        {
+          id: "models",
+          title: "Models & Modes",
+          subtitle: `Active: ${activeModeName} · Switch AI mode or call`,
+          badge: "M",
+          keywords: "model mode ai assistant tutor translator call voice paper ai fast guide",
+          getSubItems: () => [
+            { title: "FAST Guide (Assistant)", subtitle: "Everyday campus, degree & study guidance", badge: "F", group: "Models", active: selectedCallMode === "assistant", keywords: "mode model fast guide assistant", run: () => applyCommandModeChoice("assistant") },
+            { title: "Past Papers Tutor", subtitle: "Step-by-step exam prep & solution walkthroughs", badge: "P", group: "Models", active: selectedCallMode === "tutor", keywords: "mode model past papers tutor exam", run: () => applyCommandModeChoice("tutor") },
+            { title: "Live Translator", subtitle: "Real-time English & Roman Urdu translation", badge: "T", group: "Models", active: selectedCallMode === "translator", keywords: "mode model live translator urdu english", run: () => applyCommandModeChoice("translator") },
+            { title: callLive ? "End Active Call" : "Start Live Voice Call", subtitle: "Talk hands-free with Olirm Live AI", badge: "L", group: "Models", keywords: "call live start end microphone voice", run: () => { if (callLive) endCall(); else startCall(); } },
+            { title: "Ask Olirm Paper AI", subtitle: "Open the floating Paper AI text & voice assistant", badge: "A", group: "Models", keywords: "paper ai ask chat floating assistant", run: () => openPaperAiBox({ folderName: activeResourceFolder ? activeResourceFolder.name : "" }, false) },
+            { title: "Open Call Modes Panel", subtitle: "View mode cards & instructions", badge: "M", group: "Models", keywords: "call modes panel cards", run: () => openRailPanel("mode", false) },
+          ],
+        },
+        {
+          id: "chats",
+          title: "Chats & History",
+          subtitle: chatCount ? `${chatCount} recent chats · Filter or open` : "Browse & filter saved conversations",
+          badge: "C",
+          keywords: "chat chats history conversations recent transcripts paper voice filter",
+          getSubItems: (searching) => {
+            const list = [
+              { title: "Open All Chat History", subtitle: "View all saved voice & Paper AI chats", badge: "H", group: "Chats", keywords: "chat history all open", run: () => applyCommandChatFilter("all") },
+              { title: "Filter: Paper AI Chats", subtitle: "Show only Past Paper AI threads", badge: "P", group: "Chats", keywords: "chat filter paper ai threads", run: () => applyCommandChatFilter("paper") },
+              { title: "Filter: Voice Chats", subtitle: "Show only live voice call transcripts", badge: "V", group: "Chats", keywords: "chat filter voice transcripts", run: () => applyCommandChatFilter("voice") },
+              { title: "Filter: Last 7 Days", subtitle: "Recent study sessions from this week", badge: "7", group: "Chats", keywords: "chat filter recent 7 days week", run: () => applyCommandChatFilter("recent") },
+            ];
+            if (Array.isArray(lastLoadedChats) && lastLoadedChats.length) {
+              const subset = searching ? lastLoadedChats : lastLoadedChats.slice(0, 8);
+              subset.forEach((c) => {
+                if (!c || !c.id) return;
+                const cTitle = String(c.title || "Conversation");
+                const cSub = String(c.preview || formatLocaleDateTime(c.updated_at || c.created_at) || "Saved conversation");
+                list.push({
+                  title: cTitle,
+                  subtitle: cSub,
+                  badge: "C",
+                  group: "History",
+                  keywords: `chat history ${cTitle} ${cSub}`,
+                  run: () => {
+                    openRailPanel("chats", false);
+                    openChatThread(c.id, cTitle);
+                  },
+                });
+              });
+            }
+            return list;
+          },
+        },
+        {
+          id: "papers",
+          title: "Past Papers",
+          subtitle: campusCount ? `${campusCount} campuses · ${folderCount} courses & bookmarks` : "Browse campuses, courses, bookmarks & Paper AI",
+          badge: "P",
+          keywords: "past papers pdf campus courses bookmarks library exams mid final quiz",
+          getSubItems: (searching) => {
+            const list = [
+              { title: "Browse All Past Papers", subtitle: "Open the Past Papers library", badge: "P", group: "Papers", keywords: "browse all past papers library pdf", run: () => { activeResourceFolder = null; setResourceViewTab("all"); openRailPanel("resources", false); } },
+              { title: "Bookmarked Papers", subtitle: "Open your saved & bookmarked exam papers", badge: "B", group: "Papers", keywords: "bookmarked saved papers favorites", run: () => { setResourceViewTab("bookmarked"); openRailPanel("resources", false); } },
+              { title: "Ask Olirm Paper AI", subtitle: "Ask questions about any past paper", badge: "A", group: "Papers", keywords: "ask paper ai question solve", run: () => openPaperAiBox({ folderName: activeResourceFolder ? activeResourceFolder.name : "" }, false) },
+            ];
+            if (resourcesManifest && Array.isArray(resourcesManifest.campuses)) {
+              resourcesManifest.campuses.forEach((camp) => {
+                if (!camp || !camp.id) return;
+                const campName = String(camp.name || camp.id);
+                list.push({
+                  title: `Campus: ${campName}`,
+                  subtitle: "Filter past papers by this campus",
+                  badge: "C",
+                  group: "Papers",
+                  keywords: `campus ${campName} papers`,
+                  run: () => { activeCampusId = camp.id; activeResourceFolder = null; setResourceViewTab("all"); openRailPanel("resources", false); renderResources(); },
+                });
+              });
+            }
+            if (resourcesManifest && Array.isArray(resourcesManifest.folders)) {
+              const folders = searching ? resourcesManifest.folders : resourcesManifest.folders.slice(0, 12);
+              folders.forEach((folder) => {
+                if (!folder || !folder.name) return;
+                const fname = String(folder.name);
+                const fcount = Array.isArray(folder.files) ? folder.files.length : 0;
+                const fsub = `${folder.campus || folder.subtitle || "FAST"} · ${fcount} files`;
+                list.push({
+                  title: fname,
+                  subtitle: fsub,
+                  badge: "F",
+                  group: "Papers",
+                  keywords: `course folder paper ${fname} ${fsub}`,
+                  run: () => { activeResourceFolder = folder; setResourceViewTab("all"); openRailPanel("resources", false); renderResources(); },
+                });
+              });
+            }
+            return list;
+          },
+        },
+        {
+          id: "themes",
+          title: "Themes & Worlds",
+          subtitle: `Active: ${activeThemeName} · Switch interactive backdrop`,
+          badge: "T",
+          keywords: "theme themes design world color backdrop azure solara matrix prism pulse tide",
+          getSubItems: () => {
+            const list = ["light", "sunset", "mint", "aurora", "pink", "ocean"].map((th) => ({
+              title: CMDK_THEME_LABELS[th],
+              subtitle: `Apply ${CMDK_THEME_LABELS[th]} theme world`,
+              badge: "T",
+              group: "Themes",
+              active: currentThemeKey === th,
+              keywords: `theme world ${CMDK_THEME_LABELS[th]} ${th}`,
+              run: () => { applyDesignTheme(th, true, false); saveScopedPreferences(); syncUserPreferencesToServer(); },
+            }));
+            list.push({ title: "Open Themes Studio", subtitle: "Preview animated theme cards", badge: "T", group: "Themes", keywords: "themes studio panel design", run: () => openRailPanel("design", false) });
+            return list;
+          },
+        },
+        {
+          id: "account",
+          title: "Account & Actions",
+          subtitle: "Logged-in devices, deep link, tour & home",
+          badge: "A",
+          keywords: "account devices sessions security logout sign out link copy tour home",
+          getSubItems: () => [
+            { title: "Logged-In Devices & Account", subtitle: "View sessions, security & sign-out options", badge: "D", group: "Account", keywords: "account devices logged in sessions security logout", run: () => openRailPanel("account", false) },
+            {
+              title: "Copy Link to Current View",
+              subtitle: "Copy shareable link to clipboard",
+              badge: "L",
+              group: "Account",
+              keywords: "copy deep link share url",
+              run: () => {
+                const copyBtn = document.getElementById("drawerCopyLinkBtn");
+                if (copyBtn) { copyBtn.click(); return; }
+                try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(location.href); } catch (_) {}
+              },
+            },
+            { title: "Replay Quick Tour", subtitle: "Walk through Olirm's main features", badge: "?", group: "Account", keywords: "help replay quick tour onboarding", run: () => startOnboardingTour(true) },
+            { title: "Return to Olirm Home Page", subtitle: "Go to landing website", badge: "H", group: "Account", keywords: "home landing website return", run: () => { window.location.href = "./?home=1"; } },
+          ],
+        },
+      ];
+    }
+
+    function returnToCommandCategories() {
+      cmdPaletteCategory = null;
+      cmdPaletteIdx = 0;
+      if (cmdPaletteInput) cmdPaletteInput.value = "";
+      renderCommandPaletteList();
+      try { if (cmdPaletteInput) cmdPaletteInput.focus(); } catch (_) {}
+    }
+
+    function drillIntoCommandCategory(catId) {
+      cmdPaletteCategory = catId;
+      cmdPaletteIdx = 0;
+      if (cmdPaletteInput) cmdPaletteInput.value = "";
+      if (catId === "papers") ensureManifestForSearch();
+      renderCommandPaletteList();
+      try { if (cmdPaletteInput) cmdPaletteInput.focus(); } catch (_) {}
+    }
+
+    function matchesCommandQuery(item, q) {
+      if (!q) return true;
+      const hay = `${item.title || ""} ${item.subtitle || ""} ${item.group || ""} ${item.keywords || ""}`.toLowerCase();
+      return hay.includes(q);
     }
 
     function renderCommandPaletteList() {
       if (!cmdPaletteList) return;
       const q = (cmdPaletteInput && cmdPaletteInput.value || "").trim().toLowerCase();
-      cmdPaletteItems = buildCommandItems().filter((it) =>
-        !q || it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q)
-      );
+      const categories = buildCommandCategories();
+      const activeCat = cmdPaletteCategory ? categories.find((c) => c.id === cmdPaletteCategory) : null;
+
+      if (cmdPaletteCrumb) {
+        if (activeCat) {
+          cmdPaletteCrumb.classList.remove("hidden");
+          if (cmdPaletteCrumbTitle) cmdPaletteCrumbTitle.textContent = activeCat.title;
+        } else {
+          cmdPaletteCrumb.classList.add("hidden");
+          if (cmdPaletteCrumbTitle) cmdPaletteCrumbTitle.textContent = "";
+        }
+      }
+
+      let rows = [];
+      if (activeCat) {
+        rows = activeCat.getSubItems(!!q).filter((it) => matchesCommandQuery(it, q));
+      } else if (!q) {
+        rows = categories.map((cat) => ({
+          title: cat.title,
+          subtitle: cat.subtitle,
+          badge: cat.badge,
+          group: "",
+          isCategory: true,
+          run: () => drillIntoCommandCategory(cat.id),
+        }));
+      } else {
+        categories.forEach((cat) => {
+          if (matchesCommandQuery({ title: cat.title, subtitle: cat.subtitle, keywords: cat.keywords }, q)) {
+            rows.push({
+              title: cat.title,
+              subtitle: cat.subtitle,
+              badge: cat.badge,
+              group: "Menu",
+              isCategory: true,
+              run: () => drillIntoCommandCategory(cat.id),
+            });
+          }
+          cat.getSubItems(true).forEach((sub) => {
+            if (matchesCommandQuery(sub, q)) rows.push(sub);
+          });
+        });
+      }
+
+      cmdPaletteItems = rows;
       if (cmdPaletteIdx >= cmdPaletteItems.length) cmdPaletteIdx = 0;
       cmdPaletteList.textContent = "";
+
       if (!cmdPaletteItems.length) {
         const empty = document.createElement("div");
         empty.className = "cmdk-empty";
-        empty.textContent = "No matching commands.";
+        empty.textContent = activeCat ? `No matching options in ${activeCat.title}.` : "No matching options.";
         cmdPaletteList.appendChild(empty);
         return;
       }
+
       cmdPaletteItems.forEach((it, idx) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "cmdk-item" + (idx === cmdPaletteIdx ? " is-selected" : "");
         btn.setAttribute("role", "option");
-        const lbl = document.createElement("span");
-        lbl.textContent = it.label;
-        const grp = document.createElement("span");
-        grp.className = "cmdk-item-group";
-        grp.textContent = it.group;
-        btn.appendChild(lbl);
-        btn.appendChild(grp);
+
+        const main = document.createElement("span");
+        main.className = "cmdk-item-main";
+
+        const badge = document.createElement("span");
+        badge.className = "cmdk-item-badge";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = it.badge || "•";
+
+        const textWrap = document.createElement("span");
+        textWrap.className = "cmdk-item-text";
+
+        const titleEl = document.createElement("span");
+        titleEl.className = "cmdk-item-title";
+        titleEl.textContent = it.title || "";
+        textWrap.appendChild(titleEl);
+
+        if (it.subtitle) {
+          const subEl = document.createElement("span");
+          subEl.className = "cmdk-item-sub";
+          subEl.textContent = it.subtitle;
+          textWrap.appendChild(subEl);
+        }
+
+        main.appendChild(badge);
+        main.appendChild(textWrap);
+        btn.appendChild(main);
+
+        const right = document.createElement("span");
+        right.className = "cmdk-item-right";
+        if (it.active) {
+          const pill = document.createElement("span");
+          pill.className = "cmdk-active-pill";
+          pill.textContent = "Active";
+          right.appendChild(pill);
+        }
+        if (it.group && !activeCat) {
+          const grp = document.createElement("span");
+          grp.className = "cmdk-item-group";
+          grp.textContent = it.group;
+          right.appendChild(grp);
+        }
+        if (it.isCategory) {
+          const chev = document.createElement("span");
+          chev.className = "cmdk-chevron";
+          chev.setAttribute("aria-hidden", "true");
+          chev.textContent = "›";
+          right.appendChild(chev);
+        }
+        btn.appendChild(right);
+
         btn.addEventListener("click", () => {
-          closeCommandPalette();
-          it.run();
+          if (it.isCategory) {
+            it.run();
+          } else {
+            closeCommandPalette();
+            it.run();
+          }
         });
         cmdPaletteList.appendChild(btn);
       });
+
+      const activeBtn = cmdPaletteList.querySelector(".cmdk-item.is-selected");
+      if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+        activeBtn.scrollIntoView({ block: "nearest" });
+      }
     }
 
     function openCommandPalette() {
       if (!cmdPaletteModal || (appShell && appShell.classList.contains("hidden"))) return;
+      cmdPaletteCategory = null;
       cmdPaletteIdx = 0;
       if (cmdPaletteInput) cmdPaletteInput.value = "";
       if (cmdPaletteBackdrop) cmdPaletteBackdrop.classList.remove("hidden");
       cmdPaletteModal.classList.remove("hidden");
+      ensureManifestForSearch();
       renderCommandPaletteList();
       setTimeout(() => { try { if (cmdPaletteInput) cmdPaletteInput.focus(); } catch (_) {} }, 30);
     }
 
     function closeCommandPalette() {
+      cmdPaletteCategory = null;
       if (cmdPaletteBackdrop) cmdPaletteBackdrop.classList.add("hidden");
       if (cmdPaletteModal) cmdPaletteModal.classList.add("hidden");
     }
@@ -8005,6 +8347,7 @@
     if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", () => openCommandPalette());
     if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", () => closeCommandPalette());
     if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", () => closeCommandPalette());
+    if (cmdPaletteBackBtn) cmdPaletteBackBtn.addEventListener("click", () => returnToCommandCategories());
     if (cmdPaletteInput) {
       cmdPaletteInput.addEventListener("input", () => { cmdPaletteIdx = 0; renderCommandPaletteList(); });
       cmdPaletteInput.addEventListener("keydown", (e) => {
@@ -8016,14 +8359,22 @@
           e.preventDefault();
           cmdPaletteIdx = (cmdPaletteIdx - 1 + Math.max(1, cmdPaletteItems.length)) % Math.max(1, cmdPaletteItems.length);
           renderCommandPaletteList();
+        } else if ((e.key === "Backspace" || e.key === "ArrowLeft") && !cmdPaletteInput.value && cmdPaletteCategory) {
+          e.preventDefault();
+          returnToCommandCategories();
         } else if (e.key === "Enter" && cmdPaletteItems[cmdPaletteIdx]) {
           e.preventDefault();
           const chosen = cmdPaletteItems[cmdPaletteIdx];
-          closeCommandPalette();
-          chosen.run();
+          if (chosen.isCategory) {
+            chosen.run();
+          } else {
+            closeCommandPalette();
+            chosen.run();
+          }
         } else if (e.key === "Escape") {
           e.preventDefault();
-          closeCommandPalette();
+          if (cmdPaletteCategory) returnToCommandCategories();
+          else closeCommandPalette();
         }
       });
     }
@@ -8035,7 +8386,8 @@
           else openCommandPalette();
         }
       } else if (e.key === "Escape" && cmdPaletteModal && !cmdPaletteModal.classList.contains("hidden")) {
-        closeCommandPalette();
+        if (cmdPaletteCategory) returnToCommandCategories();
+        else closeCommandPalette();
       }
     });
 
@@ -8049,8 +8401,8 @@
     const tourNextBtn = document.getElementById("tourNextBtn");
     const TOUR_STEPS = [
       { title: "Live Voice Help", body: "Tap Start Call anytime for natural voice tutoring in English or Roman Urdu. Interrupt Olirm whenever you want." },
-      { title: "Past Papers & Paper AI", body: "Open the folder icon on the sidebar to browse 2,918+ papers by campus, filter by exam type/year, bookmark, or double-click any paper to ask Olirm AI." },
-      { title: "Quick Jump with Ctrl+K", body: "Press Ctrl+K (Cmd+K on Mac) anytime to jump to any campus, theme, call mode, voice, or chat." },
+      { title: "Past Papers & Paper AI", body: "Open the folder icon on the right sidebar to browse 2,918+ papers by campus, filter by exam type/year, bookmark, or double-click any paper to ask Olirm AI." },
+      { title: "Quick Search Menu", body: "Click Search in the top bar anytime to browse Voices, Models, Chats & History, Past Papers, and Themes with instant sub-options." },
       { title: "Your Themes & Devices", body: "Pick from 6 interactive worlds, manage logged-in devices under Account, and copy deep links straight from any drawer header." },
     ];
     let tourStepIdx = 0;
