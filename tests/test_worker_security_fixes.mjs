@@ -1256,10 +1256,12 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
 
 // ===== Static Frontend Checks: Zero innerHTML & Zero Token/Secret Persistence in localStorage =====
 {
-  for (const f of ["docs/app.js", "docs/olirm-ui.js", "docs/voice-app.html", "docs/index.html"]) {
+  for (const f of ["docs/app-boot.js", "docs/app.js", "docs/olirm-ui.js", "docs/voice-app.html", "docs/index.html"]) {
     const txt = fs.readFileSync(path.resolve(f), "utf8");
     assert.ok(!/\.(innerHTML|outerHTML)\s*[+=]|insertAdjacentHTML/.test(txt), `${f} must not use innerHTML/outerHTML/insertAdjacentHTML`);
   }
+  const bootJs = fs.readFileSync(path.resolve("docs/app-boot.js"), "utf8");
+  assert.ok(!/nuvos_mobile_secret|nuvos_auth_token|olirm_csrf_token/.test(bootJs), "docs/app-boot.js must never touch or persist secret/auth tokens");
   const appJs = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
   assert.ok(!/localStorage\.setItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not persist nuvos_mobile_secret in localStorage");
   assert.ok(!/localStorage\.getItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not read nuvos_mobile_secret from localStorage");
@@ -1309,7 +1311,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(regularUser.is_admin, false, "Non-admin user must have is_admin=false");
 
   const privateEmail = "abdullahkhalid4039" + "@gmail.com";
-  for (const f of ["docs/voice-app.html", "docs/app.js", "docs/index.html", "docs/olirm-ui.js"]) {
+  for (const f of ["docs/app-boot.js", "docs/voice-app.html", "docs/app.js", "docs/index.html", "docs/olirm-ui.js"]) {
     const txt = fs.readFileSync(path.resolve(f), "utf8");
     assert.ok(!txt.toLowerCase().includes(privateEmail.toLowerCase()), `${f} must never expose the admin email address`);
   }
@@ -1367,4 +1369,113 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes('btn.addEventListener("click", (e) => {\r\n          e.stopPropagation();') || appSrc.includes('btn.addEventListener("click", (e) => {\n          e.stopPropagation();'), "docs/app.js must stop propagation on command palette item clicks");
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR).");
+// ===== Zero-Flicker Pre-Paint Boot & Instant Refresh Flow =====
+{
+  const bootSrc = fs.readFileSync(path.resolve("docs/app-boot.js"), "utf8");
+  function runBootSim({ cookie = "", hash = "", storage = {} } = {}) {
+    const docClasses = new Set();
+    const bodyClasses = new Set();
+    const metaAttrs = {};
+    const docEl = {
+      dataset: {},
+      classList: {
+        add: (c) => docClasses.add(c),
+        remove: (c) => docClasses.delete(c),
+        contains: (c) => docClasses.has(c),
+      },
+    };
+    const body = {
+      dataset: { theme: "light" },
+      classList: {
+        add: (c) => bodyClasses.add(c),
+        remove: (c) => bodyClasses.delete(c),
+        contains: (c) => bodyClasses.has(c),
+      },
+    };
+    const store = { ...storage };
+    const simCtx = vm.createContext({
+      URLSearchParams,
+      String,
+      Boolean,
+      JSON,
+      window: { location: { hash } },
+      document: {
+        cookie,
+        documentElement: docEl,
+        body,
+        querySelector: (sel) =>
+          sel === 'meta[name="theme-color"]'
+            ? { setAttribute: (k, v) => { metaAttrs[k] = v; } }
+            : null,
+      },
+      localStorage: {
+        getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      },
+    });
+    vm.runInContext(bootSrc, simCtx, { filename: "app-boot.js" });
+    return { docEl, body, docClasses, bodyClasses, metaAttrs };
+  }
+
+  // Logged-in user with cookie + cached theme -> boots straight into #appShell with exact theme
+  const loggedIn = runBootSim({
+    cookie: "olirm_csrf=sample_csrf_val",
+    storage: {
+      nuvos_auth_user: JSON.stringify({ id: "u123" }),
+      olirm_prefs_u_u123: JSON.stringify({ design_theme: "mint" }),
+    },
+  });
+  assert.equal(loggedIn.docEl.dataset.bootView, "app");
+  assert.equal(loggedIn.body.dataset.theme, "mint");
+  assert.equal(loggedIn.docClasses.has("boot-no-transition"), true);
+  assert.equal(loggedIn.metaAttrs.content, "#88e224");
+
+  // Guest user -> boots straight into #appShell with guest theme
+  const guest = runBootSim({
+    storage: {
+      olirm_guest_mode: "1",
+      olirm_prefs_guest: JSON.stringify({ design_theme: "sunset" }),
+    },
+  });
+  assert.equal(guest.docEl.dataset.bootView, "app");
+  assert.equal(guest.body.dataset.theme, "sunset");
+
+  // Logged-out user -> boots straight into #authShell
+  const loggedOut = runBootSim({});
+  assert.equal(loggedOut.docEl.dataset.bootView, "auth");
+
+  // Verification / reset links -> leave bootView unset so exact pane opens without flashing login
+  const verify = runBootSim({ hash: "#verify_token=tok123", cookie: "olirm_csrf=sample" });
+  assert.equal(verify.docEl.dataset.bootView, undefined);
+  const reset = runBootSim({ hash: "#reset_token=rst123" });
+  assert.equal(reset.docEl.dataset.bootView, undefined);
+
+  // Auth error hash -> forces auth view even if stale cookie exists
+  const authErr = runBootSim({ hash: "#auth_error=expired", cookie: "olirm_csrf=sample" });
+  assert.equal(authErr.docEl.dataset.bootView, "auth");
+
+  // Structural checks across voice-app.html, app.js, and sw.js
+  const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
+  assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
+  assert.ok(htmlSrc.includes('./app.js?v=47'), "voice-app.html must load ./app.js?v=47");
+  assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
+  assert.ok(!/<script(?![^>]*src=)(?![^>]*type="application\/(?:json|ld\+json)")/i.test(htmlSrc), "voice-app.html must have zero inline executable scripts (CSP)");
+
+  const appSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(appSrc.includes("function hasLikelyCookieSession()"), "app.js must define hasLikelyCookieSession()");
+  assert.ok(appSrc.includes("function clearBootViewLock()"), "app.js must define clearBootViewLock()");
+  assert.ok(appSrc.includes("function expireClientCsrfCookies()"), "app.js must expire CSRF cookies on clearAuthSession()");
+  assert.ok(!appSrc.includes("setTimeout(() => applyDeepLinkFromHash(), 350)"), "app.js must not delay deep-link restore by 350ms");
+  const runAuthIdx = appSrc.indexOf("function runAuthGate()");
+  const pageshowIdx = appSrc.indexOf('window.addEventListener("pageshow"', runAuthIdx);
+  assert.ok(runAuthIdx > 0 && pageshowIdx > runAuthIdx);
+  const runAuthBody = appSrc.slice(runAuthIdx, pageshowIdx);
+  assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
+
+  const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
+  assert.ok(swSrc.includes('olirm-shell-v51'), "sw.js must bump CACHE_NAME to olirm-shell-v51");
+  assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
+  assert.ok(swSrc.includes('./app.js?v=47'), "sw.js must precache ./app.js?v=47");
+  assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh).");

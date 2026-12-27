@@ -3084,6 +3084,12 @@
     .res-btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
     .res-btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
     .hidden { display: none !important; }
+    html.boot-no-transition,
+    html.boot-no-transition * { transition: none !important; }
+    html[data-boot-view="app"] #appShell.hidden { display: flex !important; }
+    html[data-boot-view="app"] #authShell { display: none !important; }
+    html[data-boot-view="auth"] #authShell.hidden { display: flex !important; }
+    html[data-boot-view="auth"] #appShell { display: none !important; }
 
     /* ======================================================================
        Universal Translucent Glossy Jelly UI (Bars, Drawers, Boxes & Buttons)
@@ -4481,6 +4487,7 @@
   </style>
 </head>
 <body data-theme="light">
+  <script src="./app-boot.js?v=1"></script>
   <canvas id="themeAmbientCanvas" aria-hidden="true"></canvas>
   <div class="auth-shell hidden" id="authShell">
     <div class="auth-backdrop-word" aria-hidden="true"><span id="authTypeText"></span><span class="auth-type-caret" id="authTypeCaret"></span></div>
@@ -5395,6 +5402,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=48" defer></script>
+  <script src="./app.js?v=49" defer></script>
 </body>
 </html>
