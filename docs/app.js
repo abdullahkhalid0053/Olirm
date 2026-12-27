@@ -217,7 +217,8 @@
     // Voice & mode preferences + Account popover (DOM nodes only)
     const VOICE_STORAGE_KEY = "nuvos_voice_v2";
     const MODE_STORAGE_KEY = "nuvos_call_mode";
-    const ALLOWED_VOICE_LIST = ["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck"];
+    const ALLOWED_VOICE_LIST = ["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck", "FishEGirl"];
+    const OWNER_ONLY_VOICE_LIST = ["FishEGirl"];
     const ALLOWED_MODE_LIST = ["assistant", "translator", "tutor"];
     const MODE_CONFIG = {
       assistant: {
@@ -241,10 +242,19 @@
       tutor: MODE_CONFIG.tutor.defaultVoice,
       translator: MODE_CONFIG.translator.defaultVoice,
     };
+    function canUseOwnerVoice() {
+      return Boolean(!guestMode && currentUser && currentUser.can_use_owner_voice === true);
+    }
+    function isVoiceSelectable(v) {
+      return (
+        ALLOWED_VOICE_LIST.indexOf(v) !== -1 &&
+        (OWNER_ONLY_VOICE_LIST.indexOf(v) === -1 || canUseOwnerVoice())
+      );
+    }
     function getVoiceForMode(mode) {
       const cfg = MODE_CONFIG[mode] || MODE_CONFIG.assistant;
       const v = modeVoices[mode];
-      return ALLOWED_VOICE_LIST.indexOf(v) !== -1 ? v : cfg.defaultVoice;
+      return isVoiceSelectable(v) ? v : cfg.defaultVoice;
     }
     let selectedVoice = MODE_CONFIG.assistant.defaultVoice;
     let selectedCallMode = "assistant";
@@ -547,7 +557,7 @@
       if (!p) return;
       if (p.mode_voices && typeof p.mode_voices === "object") {
         ALLOWED_MODE_LIST.forEach((m) => {
-          if (p.mode_voices[m] && ALLOWED_VOICE_LIST.indexOf(p.mode_voices[m]) !== -1) {
+          if (p.mode_voices[m] && isVoiceSelectable(p.mode_voices[m])) {
             modeVoices[m] = p.mode_voices[m];
           }
         });
@@ -558,7 +568,7 @@
       if (p.call_mode && ALLOWED_MODE_LIST.indexOf(p.call_mode) !== -1) {
         selectedCallMode = p.call_mode;
       }
-      if (p.voice_style && ALLOWED_VOICE_LIST.indexOf(p.voice_style) !== -1) {
+      if (p.voice_style && isVoiceSelectable(p.voice_style)) {
         selectedVoice = p.voice_style;
         modeVoices[selectedCallMode] = p.voice_style;
       } else {
@@ -620,9 +630,28 @@
     }
 
     function refreshPickerChips() {
+      const ownerUnlocked = canUseOwnerVoice();
+      if (!isVoiceSelectable(selectedVoice)) {
+        selectedVoice = getVoiceForMode(selectedCallMode);
+      }
       if (voicePicker) {
+        voicePicker.querySelectorAll("[data-owner-voice=\"1\"]").forEach((btn) => {
+          btn.classList.toggle("voice-locked", !ownerUnlocked);
+          btn.setAttribute("aria-disabled", ownerUnlocked ? "false" : "true");
+        });
+        const lockPill = document.getElementById("ownerVoiceLockPill");
+        if (lockPill) lockPill.classList.toggle("hidden", ownerUnlocked);
+        const ownerTag = document.getElementById("ownerVoiceTag");
+        if (ownerTag) ownerTag.textContent = ownerUnlocked ? "Owner Only" : "Locked";
+        const ownerSub = document.getElementById("ownerVoiceSub");
+        if (ownerSub) {
+          ownerSub.textContent = ownerUnlocked
+            ? "Exclusive playful custom voice \u2014 unlocked for your account"
+            : "Private exclusive voice \u2014 owner access only";
+        }
         voicePicker.querySelectorAll("[data-voice-choice]").forEach((btn) => {
-          btn.classList.toggle("active", btn.getAttribute("data-voice-choice") === selectedVoice);
+          const val = btn.getAttribute("data-voice-choice");
+          btn.classList.toggle("active", val === selectedVoice && isVoiceSelectable(val));
         });
       }
       if (modePicker) {
@@ -2149,6 +2178,18 @@
         const btn = e.target.closest("[data-voice-choice]");
         if (!btn) return;
         const v = btn.getAttribute("data-voice-choice") || getVoiceForMode(selectedCallMode);
+        if (OWNER_ONLY_VOICE_LIST.indexOf(v) !== -1 && !canUseOwnerVoice()) {
+          if (!callLive && statusText) {
+            const prev = statusText.textContent;
+            statusText.textContent = "This voice is locked (owner only).";
+            setTimeout(() => {
+              if (!callLive && statusText.textContent === "This voice is locked (owner only).") {
+                statusText.textContent = prev || "Tap Start Call to talk";
+              }
+            }, 2200);
+          }
+          return;
+        }
         if (ALLOWED_VOICE_LIST.indexOf(v) === -1) return;
         selectedVoice = v;
         modeVoices[selectedCallMode] = v;
@@ -6420,6 +6461,78 @@
           ctx.lineWidth = 2.4;
           ctx.lineCap = "round";
           ctx.beginPath(); ctx.arc(0, 20, 5, 0.25, Math.PI - 0.25); ctx.stroke();
+          ctx.restore();
+        } else if (kind === "voice-egirl") {
+          // Glossy fuchsia-violet heart-ear kitty-crown mascot for the owner-exclusive E-girl voice
+          const rr = r * 0.96;
+          ctx.save();
+          ctx.fillStyle = "rgba(76,29,149,0.28)";
+          ctx.beginPath(); ctx.ellipse(0, rr * 1.06, rr * 0.86, 7.5, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+          // Twin cat/heart ears
+          [-1, 1].forEach((dir) => {
+            ctx.save();
+            ctx.translate(dir * rr * 0.56, -rr * 0.66);
+            ctx.rotate(dir * 0.28);
+            const eg = ctx.createLinearGradient(0, -18, 0, 14);
+            eg.addColorStop(0, "#fae8ff");
+            eg.addColorStop(0.55, "#d946ef");
+            eg.addColorStop(1, "#6b21a8");
+            ctx.fillStyle = eg;
+            ctx.beginPath();
+            ctx.moveTo(0, -18);
+            ctx.lineTo(13, 10);
+            ctx.lineTo(-13, 10);
+            ctx.closePath();
+            ctx.fill();
+            ctx.lineWidth = 1.6;
+            ctx.strokeStyle = "rgba(255,255,255,0.65)";
+            ctx.stroke();
+            ctx.fillStyle = "rgba(255,209,240,0.85)";
+            ctx.beginPath();
+            ctx.moveTo(0, -9);
+            ctx.lineTo(6.5, 6);
+            ctx.lineTo(-6.5, 6);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          });
+          // Glossy violet-pink sphere body
+          const bg = ctx.createRadialGradient(-rr * 0.28, -rr * 0.32, rr * 0.1, 0, 0, rr * 1.05);
+          bg.addColorStop(0, "#fdf4ff");
+          bg.addColorStop(0.32, "#e879f9");
+          bg.addColorStop(0.72, "#a21caf");
+          bg.addColorStop(1, "#4c1d95");
+          ctx.fillStyle = bg;
+          ctx.beginPath(); ctx.arc(0, 4, rr * 0.88, 0, Math.PI * 2); ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = "rgba(255,255,255,0.72)";
+          ctx.stroke();
+          // Soft blush & playful eyes + wink
+          ctx.save();
+          ctx.fillStyle = "rgba(251,113,133,0.48)";
+          [-18, 18].forEach((bx) => {
+            ctx.beginPath(); ctx.ellipse(bx, 11, 7.5, 4.2, 0, 0, Math.PI * 2); ctx.fill();
+          });
+          ctx.fillStyle = "#2e1065";
+          ctx.beginPath(); ctx.ellipse(-12, 2, 4.6, 6.2, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath(); ctx.arc(-13.5, -0.5, 2, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = "#2e1065";
+          ctx.lineWidth = 2.6;
+          ctx.lineCap = "round";
+          ctx.beginPath(); ctx.arc(12, 4, 5.2, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke();
+          ctx.beginPath(); ctx.arc(0, 11, 5.2, 0.22, Math.PI - 0.22); ctx.stroke();
+          ctx.restore();
+          // Tiny gold crown spark
+          ctx.save();
+          ctx.translate(0, -rr * 0.82);
+          ctx.fillStyle = "#fde047";
+          ctx.beginPath();
+          ctx.moveTo(-10, 4); ctx.lineTo(-12, -8); ctx.lineTo(-4, -2);
+          ctx.lineTo(0, -11); ctx.lineTo(4, -2); ctx.lineTo(12, -8);
+          ctx.lineTo(10, 4); ctx.closePath();
+          ctx.fill();
           ctx.restore();
         }
 

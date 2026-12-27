@@ -2087,6 +2087,44 @@
     .showcase-stage[data-stage="bright"] {
       background: radial-gradient(circle at 50% 42%, #ffeca8 0%, #f7bc38 62%, #dd8209 100%);
     }
+    .showcase-stage[data-stage="egirl"] {
+      background: radial-gradient(circle at 50% 42%, #f5d0fe 0%, #c026d3 58%, #4c1d95 100%);
+    }
+    .showcase-lock-pill {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      z-index: 3;
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(17, 12, 24, 0.82);
+      color: #f8fafc;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+      pointer-events: none;
+    }
+    .showcase-card.voice-locked {
+      cursor: not-allowed;
+    }
+    .showcase-card.voice-locked .showcase-stage,
+    .showcase-card.voice-locked .showcase-body {
+      opacity: 0.78;
+    }
+    .showcase-card.voice-locked:hover {
+      transform: none;
+      box-shadow: var(--jelly-shadow-sm);
+    }
+    .showcase-card.voice-locked .showcase-lock-pill {
+      display: inline-flex;
+    }
+    .showcase-card.voice-locked .showcase-active-pill {
+      opacity: 0 !important;
+    }
     .showcase-watermark {
       position: absolute;
       left: 50%;
@@ -4214,6 +4252,21 @@
                   <span class="showcase-sub">Smooth, effortless &amp; natural &mdash; default for Translator</span>
                 </span>
               </button>
+              <button class="acc-chip showcase-card voice-locked" type="button" data-voice-choice="FishEGirl" data-owner-voice="1" id="ownerVoiceCard" aria-disabled="true">
+                <span class="showcase-stage" data-stage="egirl">
+                  <span class="showcase-watermark" aria-hidden="true">E-girl</span>
+                  <canvas class="showcase-art-canvas" data-mascot="voice-egirl" width="152" height="118" aria-hidden="true"></canvas>
+                  <span class="showcase-active-pill">Selected</span>
+                  <span class="showcase-lock-pill" id="ownerVoiceLockPill">&#128274; Locked</span>
+                </span>
+                <span class="showcase-body">
+                  <span class="showcase-title-row">
+                    <span class="showcase-title">E-girl</span>
+                    <span class="showcase-tag" id="ownerVoiceTag">Locked</span>
+                  </span>
+                  <span class="showcase-sub" id="ownerVoiceSub">Private exclusive voice &mdash; owner access only</span>
+                </span>
+              </button>
             </div>
             <div class="acc-sec hidden" id="changePwSection">
               <div class="acc-label">Change Password</div>
@@ -4407,6 +4460,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=38" defer></script>
+  <script src="./app.js?v=39" defer></script>
 </body>
 </html>

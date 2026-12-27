@@ -551,9 +551,30 @@ function normalizeLoginId(raw) {
   return cleaned;
 }
 
-function publicUserShape(row) {
+function isOwnerVoiceAllowed(user, env) {
+  if (!user) return false;
+  const raw = String((env && env.OWNER_VOICE_ALLOWLIST) || "").trim();
+  if (!raw) return false;
+  const allowSet = new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (!allowSet.size) return false;
+  const uid = String(user.id || "").trim().toLowerCase();
+  if (uid && allowSet.has(uid)) return true;
+  const provider = String(user.provider || "").trim().toLowerCase();
+  if (provider === "google" || provider === "apple") {
+    const email = String(user.email || "").trim().toLowerCase();
+    if (email && allowSet.has(email)) return true;
+  }
+  return false;
+}
+
+function publicUserShape(row, env = null) {
   const emailVal = String(row.email || "").trim() || (String(row.login_id || "").includes("@") ? String(row.login_id).trim() : "");
-  return {
+  const base = {
     id: row.id,
     login_id: row.login_id,
     email: emailVal,
@@ -561,6 +582,8 @@ function publicUserShape(row) {
     provider: row.provider || "password",
     role: row.role === "admin" ? "admin" : "user",
   };
+  base.can_use_owner_voice = env ? isOwnerVoiceAllowed(base, env) : false;
+  return base;
 }
 
 let securitySchemaReady = false;
@@ -883,7 +906,7 @@ async function requireAuth(request, env) {
   }
   if (!row) return null;
   return {
-    user: publicUserShape(row),
+    user: publicUserShape(row, env),
     tokenHash: row.token_hash,
   };
 }
@@ -1035,7 +1058,7 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
     };
   }
 
-  const shaped = publicUserShape(user);
+  const shaped = publicUserShape(user, env);
   await ensureEmailAccountIdentityMemory(env, shaped);
   return shaped;
 }
@@ -1289,7 +1312,7 @@ async function handleGoogleCallback(request, env, url, ctx = null) {
     });
     const sessionToken = await createSession(env, user.id);
     const csrfToken = await deriveSessionCsrfToken(sessionToken, env);
-    const prefs = await loadUserPreferences(env, user.id);
+    const prefs = await loadUserPreferences(env, user.id, user);
     await detectAndLogNewLogin(env, request, user, ctx);
     return redirectWithHash(
       returnTo,
@@ -1428,7 +1451,7 @@ async function handleAppleCallback(request, env, ctx = null) {
     });
     const sessionToken = await createSession(env, user.id);
     const csrfToken = await deriveSessionCsrfToken(sessionToken, env);
-    const prefs = await loadUserPreferences(env, user.id);
+    const prefs = await loadUserPreferences(env, user.id, user);
     await detectAndLogNewLogin(env, request, user, ctx);
     return redirectWithHash(
       returnTo,
@@ -1555,7 +1578,7 @@ async function handleSignup(request, env) {
     severity: "info",
     details: "Account created via password signup",
   });
-  const preferences = await loadUserPreferences(env, userId);
+  const preferences = await loadUserPreferences(env, userId, createdUser);
   return jsonResponseWithCookies(
     {
       ok: true,
@@ -1668,12 +1691,12 @@ async function handleLogin(request, env, ctx = null) {
     await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ?")
       .bind(loginId)
       .run();
-    const shaped = publicUserShape(user);
+    const shaped = publicUserShape(user, env);
     await ensureEmailAccountIdentityMemory(env, shaped);
     const token = await createSession(env, user.id);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, shaped, ctx);
-    const preferences = await loadUserPreferences(env, user.id);
+    const preferences = await loadUserPreferences(env, user.id, shaped);
     return jsonResponseWithCookies(
       {
         ok: true,
@@ -1777,7 +1800,7 @@ async function handleGoogleAuth(request, env, ctx = null) {
     const token = await createSession(env, user.id);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, user, ctx);
-    const preferences = await loadUserPreferences(env, user.id);
+    const preferences = await loadUserPreferences(env, user.id, user);
     return jsonResponseWithCookies(
       { ok: true, token, csrf_token: csrfToken, user, preferences },
       200,
@@ -1834,7 +1857,7 @@ async function handleAppleAuth(request, env, ctx = null) {
     const token = await createSession(env, user.id);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, user, ctx);
-    const preferences = await loadUserPreferences(env, user.id);
+    const preferences = await loadUserPreferences(env, user.id, user);
     return jsonResponseWithCookies(
       { ok: true, token, csrf_token: csrfToken, user, preferences },
       200,
@@ -1863,7 +1886,7 @@ async function handleAuthMe(request, env) {
   const extraCookies = cookies[CSRF_COOKIE_NAME] === csrfToken
     ? []
     : buildSessionCookieHeaders("", csrfToken);
-  const preferences = await loadUserPreferences(env, auth.user.id);
+  const preferences = await loadUserPreferences(env, auth.user.id, auth.user);
   return jsonResponseWithCookies(
     { ok: true, user: auth.user, csrf_token: csrfToken, preferences },
     200,
@@ -2123,7 +2146,9 @@ async function handleAdminSummary(request, env, ctx = null) {
   });
 }
 
-const ALLOWED_VOICES = new Set(["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck"]);
+const GEMINI_PREBUILT_VOICES = new Set(["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck"]);
+const OWNER_ONLY_VOICES = new Set(["FishEGirl"]);
+const ALLOWED_VOICES = new Set(["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck", "FishEGirl"]);
 const ALLOWED_THEMES = new Set(["light", "cosmic", "aurora", "midnight", "pink", "ocean", "sunset", "mint", "gold", "wine"]);
 const ALLOWED_CALL_MODES = new Set(["assistant", "translator", "tutor"]);
 const MODE_DEFAULT_VOICES = {
@@ -2132,7 +2157,7 @@ const MODE_DEFAULT_VOICES = {
   translator: "Aoede",
 };
 const FISH_VOICE_MODELS = {
-  Achernar: "98655a12fa944e26b274c535e5e03842", // Cute (E-girl) — default for FAST Guide
+  FishEGirl: "98655a12fa944e26b274c535e5e03842", // Owner-only exclusive Fish Audio voice
 };
 const FISH_TTS_MODEL = "s2.1-pro-free";
 const MODE_GREETINGS = {
@@ -2145,7 +2170,7 @@ function defaultUserPreferences() {
   return { design_theme: "light", voice_style: "Achernar", call_mode: "assistant" };
 }
 
-async function loadUserPreferences(env, userId) {
+async function loadUserPreferences(env, userId, user = null) {
   const def = defaultUserPreferences();
   if (!env || !env.DB || !userId) return def;
   try {
@@ -2156,9 +2181,13 @@ async function loadUserPreferences(env, userId) {
       .bind(userId)
       .first();
     if (!row) return def;
+    let voiceStyle = ALLOWED_VOICES.has(row.voice_style) ? row.voice_style : def.voice_style;
+    if (OWNER_ONLY_VOICES.has(voiceStyle) && !isOwnerVoiceAllowed(user, env)) {
+      voiceStyle = def.voice_style;
+    }
     return {
       design_theme: ALLOWED_THEMES.has(row.design_theme) ? row.design_theme : def.design_theme,
-      voice_style: ALLOWED_VOICES.has(row.voice_style) ? row.voice_style : def.voice_style,
+      voice_style: voiceStyle,
       call_mode: ALLOWED_CALL_MODES.has(row.call_mode) ? row.call_mode : def.call_mode,
     };
   } catch {
@@ -2178,7 +2207,15 @@ async function handleUpdatePreferences(request, env) {
   const { data: body, errorResponse } = await parseJsonOrError(request);
   if (errorResponse) return errorResponse;
 
-  const current = await loadUserPreferences(env, auth.user.id);
+  if (
+    typeof body.voice_style === "string" &&
+    OWNER_ONLY_VOICES.has(body.voice_style) &&
+    !isOwnerVoiceAllowed(auth.user, env)
+  ) {
+    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
+  }
+
+  const current = await loadUserPreferences(env, auth.user.id, auth.user);
   const next = {
     design_theme:
       typeof body.design_theme === "string" && ALLOWED_THEMES.has(body.design_theme)
@@ -4374,6 +4411,18 @@ async function handleCreateSession(request, env) {
   const expireTime = new Date(nowMs + 20 * 60 * 1000).toISOString();
   const newSessionExpireTime = new Date(nowMs + 2 * 60 * 1000).toISOString();
   const requestedVoice = String(body.voice || "").trim();
+  const ownerAllowed = !guestMode && Boolean(auth && isOwnerVoiceAllowed(auth.user, env));
+  const wantsOwnerVoice = OWNER_ONLY_VOICES.has(requestedVoice);
+  if (wantsOwnerVoice && !ownerAllowed) {
+    await recordSecurityEvent(env, request, {
+      userId: guestMode ? null : auth.user.id,
+      loginId: guestMode ? "guest" : auth.user.login_id,
+      eventType: "locked_voice_blocked",
+      severity: "warning",
+      details: "Blocked locked voice request on /api/session",
+    });
+    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
+  }
   const requestedMode = String(body.mode || "assistant").trim().toLowerCase();
   const activeMode = ALLOWED_MODES.has(requestedMode) ? requestedMode : "assistant";
   const systemPrompt = buildPublicPrompt(
@@ -4395,7 +4444,9 @@ async function handleCreateSession(request, env) {
   const baseVoices = [modeDefaultVoice, "Achernar", "Zephyr", "Aoede", "Vindemiatrix"].filter(
     (v, i, a) => a.indexOf(v) === i
   );
-  const voices = ALLOWED_VOICES.has(requestedVoice)
+  const voices = wantsOwnerVoice
+    ? baseVoices
+    : GEMINI_PREBUILT_VOICES.has(requestedVoice)
     ? [requestedVoice].concat(baseVoices.filter((v) => v !== requestedVoice))
     : baseVoices;
   // Fastest tuning first (quick end-of-speech + no hidden thinking delay), then safe fallbacks
@@ -4480,15 +4531,17 @@ async function handleCreateSession(request, env) {
           "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
           encodeURIComponent(data.name);
 
-        const fishRefId = FISH_VOICE_MODELS[voice] || "";
+        const sessionVoice = wantsOwnerVoice ? requestedVoice : voice;
         const ttsProvider =
-          fishRefId && String(env.FISH_API_KEY || "").trim() && att.tx ? "fish" : "gemini";
+          wantsOwnerVoice && ownerAllowed && String(env.FISH_API_KEY || "").trim() && att.tx
+            ? "fish"
+            : "gemini";
 
         console.log(
           JSON.stringify({
             event: "session_created",
             model,
-            voice,
+            voice: sessionVoice,
             ttsProvider,
             fastVad: att.fastVad,
             noThink: att.noThink,
@@ -4504,7 +4557,7 @@ async function handleCreateSession(request, env) {
           saved: false,
           token: data.name,
           model,
-          voice,
+          voice: sessionVoice,
           tts_provider: ttsProvider,
           mode: activeMode,
           low_latency: att.fastVad,
@@ -4524,33 +4577,27 @@ async function handleCreateSession(request, env) {
 }
 
 async function handleFishTts(request, env) {
-  const guestMode = isGuestRequest(request) && !extractBearerToken(request);
-  const auth = guestMode ? null : await requireAuth(request, env);
-  if (!auth && !guestMode) {
-    return jsonResponse({ ok: false, error: "Please log in to use Olirm." }, 401);
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+  }
+  if (!isOwnerVoiceAllowed(auth.user, env)) {
+    await recordSecurityEvent(env, request, {
+      userId: auth.user.id,
+      loginId: auth.user.login_id,
+      eventType: "locked_voice_blocked",
+      severity: "warning",
+      details: "Blocked locked voice request on /api/tts/fish",
+    });
+    return jsonResponse({ ok: false, error: "This voice is locked." }, 403);
   }
   const ipHash = await getClientIpHash(request);
-  if (guestMode) {
-    const rlGuest = enforceGuestIpRateLimit(
-      "guest:tts:10m:" + ipHash,
-      60,
-      10 * 60 * 1000
-    );
-    if (!rlGuest.allowed) {
-      return jsonResponse(
-        { ok: false, guest_rate_limited: true, error: "Guest voice limit reached. Try again shortly." },
-        429,
-        { "Retry-After": String(rlGuest.retryAfterSec) }
-      );
-    }
-  } else {
-    const [rlUser, rlIp] = await Promise.all([
-      enforceRateLimit(env, "rl:tts:u:" + auth.user.id, 180, 10 * 60 * 1000),
-      enforceRateLimit(env, "rl:tts:ip:" + ipHash, 240, 10 * 60 * 1000),
-    ]);
-    if (!rlUser.allowed) return rateLimitResponse(rlUser.retryAfterSec);
-    if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
-  }
+  const [rlUser, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:tts:u:" + auth.user.id, 180, 10 * 60 * 1000),
+    enforceRateLimit(env, "rl:tts:ip:" + ipHash, 240, 10 * 60 * 1000),
+  ]);
+  if (!rlUser.allowed) return rateLimitResponse(rlUser.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
 
   const fishKey = String(env.FISH_API_KEY || "").trim();
   if (!fishKey) {
@@ -4563,7 +4610,7 @@ async function handleFishTts(request, env) {
   if (!text || text.length > 1200) {
     return jsonResponse({ ok: false, error: "Invalid text length." }, 400);
   }
-  const voice = String(body.voice || "Achernar").trim();
+  const voice = String(body.voice || "FishEGirl").trim();
   const referenceId = FISH_VOICE_MODELS[voice] || "";
   if (!referenceId) {
     return jsonResponse({ ok: false, error: "Unsupported voice." }, 400);
