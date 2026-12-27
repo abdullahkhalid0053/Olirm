@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -57,6 +57,7 @@ const {
   verifyCsrfAndOrigin,
   createSession,
   isAdminUser,
+  publicUserShape,
   handleSignup,
   handleLogin,
   handleVerifyEmail,
@@ -1294,4 +1295,51 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual).");
+// ===== publicUserShape is_admin, Admin Email Privacy, Admin 2FA UI & Local QR Matrix =====
+{
+  const admEnv = { ADMIN_EMAILS: "owner-admin@test.example" };
+  const verifiedAdmin = publicUserShape({ id: "u1", login_id: "owner-admin@test.example", email: "owner-admin@test.example", provider: "google", role: "user", email_verified: 1 }, admEnv);
+  assert.equal(verifiedAdmin.is_admin, true, "Verified ADMIN_EMAILS match must set is_admin=true");
+  assert.ok(!JSON.stringify(verifiedAdmin).includes("ADMIN_EMAILS"), "Must never leak ADMIN_EMAILS key");
+
+  const unverifiedAdmin = publicUserShape({ id: "u2", login_id: "owner-admin@test.example", email: "owner-admin@test.example", provider: "password", role: "user", email_verified: 0 }, admEnv);
+  assert.equal(unverifiedAdmin.is_admin, false, "Unverified email must not get is_admin=true");
+
+  const regularUser = publicUserShape({ id: "u3", login_id: "student@test.example", email: "student@test.example", provider: "google", role: "user", email_verified: 1 }, admEnv);
+  assert.equal(regularUser.is_admin, false, "Non-admin user must have is_admin=false");
+
+  const privateEmail = "abdullahkhalid4039" + "@gmail.com";
+  for (const f of ["docs/voice-app.html", "docs/app.js", "docs/index.html", "docs/olirm-ui.js"]) {
+    const txt = fs.readFileSync(path.resolve(f), "utf8");
+    assert.ok(!txt.toLowerCase().includes(privateEmail.toLowerCase()), `${f} must never expose the admin email address`);
+  }
+
+  const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
+  for (const id of ["admin2faSection", "admin2faSetupBtn", "admin2faQrCanvas", "admin2faEnableBtn", "admin2faRecoveryBox", "admin2faVerifyBox"]) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `docs/voice-app.html must include #${id}`);
+  }
+
+  const appSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(appSrc.includes("function buildLocalQrMatrix("), "docs/app.js must include local QR encoder");
+  assert.ok(appSrc.includes("function renderLocalQrCanvas("), "docs/app.js must include local QR canvas renderer");
+  assert.ok(appSrc.includes("async function loadAdmin2faStatus()"), "docs/app.js must include loadAdmin2faStatus");
+
+  const fnStart = appSrc.indexOf("function buildLocalQrMatrix(text)");
+  const fnEnd = appSrc.indexOf("\n    function renderLocalQrCanvas(", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, "Could not locate buildLocalQrMatrix source block");
+  const qrCtx = vm.createContext({ TextEncoder, Uint8Array, Array, Math, Error, String });
+  vm.runInContext(appSrc.slice(fnStart, fnEnd), qrCtx);
+  const sampleUri = "otpauth://totp/Olirm:admin%40test.example?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Olirm&algorithm=SHA1&digits=6&period=30";
+  const mat = qrCtx.buildLocalQrMatrix(sampleUri);
+  assert.ok(Array.isArray(mat) && mat.length >= 21 && mat.length === mat[0].length, "QR matrix must be square and >= 21x21");
+  const n = mat.length;
+  // Verify 7x7 finder pattern corners (outer border dark, inner 3x3 dark)
+  for (const [tr, tc] of [[0, 0], [0, n - 7], [n - 7, 0]]) {
+    assert.equal(mat[tr][tc], 1);
+    assert.equal(mat[tr + 6][tc + 6], 1);
+    assert.equal(mat[tr + 3][tc + 3], 1);
+    assert.equal(mat[tr + 1][tc + 1], 0);
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR).");

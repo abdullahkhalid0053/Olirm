@@ -2308,6 +2308,8 @@
         if (drawerAuthActions) drawerAuthActions.classList.toggle("hidden", guestMode || !AUTH_REQUIRED);
         if (drawerGuestActions) drawerGuestActions.classList.toggle("hidden", !guestMode);
         if (!guestMode && typeof loadActiveDevices === "function") loadActiveDevices();
+        if (!guestMode && typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
+        if (!guestMode && typeof loadAdmin2faStatus === "function") loadAdmin2faStatus();
       } else if (panelName === "resources") {
         loadResourcesManifest();
       } else if (isChat) {
@@ -4492,6 +4494,7 @@
       currentUser = user || null;
       if (csrf) setStoredCsrf(csrf);
       if (user) setStoredUser(user);
+      if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
     }
 
     function clearAuthSession() {
@@ -4499,6 +4502,7 @@
       isAuthenticated = false;
       currentUser = null;
       csrfToken = "";
+      if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       try {
         localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
         localStorage.removeItem(LEGACY_CSRF_STORAGE_KEY);
@@ -4586,6 +4590,7 @@
       const enteringFromHidden = Boolean(appShell && appShell.classList.contains("hidden"));
       setStoredGuestMode(true);
       currentUser = null;
+      if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       const guestPrefs = loadScopedPreferences("guest");
       if (guestPrefs) {
         applyUserPreferences(guestPrefs, "guest", enteringFromHidden);
@@ -4648,6 +4653,7 @@
       try { localStorage.setItem(ONBOARDED_STORAGE_KEY, "1"); } catch (_) {}
       currentUser = user || null;
       if (user) setStoredUser(user);
+      if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       if (serverPrefs) {
         applyUserPreferences(serverPrefs, user && user.id, enteringFromHidden);
       } else if (user && user.id) {
@@ -7602,6 +7608,568 @@
     const refreshDevicesBtn = document.getElementById("refreshDevicesBtn");
     if (refreshDevicesBtn) refreshDevicesBtn.addEventListener("click", () => loadActiveDevices());
 
+    // ===== Local Zero-Dependency QR Encoder (ISO/IEC 18004 Byte Mode, ECC-L, V1-V10) =====
+    function buildLocalQrMatrix(text) {
+      const bytes = Array.from(new TextEncoder().encode(String(text || "")));
+      const specs = [
+        [1, 19, 7, [[1, 19]], []],
+        [2, 34, 10, [[1, 34]], [6, 18]],
+        [3, 55, 15, [[1, 55]], [6, 22]],
+        [4, 80, 20, [[1, 80]], [6, 26]],
+        [5, 108, 26, [[1, 108]], [6, 30]],
+        [6, 136, 18, [[2, 68]], [6, 34]],
+        [7, 156, 20, [[2, 78]], [6, 22, 38]],
+        [8, 194, 24, [[2, 97]], [6, 24, 42]],
+        [9, 232, 30, [[2, 116]], [6, 26, 46]],
+        [10, 274, 18, [[2, 68], [2, 69]], [6, 28, 50]],
+      ];
+      let spec = null;
+      for (const s of specs) {
+        const lenBits = s[0] <= 9 ? 8 : 16;
+        const maxBits = s[1] * 8;
+        if (4 + lenBits + bytes.length * 8 <= maxBits) { spec = s; break; }
+      }
+      if (!spec) throw new Error("QR payload too long.");
+      const [ver, totalData, ecPerBlock, blockGroups, alignCoords] = spec;
+      const size = ver * 4 + 17;
+
+      const gfExp = new Uint8Array(512);
+      const gfLog = new Uint8Array(256);
+      let x = 1;
+      for (let i = 0; i < 255; i++) {
+        gfExp[i] = x;
+        gfLog[x] = i;
+        x <<= 1;
+        if (x & 0x100) x ^= 0x11d;
+      }
+      for (let i = 255; i < 512; i++) gfExp[i] = gfExp[i - 255];
+      const gfMul = (a, b) => (a === 0 || b === 0 ? 0 : gfExp[gfLog[a] + gfLog[b]]);
+      const polyMul = (p, q) => {
+        const out = new Array(p.length + q.length - 1).fill(0);
+        for (let i = 0; i < p.length; i++) {
+          for (let j = 0; j < q.length; j++) out[i + j] ^= gfMul(p[i], q[j]);
+        }
+        return out;
+      };
+      const rsGenPoly = (deg) => {
+        let g = [1];
+        for (let i = 0; i < deg; i++) g = polyMul(g, [1, gfExp[i]]);
+        return g;
+      };
+      const rsCompute = (data, deg) => {
+        const gen = rsGenPoly(deg);
+        const rem = new Array(deg).fill(0);
+        for (const b of data) {
+          const factor = b ^ rem.shift();
+          rem.push(0);
+          for (let j = 0; j < deg; j++) rem[j] ^= gfMul(gen[j + 1], factor);
+        }
+        return rem;
+      };
+
+      const bits = [];
+      const pushBits = (val, count) => {
+        for (let i = count - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+      };
+      pushBits(0b0100, 4);
+      pushBits(bytes.length, ver <= 9 ? 8 : 16);
+      for (const b of bytes) pushBits(b, 8);
+      const maxBits = totalData * 8;
+      for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
+      while (bits.length % 8 !== 0) bits.push(0);
+      const dataBytes = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        let v = 0;
+        for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+        dataBytes.push(v);
+      }
+      let padToggle = 0;
+      while (dataBytes.length < totalData) {
+        dataBytes.push(padToggle % 2 === 0 ? 0xec : 0x11);
+        padToggle += 1;
+      }
+
+      const dataBlocks = [];
+      const ecBlocks = [];
+      let off = 0;
+      for (const [count, dLen] of blockGroups) {
+        for (let i = 0; i < count; i++) {
+          const blk = dataBytes.slice(off, off + dLen);
+          off += dLen;
+          dataBlocks.push(blk);
+          ecBlocks.push(rsCompute(blk, ecPerBlock));
+        }
+      }
+      const codewords = [];
+      const maxDataLen = Math.max(...dataBlocks.map((b) => b.length));
+      for (let i = 0; i < maxDataLen; i++) {
+        for (const blk of dataBlocks) if (i < blk.length) codewords.push(blk[i]);
+      }
+      for (let i = 0; i < ecPerBlock; i++) {
+        for (const blk of ecBlocks) codewords.push(blk[i]);
+      }
+      const finalBits = [];
+      for (const cw of codewords) for (let i = 7; i >= 0; i--) finalBits.push((cw >>> i) & 1);
+      const remBits = ver >= 2 && ver <= 6 ? 7 : 0;
+      for (let i = 0; i < remBits; i++) finalBits.push(0);
+
+      const mat = Array.from({ length: size }, () => new Array(size).fill(0));
+      const res = Array.from({ length: size }, () => new Array(size).fill(false));
+      const setMod = (r, c, dark) => {
+        if (r < 0 || c < 0 || r >= size || c >= size) return;
+        mat[r][c] = dark ? 1 : 0;
+        res[r][c] = true;
+      };
+      const placeFinder = (tr, tc) => {
+        for (let dr = -1; dr <= 7; dr++) {
+          for (let dc = -1; dc <= 7; dc++) {
+            const rr = tr + dr;
+            const cc = tc + dc;
+            if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
+            const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+            const isBorder = inOuter && (dr === 0 || dr === 6 || dc === 0 || dc === 6);
+            const isCore = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+            setMod(rr, cc, isBorder || isCore);
+          }
+        }
+      };
+      placeFinder(0, 0);
+      placeFinder(0, size - 7);
+      placeFinder(size - 7, 0);
+
+      if (alignCoords.length) {
+        for (const ar of alignCoords) {
+          for (const ac of alignCoords) {
+            if (res[ar][ac]) continue;
+            for (let dr = -2; dr <= 2; dr++) {
+              for (let dc = -2; dc <= 2; dc++) {
+                setMod(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+              }
+            }
+          }
+        }
+      }
+
+      for (let i = 8; i < size - 8; i++) {
+        if (!res[6][i]) setMod(6, i, i % 2 === 0);
+        if (!res[i][6]) setMod(i, 6, i % 2 === 0);
+      }
+      setMod(size - 8, 8, true);
+
+      for (let i = 0; i < 9; i++) {
+        if (!res[8][i]) setMod(8, i, false);
+        if (!res[i][8]) setMod(i, 8, false);
+      }
+      for (let i = 0; i < 8; i++) {
+        setMod(8, size - 1 - i, false);
+        if (i < 7) setMod(size - 1 - i, 8, false);
+      }
+
+      const bchRemainder = (val, gen, shift) => {
+        let d = val << shift;
+        const gLen = 32 - Math.clz32(gen);
+        while (32 - Math.clz32(d) >= gLen) {
+          d ^= gen << (32 - Math.clz32(d) - gLen);
+        }
+        return (val << shift) | d;
+      };
+      if (ver >= 7) {
+        const vInfo = bchRemainder(ver, 0x1f25, 12);
+        for (let i = 0; i < 18; i++) {
+          const bit = ((vInfo >>> i) & 1) === 1;
+          const a = Math.floor(i / 3);
+          const b = i % 3;
+          setMod(size - 11 + b, a, bit);
+          setMod(a, size - 11 + b, bit);
+        }
+      }
+
+      let bitIdx = 0;
+      let upward = true;
+      for (let col = size - 1; col >= 1; col -= 2) {
+        if (col === 6) col -= 1;
+        for (let step = 0; step < size; step++) {
+          const r = upward ? size - 1 - step : step;
+          for (let d = 0; d < 2; d++) {
+            const c = col - d;
+            if (res[r][c]) continue;
+            const rawBit = bitIdx < finalBits.length ? finalBits[bitIdx++] : 0;
+            mat[r][c] = rawBit ^ (((r + c) % 2 === 0) ? 1 : 0);
+          }
+        }
+        upward = !upward;
+      }
+
+      const fmt = bchRemainder((0b01 << 3) | 0b000, 0x537, 10) ^ 0x5412;
+      for (let i = 0; i < 15; i++) {
+        const bit = ((fmt >>> i) & 1) === 1 ? 1 : 0;
+        if (i < 6) mat[i][8] = bit;
+        else if (i < 8) mat[i + 1][8] = bit;
+        else mat[size - 15 + i][8] = bit;
+        if (i < 8) mat[8][size - 1 - i] = bit;
+        else if (i < 9) mat[8][15 - i] = bit;
+        else mat[8][14 - i] = bit;
+      }
+      return mat;
+    }
+
+    function renderLocalQrCanvas(canvas, text) {
+      if (!canvas) return false;
+      const mat = buildLocalQrMatrix(text);
+      const n = mat.length;
+      const quiet = 4;
+      const total = n + quiet * 2;
+      const scale = Math.max(3, Math.floor(184 / total));
+      const px = total * scale;
+      canvas.width = px;
+      canvas.height = px;
+      const c2d = canvas.getContext("2d");
+      if (!c2d) return false;
+      c2d.fillStyle = "#ffffff";
+      c2d.fillRect(0, 0, px, px);
+      c2d.fillStyle = "#0f172a";
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          if (mat[r][c]) {
+            c2d.fillRect((c + quiet) * scale, (r + quiet) * scale, scale, scale);
+          }
+        }
+      }
+      return true;
+    }
+
+    // ===== Admin 2FA Setup & Verification Screen =====
+    const admin2faSection = document.getElementById("admin2faSection");
+    const admin2faBadge = document.getElementById("admin2faBadge");
+    const admin2faRefreshBtn = document.getElementById("admin2faRefreshBtn");
+    const admin2faMsg = document.getElementById("admin2faMsg");
+    const admin2faEnrollWrap = document.getElementById("admin2faEnrollWrap");
+    const admin2faSetupBtn = document.getElementById("admin2faSetupBtn");
+    const admin2faSetupBox = document.getElementById("admin2faSetupBox");
+    const admin2faQrCanvas = document.getElementById("admin2faQrCanvas");
+    const admin2faSecretText = document.getElementById("admin2faSecretText");
+    const admin2faCopySecretBtn = document.getElementById("admin2faCopySecretBtn");
+    const admin2faCopyUriBtn = document.getElementById("admin2faCopyUriBtn");
+    const admin2faEnableCode = document.getElementById("admin2faEnableCode");
+    const admin2faEnableBtn = document.getElementById("admin2faEnableBtn");
+    const admin2faRecoveryBox = document.getElementById("admin2faRecoveryBox");
+    const admin2faRecoveryList = document.getElementById("admin2faRecoveryList");
+    const admin2faCopyCodesBtn = document.getElementById("admin2faCopyCodesBtn");
+    const admin2faDownloadCodesBtn = document.getElementById("admin2faDownloadCodesBtn");
+    const admin2faDoneCodesBtn = document.getElementById("admin2faDoneCodesBtn");
+    const admin2faVerifyBox = document.getElementById("admin2faVerifyBox");
+    const admin2faVerifyCode = document.getElementById("admin2faVerifyCode");
+    const admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
+    const admin2faEnabledBox = document.getElementById("admin2faEnabledBox");
+    const admin2faRcCount = document.getElementById("admin2faRcCount");
+    const admin2faDisableCode = document.getElementById("admin2faDisableCode");
+    const admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
+
+    let admin2faPendingSecret = "";
+    let admin2faPendingUri = "";
+    let admin2faRecoveryCodesMem = [];
+
+    function resetAdmin2faTempMemory() {
+      admin2faPendingSecret = "";
+      admin2faPendingUri = "";
+      admin2faRecoveryCodesMem = [];
+      if (admin2faSecretText) admin2faSecretText.textContent = "";
+      if (admin2faRecoveryList) admin2faRecoveryList.textContent = "";
+      if (admin2faEnableCode) admin2faEnableCode.value = "";
+      if (admin2faVerifyCode) admin2faVerifyCode.value = "";
+      if (admin2faDisableCode) admin2faDisableCode.value = "";
+    }
+
+    function showAdmin2faMsg(text, kind) {
+      if (!admin2faMsg) return;
+      if (!text) {
+        admin2faMsg.classList.add("hidden");
+        admin2faMsg.textContent = "";
+        return;
+      }
+      admin2faMsg.textContent = text;
+      admin2faMsg.className = "acc-msg " + (kind === "err" ? "err" : "ok");
+      admin2faMsg.classList.remove("hidden");
+    }
+
+    function syncAdmin2faVisibility() {
+      if (!admin2faSection) return;
+      const show = !guestMode && Boolean(currentUser && currentUser.is_admin === true);
+      admin2faSection.classList.toggle("hidden", !show);
+      if (!show) {
+        resetAdmin2faTempMemory();
+        showAdmin2faMsg("", "");
+      }
+    }
+
+    function applyAdmin2faView(state) {
+      [admin2faEnrollWrap, admin2faSetupBox, admin2faRecoveryBox, admin2faVerifyBox, admin2faEnabledBox].forEach((el) => {
+        if (el) el.classList.add("hidden");
+      });
+      if (!admin2faBadge) return;
+      if (state.mode === "setup") {
+        admin2faBadge.className = "admin-2fa-badge is-warn";
+        admin2faBadge.textContent = "Setting up";
+        if (admin2faSetupBox) admin2faSetupBox.classList.remove("hidden");
+      } else if (state.mode === "recovery") {
+        admin2faBadge.className = "admin-2fa-badge is-ok";
+        admin2faBadge.textContent = "Save codes";
+        if (admin2faRecoveryBox) admin2faRecoveryBox.classList.remove("hidden");
+      } else if (state.mode === "verify") {
+        admin2faBadge.className = "admin-2fa-badge is-warn";
+        admin2faBadge.textContent = "Needs verify";
+        if (admin2faVerifyBox) admin2faVerifyBox.classList.remove("hidden");
+      } else if (state.mode === "enabled") {
+        admin2faBadge.className = "admin-2fa-badge is-ok";
+        admin2faBadge.textContent = "Active";
+        if (admin2faEnabledBox) admin2faEnabledBox.classList.remove("hidden");
+        if (admin2faRcCount) {
+          const rem = Number(state.recoveryRemaining || 0);
+          admin2faRcCount.textContent = `Authenticator 2FA is active for this session. Recovery codes remaining: ${rem}.`;
+        }
+      } else {
+        admin2faBadge.className = "admin-2fa-badge is-warn";
+        admin2faBadge.textContent = "Not enabled";
+        if (admin2faEnrollWrap) admin2faEnrollWrap.classList.remove("hidden");
+      }
+    }
+
+    async function loadAdmin2faStatus() {
+      syncAdmin2faVisibility();
+      if (!admin2faSection || admin2faSection.classList.contains("hidden")) return;
+      if (admin2faRecoveryCodesMem.length) return;
+      try {
+        const edgeBase = await ensureAuthEdgeBase();
+        if (!edgeBase || !isAuthenticated) return;
+        const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+          method: "GET",
+          credentials: "include",
+          headers: buildApiHeaders(false),
+        }, 6000);
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data.ok) {
+          if (admin2faBadge) {
+            admin2faBadge.className = "admin-2fa-badge is-warn";
+            admin2faBadge.textContent = "Unavailable";
+          }
+          showAdmin2faMsg(data.error || "Unable to load 2FA status.", "err");
+          return;
+        }
+        showAdmin2faMsg("", "");
+        if (data.enabled) {
+          if (data.mfa_verified) {
+            applyAdmin2faView({ mode: "enabled", recoveryRemaining: data.recovery_codes_remaining });
+          } else {
+            applyAdmin2faView({ mode: "verify" });
+          }
+        } else {
+          applyAdmin2faView({ mode: "enroll" });
+        }
+      } catch (_) {
+        showAdmin2faMsg("Could not reach server to check 2FA status.", "err");
+      }
+    }
+
+    function flashCopyButton(btn, label) {
+      if (!btn) return;
+      const orig = btn.textContent;
+      btn.textContent = label || "Copied";
+      setTimeout(() => { btn.textContent = orig; }, 1400);
+    }
+
+    if (admin2faRefreshBtn) admin2faRefreshBtn.addEventListener("click", () => { resetAdmin2faTempMemory(); loadAdmin2faStatus(); });
+    if (admin2faSetupBtn) {
+      admin2faSetupBtn.addEventListener("click", async () => {
+        admin2faSetupBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/setup`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: "{}",
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok || !data.secret || !data.otpauth_uri) {
+            showAdmin2faMsg(data.error || "Could not start 2FA setup.", "err");
+            return;
+          }
+          admin2faPendingSecret = String(data.secret);
+          admin2faPendingUri = String(data.otpauth_uri);
+          if (admin2faSecretText) admin2faSecretText.textContent = admin2faPendingSecret;
+          try {
+            renderLocalQrCanvas(admin2faQrCanvas, admin2faPendingUri);
+          } catch (_) {
+            showAdmin2faMsg("QR preview unavailable; copy the setup key manually into your authenticator app.", "ok");
+          }
+          applyAdmin2faView({ mode: "setup" });
+          if (admin2faEnableCode) {
+            admin2faEnableCode.value = "";
+            setTimeout(() => { try { admin2faEnableCode.focus(); } catch (_) {} }, 40);
+          }
+        } catch (_) {
+          showAdmin2faMsg("Network error starting 2FA setup.", "err");
+        } finally {
+          admin2faSetupBtn.disabled = false;
+        }
+      });
+    }
+    if (admin2faCopySecretBtn) {
+      admin2faCopySecretBtn.addEventListener("click", async () => {
+        if (!admin2faPendingSecret) return;
+        try { await navigator.clipboard.writeText(admin2faPendingSecret); flashCopyButton(admin2faCopySecretBtn, "Copied"); } catch (_) {}
+      });
+    }
+    if (admin2faCopyUriBtn) {
+      admin2faCopyUriBtn.addEventListener("click", async () => {
+        if (!admin2faPendingUri) return;
+        try { await navigator.clipboard.writeText(admin2faPendingUri); flashCopyButton(admin2faCopyUriBtn, "Copied"); } catch (_) {}
+      });
+    }
+    if (admin2faEnableBtn) {
+      admin2faEnableBtn.addEventListener("click", async () => {
+        const code = (admin2faEnableCode && admin2faEnableCode.value || "").replace(/\s+/g, "");
+        if (!/^\d{6}$/.test(code)) {
+          showAdmin2faMsg("Enter the 6-digit code from your authenticator app.", "err");
+          return;
+        }
+        admin2faEnableBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/enable`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            showAdmin2faMsg(data.error || "Invalid verification code.", "err");
+            return;
+          }
+          admin2faPendingSecret = "";
+          admin2faPendingUri = "";
+          if (admin2faSecretText) admin2faSecretText.textContent = "";
+          admin2faRecoveryCodesMem = Array.isArray(data.recovery_codes) ? data.recovery_codes.map(String) : [];
+          if (admin2faRecoveryList) {
+            admin2faRecoveryList.textContent = "";
+            admin2faRecoveryCodesMem.forEach((rc) => {
+              const el = document.createElement("code");
+              el.textContent = rc;
+              admin2faRecoveryList.appendChild(el);
+            });
+          }
+          applyAdmin2faView({ mode: "recovery" });
+          showAdmin2faMsg("2FA enabled! Save your recovery codes before closing this panel.", "ok");
+        } catch (_) {
+          showAdmin2faMsg("Network error enabling 2FA.", "err");
+        } finally {
+          admin2faEnableBtn.disabled = false;
+        }
+      });
+    }
+    if (admin2faCopyCodesBtn) {
+      admin2faCopyCodesBtn.addEventListener("click", async () => {
+        if (!admin2faRecoveryCodesMem.length) return;
+        try {
+          await navigator.clipboard.writeText(admin2faRecoveryCodesMem.join("\n"));
+          flashCopyButton(admin2faCopyCodesBtn, "Copied");
+        } catch (_) {}
+      });
+    }
+    if (admin2faDownloadCodesBtn) {
+      admin2faDownloadCodesBtn.addEventListener("click", () => {
+        if (!admin2faRecoveryCodesMem.length) return;
+        const body = [
+          "Olirm Admin 2FA One-Time Recovery Codes",
+          "Store in your password manager and delete this file afterward.",
+          "==============================================================",
+          "",
+          ...admin2faRecoveryCodesMem,
+          "",
+        ].join("\n");
+        triggerTextFileDownload("olirm-admin-2fa-recovery-codes.txt", body);
+      });
+    }
+    if (admin2faDoneCodesBtn) {
+      admin2faDoneCodesBtn.addEventListener("click", () => {
+        const count = admin2faRecoveryCodesMem.length;
+        resetAdmin2faTempMemory();
+        showAdmin2faMsg("Admin 2FA is enabled and verified for this session.", "ok");
+        applyAdmin2faView({ mode: "enabled", recoveryRemaining: count });
+      });
+    }
+    if (admin2faVerifyBtn) {
+      admin2faVerifyBtn.addEventListener("click", async () => {
+        const code = (admin2faVerifyCode && admin2faVerifyCode.value || "").trim();
+        if (!code) {
+          showAdmin2faMsg("Enter a 6-digit code or recovery code.", "err");
+          return;
+        }
+        admin2faVerifyBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/verify`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            showAdmin2faMsg(data.error || "Invalid 2FA or recovery code.", "err");
+            return;
+          }
+          if (admin2faVerifyCode) admin2faVerifyCode.value = "";
+          showAdmin2faMsg(data.used_recovery_code ? "Verified using a one-time recovery code." : "Admin 2FA session verified.", "ok");
+          loadAdmin2faStatus();
+        } catch (_) {
+          showAdmin2faMsg("Network error verifying 2FA.", "err");
+        } finally {
+          admin2faVerifyBtn.disabled = false;
+        }
+      });
+    }
+    if (admin2faDisableBtn) {
+      admin2faDisableBtn.addEventListener("click", async () => {
+        const code = (admin2faDisableCode && admin2faDisableCode.value || "").trim();
+        if (!code) {
+          showAdmin2faMsg("Enter a current 6-digit code or recovery code to disable 2FA.", "err");
+          return;
+        }
+        admin2faDisableBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/disable`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            showAdmin2faMsg(data.error || "Unable to disable 2FA.", "err");
+            return;
+          }
+          resetAdmin2faTempMemory();
+          showAdmin2faMsg("Admin 2FA has been disabled.", "ok");
+          applyAdmin2faView({ mode: "enroll" });
+        } catch (_) {
+          showAdmin2faMsg("Network error disabling 2FA.", "err");
+        } finally {
+          admin2faDisableBtn.disabled = false;
+        }
+      });
+    }
+
     // ===== 2-Step Sign-Up (#25) =====
     function setSignupStep(step) {
       signupStep = step === 2 ? 2 : 1;
@@ -8151,23 +8719,31 @@
           subtitle: "Logged-in devices, deep link, tour & home",
           badge: "A",
           keywords: "account devices sessions security logout sign out link copy tour home",
-          getSubItems: () => [
-            { title: "Logged-In Devices & Account", subtitle: "View sessions, security & sign-out options", badge: "D", group: "Account", keywords: "account devices logged in sessions security logout", run: () => openRailPanel("account", false) },
-            {
-              title: "Copy Link to Current View",
-              subtitle: "Copy shareable link to clipboard",
-              badge: "L",
-              group: "Account",
-              keywords: "copy deep link share url",
-              run: () => {
-                const copyBtn = document.getElementById("drawerCopyLinkBtn");
-                if (copyBtn) { copyBtn.click(); return; }
-                try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(location.href); } catch (_) {}
+          getSubItems: () => {
+            const list = [
+              { title: "Logged-In Devices & Account", subtitle: "View sessions, security & sign-out options", badge: "D", group: "Account", keywords: "account devices logged in sessions security logout", run: () => openRailPanel("account", false) },
+            ];
+            if (currentUser && currentUser.is_admin === true) {
+              list.push({ title: "Admin 2FA & Security", subtitle: "Set up or verify your authenticator app", badge: "2", group: "Account", keywords: "admin 2fa totp authenticator recovery codes", run: () => openRailPanel("account", false) });
+            }
+            list.push(
+              {
+                title: "Copy Link to Current View",
+                subtitle: "Copy shareable link to clipboard",
+                badge: "L",
+                group: "Account",
+                keywords: "copy deep link share url",
+                run: () => {
+                  const copyBtn = document.getElementById("drawerCopyLinkBtn");
+                  if (copyBtn) { copyBtn.click(); return; }
+                  try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(location.href); } catch (_) {}
+                },
               },
-            },
-            { title: "Replay Quick Tour", subtitle: "Walk through Olirm's main features", badge: "?", group: "Account", keywords: "help replay quick tour onboarding", run: () => startOnboardingTour(true) },
-            { title: "Return to Olirm Home Page", subtitle: "Go to landing website", badge: "H", group: "Account", keywords: "home landing website return", run: () => { window.location.href = "./?home=1"; } },
-          ],
+              { title: "Replay Quick Tour", subtitle: "Walk through Olirm's main features", badge: "?", group: "Account", keywords: "help replay quick tour onboarding", run: () => startOnboardingTour(true) },
+              { title: "Return to Olirm Home Page", subtitle: "Go to landing website", badge: "H", group: "Account", keywords: "home landing website return", run: () => { window.location.href = "./?home=1"; } }
+            );
+            return list;
+          },
         },
       ];
     }
