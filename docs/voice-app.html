@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src 'self' https://olirm.pages.dev wss://generativelanguage.googleapis.com; font-src 'self' https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src 'self' https://olirm.pages.dev https://challenges.cloudflare.com wss://generativelanguage.googleapis.com; frame-src 'self' https://challenges.cloudflare.com; font-src 'self' https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests" />
   <meta name="theme-color" content="#78c4f4" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="preconnect" href="https://generativelanguage.googleapis.com" crossorigin />
@@ -1551,6 +1551,18 @@
       background: #e0f2fe;
       border: 1.5px solid #7dd3fc;
       color: #0369a1;
+    }
+    .turnstile-slot {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 65px;
+      margin: 4px 0;
+    }
+    .verify-resend-row {
+      display: flex;
+      justify-content: center;
+      margin: 2px 0;
     }
     .auth-submit {
       position: relative;
@@ -3793,6 +3805,480 @@
         padding: 6px 10px;
         font-size: 0.76rem;
       }
+      .top-cmdk-btn {
+        display: none;
+      }
+    }
+
+    /* ===== Premium UI Pack: Command Palette, Tour, Advanced, Multi-Step, Filters, Bulk, Devices, Tooltips ===== */
+    .top-cmdk-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(22, 20, 18, 0.14);
+      background: var(--jelly-glass);
+      color: #161412;
+      font-family: "Plus Jakarta Sans", sans-serif;
+      font-size: 0.74rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: var(--jelly-shadow-sm);
+      transition: transform 0.16s ease, border-color 0.16s ease;
+    }
+    .top-cmdk-btn:hover {
+      border-color: #1a4ed8;
+      transform: translateY(-1px);
+    }
+    .top-cmdk-kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.68rem;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(22, 20, 18, 0.08);
+      color: rgba(22, 20, 18, 0.72);
+    }
+    .drawer-head-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .drawer-link-btn {
+      border: 1px solid rgba(22, 20, 18, 0.14);
+      background: rgba(255, 255, 255, 0.72);
+      color: #161412;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-family: "Fredoka", ui-rounded, "Segoe UI", sans-serif;
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.16s ease, background 0.16s ease;
+    }
+    .drawer-link-btn:hover {
+      border-color: #1a4ed8;
+      background: #ffffff;
+    }
+    .adv-details {
+      margin-top: 8px;
+      border: 1px solid rgba(22, 20, 18, 0.10);
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.52);
+      overflow: hidden;
+    }
+    .adv-summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 10px 12px;
+      font-family: "Fredoka", ui-rounded, "Segoe UI", sans-serif;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: rgba(22, 20, 18, 0.78);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    .adv-summary::-webkit-details-marker {
+      display: none;
+    }
+    .adv-summary::after {
+      content: "▾";
+      font-size: 0.8rem;
+      opacity: 0.65;
+      transition: transform 0.18s ease;
+    }
+    .adv-details[open] .adv-summary::after {
+      transform: rotate(180deg);
+    }
+    .adv-body {
+      padding: 0 10px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .devices-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .devices-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .device-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 13px;
+      border: 1px solid rgba(22, 20, 18, 0.10);
+      background: rgba(255, 255, 255, 0.74);
+    }
+    .device-meta {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 2px;
+    }
+    .device-name {
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: #161412;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .device-sub {
+      font-size: 0.7rem;
+      color: rgba(22, 20, 18, 0.62);
+    }
+    .device-pill {
+      font-size: 0.66rem;
+      font-weight: 700;
+      color: #047857;
+      background: rgba(16, 185, 129, 0.14);
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .device-revoke-btn {
+      border: 1px solid rgba(220, 38, 38, 0.30);
+      background: rgba(254, 242, 242, 0.9);
+      color: #b91c1c;
+      border-radius: 999px;
+      padding: 4px 9px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .device-revoke-btn:hover {
+      background: #fee2e2;
+      border-color: #dc2626;
+    }
+    .signup-steps {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .signup-step-pill {
+      flex: 1;
+      text-align: center;
+      padding: 5px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: rgba(22, 20, 18, 0.56);
+      background: rgba(22, 20, 18, 0.06);
+      transition: background 0.18s ease, color 0.18s ease;
+    }
+    .signup-step-pill.is-active {
+      background: rgba(26, 78, 216, 0.14);
+      color: #1a4ed8;
+    }
+    .signup-step-pill.is-done {
+      background: rgba(16, 185, 129, 0.14);
+      color: #047857;
+    }
+    .signup-step-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .signup-back-btn {
+      padding: 12px 16px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(22, 20, 18, 0.14);
+      background: rgba(255, 255, 255, 0.8);
+      color: #161412;
+      font-family: "Fredoka", ui-rounded, "Segoe UI", sans-serif;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    .filter-chip {
+      border: 1px solid rgba(22, 20, 18, 0.12);
+      background: rgba(255, 255, 255, 0.68);
+      color: rgba(22, 20, 18, 0.76);
+      border-radius: 999px;
+      padding: 4px 9px;
+      font-size: 0.71rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .filter-chip.is-active {
+      background: #1a4ed8;
+      border-color: #1a4ed8;
+      color: #ffffff;
+    }
+    .filter-select {
+      border: 1px solid rgba(22, 20, 18, 0.14);
+      background: rgba(255, 255, 255, 0.82);
+      color: #161412;
+      border-radius: 999px;
+      padding: 4px 8px;
+      font-size: 0.71rem;
+      font-weight: 600;
+      margin-left: auto;
+    }
+    .bulk-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 10px;
+      border-radius: 12px;
+      border: 1px solid rgba(26, 78, 216, 0.24);
+      background: rgba(239, 246, 255, 0.92);
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: #1e3a8a;
+    }
+    .bulk-bar-btns {
+      display: inline-flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .bulk-mini-btn {
+      border: 1px solid rgba(22, 20, 18, 0.14);
+      background: #ffffff;
+      color: #161412;
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .bulk-mini-btn.danger {
+      color: #b91c1c;
+      border-color: rgba(220, 38, 38, 0.35);
+    }
+    .bulk-check {
+      width: 16px;
+      height: 16px;
+      accent-color: #1a4ed8;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .chat-row-wrap.is-bulk {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .res-file-card.is-bulk {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      column-gap: 8px;
+      align-items: start;
+    }
+    .res-file-card.is-bulk .bulk-check {
+      grid-row: span 2;
+      margin-top: 3px;
+    }
+    /* Command Palette */
+    .cmdk-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.38);
+      backdrop-filter: blur(5px);
+      -webkit-backdrop-filter: blur(5px);
+      z-index: 210;
+    }
+    .cmdk-modal {
+      position: fixed;
+      left: 50%;
+      top: 14vh;
+      transform: translateX(-50%);
+      width: min(520px, calc(100vw - 24px));
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(20px) saturate(1.4);
+      -webkit-backdrop-filter: blur(20px) saturate(1.4);
+      border: 1.5px solid rgba(255, 255, 255, 0.95);
+      box-shadow: 0 28px 64px rgba(15, 23, 42, 0.30);
+      z-index: 220;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      max-height: 70vh;
+    }
+    .cmdk-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 14px;
+      border-bottom: 1px solid rgba(22, 20, 18, 0.08);
+    }
+    .cmdk-input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      font-size: 0.95rem;
+      font-weight: 500;
+      color: #161412;
+      outline: none;
+    }
+    .cmdk-list {
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 52vh;
+    }
+    .cmdk-item {
+      width: 100%;
+      border: none;
+      background: transparent;
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      color: #161412;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .cmdk-item:hover,
+    .cmdk-item.is-selected {
+      background: rgba(26, 78, 216, 0.12);
+      color: #1e3a8a;
+    }
+    .cmdk-item-group {
+      font-size: 0.69rem;
+      font-weight: 700;
+      color: rgba(22, 20, 18, 0.50);
+      white-space: nowrap;
+    }
+    .cmdk-empty {
+      padding: 18px;
+      text-align: center;
+      font-size: 0.82rem;
+      color: rgba(22, 20, 18, 0.55);
+    }
+    .cmdk-foot {
+      padding: 7px 14px;
+      border-top: 1px solid rgba(22, 20, 18, 0.07);
+      font-size: 0.7rem;
+      color: rgba(22, 20, 18, 0.54);
+      display: flex;
+      justify-content: space-between;
+    }
+    /* Onboarding Tour */
+    .tour-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.34);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
+      z-index: 230;
+    }
+    .tour-card {
+      position: fixed;
+      left: 50%;
+      bottom: 28px;
+      transform: translateX(-50%);
+      width: min(390px, calc(100vw - 24px));
+      padding: 16px 18px;
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.96);
+      border: 2px solid rgba(255, 255, 255, 0.98);
+      box-shadow: 0 24px 56px rgba(15, 23, 42, 0.28);
+      z-index: 240;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      color: #161412;
+    }
+    .tour-step-badge {
+      display: inline-block;
+      align-self: flex-start;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(26, 78, 216, 0.12);
+      color: #1a4ed8;
+      font-size: 0.7rem;
+      font-weight: 700;
+    }
+    .tour-title {
+      margin: 0;
+      font-family: "Fredoka", ui-rounded, "Segoe UI", sans-serif;
+      font-size: 1.06rem;
+      font-weight: 700;
+    }
+    .tour-body {
+      margin: 0;
+      font-size: 0.83rem;
+      line-height: 1.48;
+      color: rgba(22, 20, 18, 0.74);
+    }
+    .tour-actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 4px;
+      gap: 8px;
+    }
+    /* Styled Tooltips (desktop hover/focus only) */
+    @media (hover: hover) and (pointer: fine) {
+      [data-tooltip] {
+        position: relative;
+      }
+      [data-tooltip]::after {
+        content: attr(data-tooltip);
+        position: absolute;
+        left: 50%;
+        bottom: calc(100% + 8px);
+        transform: translateX(-50%) translateY(3px);
+        padding: 4px 8px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.92);
+        color: #ffffff;
+        font-family: "Plus Jakarta Sans", sans-serif;
+        font-size: 0.69rem;
+        font-weight: 600;
+        line-height: 1.25;
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.14s ease, transform 0.14s ease;
+        z-index: 300;
+      }
+      .icon-rail [data-tooltip]::after {
+        left: calc(100% + 10px);
+        bottom: 50%;
+        transform: translateY(50%) translateX(-3px);
+      }
+      [data-tooltip]:hover::after,
+      [data-tooltip]:focus-visible::after {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+      .icon-rail [data-tooltip]:hover::after,
+      .icon-rail [data-tooltip]:focus-visible::after {
+        transform: translateY(50%) translateX(0);
+      }
     }
   </style>
 </head>
@@ -3856,7 +4342,11 @@
                 <button class="pw-toggle" type="button" data-pw-target="loginPasswordInput">Show</button>
               </div>
             </div>
+            <div class="turnstile-slot hidden" id="loginTurnstileSlot"></div>
             <div class="auth-msg hidden" id="authMessage" role="alert"></div>
+            <div class="verify-resend-row hidden" id="verifyEmailResendRow">
+              <button class="auth-link-btn" id="resendVerifyBtn" type="button">Resend verification email</button>
+            </div>
             <button class="auth-submit" id="loginSubmitBtn" type="submit">Log In</button>
           </form>
 
@@ -3871,7 +4361,6 @@
 
           <div class="auth-guest-wrap">
             <button class="guest-continue-btn" id="guestContinueBtn" type="button">Continue as Guest</button>
-            <p class="auth-guest-note">Try Past Papers, FAST Guide &amp; Paper AI right away &mdash; saved locally on this device.</p>
           </div>
         </div>
 
@@ -3883,6 +4372,7 @@
               <label class="field-label" for="resetLoginIdInput">Email or Login ID</label>
               <input class="field-input" id="resetLoginIdInput" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="you@example.com or username" required />
             </div>
+            <div class="turnstile-slot hidden" id="resetTurnstileSlot"></div>
             <div class="auth-msg hidden" id="resetRequestMessage" role="alert"></div>
             <button class="auth-submit" id="resetRequestSubmitBtn" type="submit">Send Reset Link</button>
           </form>
@@ -3924,6 +4414,25 @@
           </p>
         </div>
 
+        <div class="hidden" id="verifyEmailPane">
+          <h1 class="auth-title">Confirm your email</h1>
+          <p class="auth-subtitle">Enter your account password to finish verifying your email address. Older sessions will be signed out.</p>
+          <form class="auth-form" id="verifyEmailForm" novalidate>
+            <div class="field-group">
+              <label class="field-label" for="verifyEmailPwInput">Account Password</label>
+              <div class="pw-wrap">
+                <input class="field-input" id="verifyEmailPwInput" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+                <button class="pw-toggle" type="button" data-pw-target="verifyEmailPwInput">Show</button>
+              </div>
+            </div>
+            <div class="auth-msg hidden" id="verifyEmailMessage" role="alert"></div>
+            <button class="auth-submit" id="verifyEmailSubmitBtn" type="submit">Verify Email</button>
+          </form>
+          <p class="auth-footer">
+            <button class="auth-link-btn" id="backToLoginFromVerifyLink" type="button">Back to log in</button>
+          </p>
+        </div>
+
         <div class="hidden" id="signupPane">
           <h1 class="auth-title">Create your Olirm account</h1>
           <p class="auth-subtitle">Sign up once to access Olirm anywhere.</p>
@@ -3949,36 +4458,49 @@
           <div class="auth-divider">or sign up with Login ID</div>
 
           <form class="auth-form" id="signupForm" novalidate>
-            <div class="field-group">
-              <label class="field-label" for="signupNameInput">Full Name</label>
-              <input class="field-input" id="signupNameInput" type="text" autocomplete="name" placeholder="Your name" required />
+            <div class="signup-steps" aria-label="Sign up progress">
+              <span class="signup-step-pill is-active" id="signupStep1Pill">1. Your Details</span>
+              <span class="signup-step-pill" id="signupStep2Pill">2. Security</span>
             </div>
-            <div class="field-group">
-              <label class="field-label" for="signupIdInput">Email or Login ID</label>
-              <input class="field-input" id="signupIdInput" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="you@example.com or username" required />
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="signupPasswordInput">Password</label>
-              <div class="pw-wrap">
-                <input class="field-input" id="signupPasswordInput" type="password" minlength="8" autocomplete="new-password" placeholder="Create a strong password" required />
-                <button class="pw-toggle" type="button" data-pw-target="signupPasswordInput">Show</button>
+            <div id="signupStep1Pane" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="field-group">
+                <label class="field-label" for="signupNameInput">Full Name</label>
+                <input class="field-input" id="signupNameInput" type="text" autocomplete="name" placeholder="Your name" required />
               </div>
-              <div class="pw-rules" id="pwRulesList" aria-live="polite">
-                <span class="pw-rule" id="pwReqLen">8+ characters</span>
-                <span class="pw-rule" id="pwReqUpper">1 uppercase (A-Z)</span>
-                <span class="pw-rule" id="pwReqLower">1 lowercase (a-z)</span>
-                <span class="pw-rule" id="pwReqSpecial">1 special (!@#$...)</span>
+              <div class="field-group">
+                <label class="field-label" for="signupIdInput">Email or Login ID</label>
+                <input class="field-input" id="signupIdInput" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="you@example.com or username" required />
+              </div>
+              <button class="auth-submit" id="signupNextBtn" type="button">Continue &rarr;</button>
+            </div>
+            <div id="signupStep2Pane" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="field-group">
+                <label class="field-label" for="signupPasswordInput">Password</label>
+                <div class="pw-wrap">
+                  <input class="field-input" id="signupPasswordInput" type="password" minlength="8" autocomplete="new-password" placeholder="Create a strong password" required />
+                  <button class="pw-toggle" type="button" data-pw-target="signupPasswordInput">Show</button>
+                </div>
+                <div class="pw-rules" id="pwRulesList" aria-live="polite">
+                  <span class="pw-rule" id="pwReqLen">8+ characters</span>
+                  <span class="pw-rule" id="pwReqUpper">1 uppercase (A-Z)</span>
+                  <span class="pw-rule" id="pwReqLower">1 lowercase (a-z)</span>
+                  <span class="pw-rule" id="pwReqSpecial">1 special (!@#$...)</span>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="signupConfirmInput">Confirm Password</label>
+                <div class="pw-wrap">
+                  <input class="field-input" id="signupConfirmInput" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+                  <button class="pw-toggle" type="button" data-pw-target="signupConfirmInput">Show</button>
+                </div>
+              </div>
+              <div class="signup-step-actions">
+                <button class="signup-back-btn" id="signupBackBtn" type="button">&larr; Back</button>
+                <button class="auth-submit" id="signupSubmitBtn" type="submit" style="flex:1;">Create Account</button>
               </div>
             </div>
-            <div class="field-group">
-              <label class="field-label" for="signupConfirmInput">Confirm Password</label>
-              <div class="pw-wrap">
-                <input class="field-input" id="signupConfirmInput" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
-                <button class="pw-toggle" type="button" data-pw-target="signupConfirmInput">Show</button>
-              </div>
-            </div>
+            <div class="turnstile-slot hidden" id="signupTurnstileSlot"></div>
             <div class="auth-msg hidden" id="signupMessage" role="alert"></div>
-            <button class="auth-submit" id="signupSubmitBtn" type="submit">Create Account</button>
           </form>
 
           <p class="auth-footer">
@@ -4013,12 +4535,12 @@
 
     <nav class="icon-rail" id="iconRail" aria-label="Sidebar navigation">
       <div class="rail-mid-group">
-        <button class="rail-btn" id="railResourcesBtn" type="button" title="Past Papers &amp; PDFs" aria-label="Past Papers and PDFs">
+        <button class="rail-btn" id="railResourcesBtn" type="button" title="Past Papers &amp; PDFs" data-tooltip="Past Papers" aria-label="Past Papers and PDFs">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
           </svg>
         </button>
-        <button class="rail-btn" id="railDesignBtn" type="button" title="Design Themes" aria-label="Design Themes">
+        <button class="rail-btn" id="railDesignBtn" type="button" title="Design Themes" data-tooltip="Themes" aria-label="Design Themes">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4" y="4" width="6.5" height="6.5" rx="2"/>
             <rect x="13.5" y="4" width="6.5" height="6.5" rx="2"/>
@@ -4026,20 +4548,20 @@
             <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="2"/>
           </svg>
         </button>
-        <button class="rail-btn" id="railVoiceBtn" type="button" title="Voice & Settings" aria-label="Voice and Settings">
+        <button class="rail-btn" id="railVoiceBtn" type="button" title="Voice & Settings" data-tooltip="Voices" aria-label="Voice and Settings">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="9" y="3" width="6" height="11" rx="3"/>
             <path d="M5 11a7 7 0 0 0 14 0"/>
             <line x1="12" y1="18" x2="12" y2="21"/>
           </svg>
         </button>
-        <button class="rail-btn" id="railHistoryBtn" type="button" title="Chat History" aria-label="Chat History">
+        <button class="rail-btn" id="railHistoryBtn" type="button" title="Chat History" data-tooltip="Chat History" aria-label="Chat History">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="8.5"/>
             <polyline points="12 7.5 12 12 15.2 13.8"/>
           </svg>
         </button>
-        <button class="rail-btn" id="railModeBtn" type="button" title="Call Mode" aria-label="Call Mode">
+        <button class="rail-btn" id="railModeBtn" type="button" title="Call Mode" data-tooltip="Call Mode" aria-label="Call Mode">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M22 10 12 5 2 10l10 5 10-5Z"/>
             <path d="M6 12.5V16c0 1.4 2.7 3 6 3s6-1.6 6-3v-3.5"/>
@@ -4048,7 +4570,7 @@
       </div>
 
       <div class="rail-bottom-group">
-        <button class="rail-btn rail-logout hidden" id="railLogoutBtn" type="button" title="Account & Log Out" aria-label="Account and Log Out">
+        <button class="rail-btn rail-logout hidden" id="railLogoutBtn" type="button" title="Account & Log Out" data-tooltip="Account & Devices" aria-label="Account and Log Out">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
             <polyline points="16 17 21 12 16 7"/>
@@ -4064,6 +4586,10 @@
         Olirm
       </span>
       <div class="top-pills">
+        <button type="button" class="top-cmdk-btn" id="topCmdPaletteBtn" data-tooltip="Quick jump (Ctrl+K)" aria-label="Open command palette">
+          <span>Search</span>
+          <span class="top-cmdk-kbd">Ctrl+K</span>
+        </button>
         <span class="top-mode-chip" id="topModeChip">FAST Guide</span>
         <button type="button" class="guest-badge hidden" id="guestBadgePill" title="Guest session (stored locally)" aria-label="Guest mode details">Guest</button>
         <button type="button" class="top-signin-btn hidden" id="topSignInBtn" aria-label="Sign in or create an account">Sign In</button>
@@ -4082,7 +4608,10 @@
     <aside class="side-drawer hidden" id="accountPopover" role="dialog" aria-label="Chats, design, voice, and account settings">
       <div class="drawer-header">
         <span class="drawer-title" id="drawerPanelTitle">CHATS</span>
-        <button class="drawer-close-btn" id="drawerCloseBtn" type="button" aria-label="Close panel">&times;</button>
+        <div class="drawer-head-actions">
+          <button class="drawer-link-btn" id="drawerCopyLinkBtn" type="button" data-tooltip="Copy link to this screen" aria-label="Copy deep link">Copy Link</button>
+          <button class="drawer-close-btn" id="drawerCloseBtn" type="button" data-tooltip="Close" aria-label="Close panel">&times;</button>
+        </div>
       </div>
 
       <div class="hidden" id="panelChats" style="display:flex;flex-direction:column;gap:10px;flex:1;min-height:0;">
@@ -4093,6 +4622,22 @@
           </div>
           <div class="chat-toolbar">
             <input class="chat-search-input" id="chatSearchInput" type="search" placeholder="Search your chats..." aria-label="Search your chats" />
+          </div>
+          <div class="filter-bar" id="chatFilterBar" role="group" aria-label="Filter chats">
+            <button type="button" class="filter-chip is-active" data-chat-filter="all">All</button>
+            <button type="button" class="filter-chip" data-chat-filter="paper">Paper AI</button>
+            <button type="button" class="filter-chip" data-chat-filter="voice">Voice</button>
+            <button type="button" class="filter-chip" data-chat-filter="7d">7 days</button>
+            <button type="button" class="filter-chip" id="chatBulkToggleBtn" style="margin-left:auto;">Select</button>
+          </div>
+          <div class="bulk-bar hidden" id="chatBulkBar">
+            <span id="chatBulkCount">0 selected</span>
+            <div class="bulk-bar-btns">
+              <button type="button" class="bulk-mini-btn" id="chatBulkAllBtn">All</button>
+              <button type="button" class="bulk-mini-btn" id="chatBulkExportBtn">Export</button>
+              <button type="button" class="bulk-mini-btn danger" id="chatBulkDeleteBtn">Delete</button>
+              <button type="button" class="bulk-mini-btn" id="chatBulkDoneBtn">Done</button>
+            </div>
           </div>
           <div class="chat-list" id="chatListHost">
             <div class="chat-empty">Up to 10 recent call chats are saved here (oldest is removed on the 11th call). Open any chat or tap Save to download it to your computer.</div>
@@ -4120,9 +4665,30 @@
         <div class="chat-toolbar">
           <input class="chat-search-input" id="resSearchInput" type="search" placeholder="Filter campuses..." aria-label="Filter campuses" />
         </div>
+        <div class="filter-bar" id="resFilterBar" role="group" aria-label="Filter past papers">
+          <button type="button" class="filter-chip is-active" data-res-type="all">All</button>
+          <button type="button" class="filter-chip" data-res-type="mid">Mid</button>
+          <button type="button" class="filter-chip" data-res-type="final">Final</button>
+          <button type="button" class="filter-chip" data-res-type="quiz">Quiz</button>
+          <button type="button" class="filter-chip" data-res-type="lab">Lab</button>
+          <button type="button" class="filter-chip" data-res-type="solution">Sol</button>
+          <select class="filter-select" id="resYearFilter" aria-label="Filter by year">
+            <option value="">All Years</option>
+          </select>
+        </div>
         <div class="res-filter-tabs" id="resBookmarkTabs" role="tablist" aria-label="Past papers view">
           <button type="button" class="res-tab-btn is-active" id="resTabAllBtn" role="tab" aria-selected="true">All Papers</button>
           <button type="button" class="res-tab-btn" id="resTabSavedBtn" role="tab" aria-selected="false">Bookmarked (<span id="resBookmarkCount">0</span>)</button>
+          <button type="button" class="filter-chip hidden" id="bmBulkToggleBtn" style="margin-left:auto;">Select</button>
+        </div>
+        <div class="bulk-bar hidden" id="bmBulkBar">
+          <span id="bmBulkCount">0 selected</span>
+          <div class="bulk-bar-btns">
+            <button type="button" class="bulk-mini-btn" id="bmBulkAllBtn">All</button>
+            <button type="button" class="bulk-mini-btn" id="bmBulkExportBtn">Export</button>
+            <button type="button" class="bulk-mini-btn danger" id="bmBulkDeleteBtn">Remove</button>
+            <button type="button" class="bulk-mini-btn" id="bmBulkDoneBtn">Done</button>
+          </div>
         </div>
         <div class="chat-thread-head hidden" id="resCampusHead">
           <span class="chat-thread-title" id="resCampusTitle">Campus</span>
@@ -4321,13 +4887,18 @@
                 </span>
               </button>
             </div>
-            <div class="acc-sec hidden" id="changePwSection">
-              <div class="acc-label">Change Password</div>
-              <input class="acc-input" id="curPwInput" type="password" autocomplete="current-password" placeholder="Current password" />
-              <input class="acc-input" id="newPwInput" type="password" autocomplete="new-password" placeholder="New password (8+, Aa, symbol)" />
-              <button class="acc-action-btn" id="changePwSubmitBtn" type="button">Update Password</button>
-              <div class="acc-msg hidden" id="changePwMsg"></div>
-            </div>
+            <details class="adv-details" id="voiceAdvancedDetails">
+              <summary class="adv-summary">Advanced options</summary>
+              <div class="adv-body">
+                <div class="acc-sec hidden" id="changePwSection">
+                  <div class="acc-label">Change Password</div>
+                  <input class="acc-input" id="curPwInput" type="password" autocomplete="current-password" placeholder="Current password" />
+                  <input class="acc-input" id="newPwInput" type="password" autocomplete="new-password" placeholder="New password (8+, Aa, symbol)" />
+                  <button class="acc-action-btn" id="changePwSubmitBtn" type="button">Update Password</button>
+                  <div class="acc-msg hidden" id="changePwMsg"></div>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -4387,14 +4958,36 @@
         <div class="acc-sec" id="drawerAuthActions">
           <div class="acc-label">Account</div>
           <button class="acc-logout-btn" id="logoutBtn" type="button">Log Out</button>
-          <button class="acc-danger-btn" id="logoutAllBtn" type="button">Log Out All Devices</button>
+          <div class="acc-sec" id="activeDevicesSection" style="margin-top:8px;">
+            <div class="devices-head">
+              <div class="acc-label" style="margin:0;">Logged-In Devices</div>
+              <button type="button" class="drawer-link-btn" id="refreshDevicesBtn">Refresh</button>
+            </div>
+            <div class="devices-list" id="activeDevicesList">
+              <div class="chat-empty">Loading active sessions...</div>
+            </div>
+          </div>
+          <details class="adv-details" id="accountAdvancedDetails">
+            <summary class="adv-summary">Advanced options</summary>
+            <div class="adv-body">
+              <button class="acc-logout-btn" id="replayTourBtn" type="button">Replay Quick Tour</button>
+              <button class="acc-logout-btn" id="clearDraftsBtn" type="button">Clear Saved Drafts</button>
+              <button class="acc-danger-btn" id="logoutAllBtn" type="button">Log Out All Devices</button>
+            </div>
+          </details>
         </div>
         <div class="acc-sec hidden" id="drawerGuestActions">
           <div class="acc-label">Guest Session</div>
           <p class="acc-msg" style="margin:0;">You're exploring Olirm as a guest. Preferences, bookmarked papers, and recent chats stay locally on this device.</p>
           <button class="acc-action-btn" id="guestDrawerSignInBtn" type="button">Sign In</button>
           <button class="acc-logout-btn" id="guestDrawerSignupBtn" type="button">Create Account</button>
-          <button class="acc-danger-btn" id="guestClearLocalBtn" type="button">Clear Local Guest Data</button>
+          <details class="adv-details">
+            <summary class="adv-summary">Advanced options</summary>
+            <div class="adv-body">
+              <button class="acc-logout-btn" id="guestReplayTourBtn" type="button">Replay Quick Tour</button>
+              <button class="acc-danger-btn" id="guestClearLocalBtn" type="button">Clear Local Guest Data</button>
+            </div>
+          </details>
         </div>
       </div>
     </aside>
@@ -4422,12 +5015,12 @@
         <video id="camPreviewVideo" autoplay playsinline muted></video>
         <button class="cam-flip-btn" id="camFlipBtn" type="button">Flip</button>
       </div>
-      <button class="ctrl answer" id="startBtn">Start Call</button>
+      <button class="ctrl answer" id="startBtn" data-tooltip="Start live voice call">Start Call</button>
       <div class="btn-row hidden" id="inCallRow">
-        <button class="ctrl mute" id="muteBtn">Mute</button>
-        <button class="ctrl cam-btn hidden" id="camBtn" type="button">Cam</button>
-        <button class="ctrl interrupt" id="interruptBtn">Interrupt</button>
-        <button class="ctrl hangup" id="hangupBtn">Hang Up</button>
+        <button class="ctrl mute" id="muteBtn" data-tooltip="Mute or unmute mic">Mute</button>
+        <button class="ctrl cam-btn hidden" id="camBtn" type="button" data-tooltip="Toggle camera vision">Cam</button>
+        <button class="ctrl interrupt" id="interruptBtn" data-tooltip="Stop Olirm speaking">Interrupt</button>
+        <button class="ctrl hangup" id="hangupBtn" data-tooltip="End call">Hang Up</button>
       </div>
     </section>
     <audio id="nuvosPlaybackAudio" autoplay playsinline class="hidden"></audio>
@@ -4510,9 +5103,36 @@
         <button type="button" class="guest-prompt-stay" id="guestPromptStayBtn">Continue as Guest</button>
       </div>
     </div>
+
+    <!-- Command Palette (Ctrl+K / Cmd+K) -->
+    <div class="cmdk-backdrop hidden" id="cmdPaletteBackdrop"></div>
+    <div class="cmdk-modal hidden" id="cmdPaletteModal" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmdk-input-wrap">
+        <span aria-hidden="true">&#8984;</span>
+        <input class="cmdk-input" id="cmdPaletteInput" type="text" placeholder="Jump to Past Papers, themes, voices, modes, or chats..." autocomplete="off" />
+        <button class="drawer-close-btn" id="cmdPaletteCloseBtn" type="button" aria-label="Close command palette">&times;</button>
+      </div>
+      <div class="cmdk-list" id="cmdPaletteList" role="listbox"></div>
+      <div class="cmdk-foot">
+        <span>&uarr;/&darr; navigate &middot; Enter select</span>
+        <span>Esc to close</span>
+      </div>
+    </div>
+
+    <!-- Onboarding Tour -->
+    <div class="tour-backdrop hidden" id="tourBackdrop"></div>
+    <div class="tour-card hidden" id="tourCard" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+      <span class="tour-step-badge" id="tourStepBadge">Step 1 of 4</span>
+      <h2 class="tour-title" id="tourTitle">Welcome to Olirm</h2>
+      <p class="tour-body" id="tourBody">Tap Start Call anytime for real-time voice help in English or Roman Urdu.</p>
+      <div class="tour-actions">
+        <button type="button" class="guest-prompt-stay" id="tourSkipBtn" style="text-decoration:none;">Skip tour</button>
+        <button type="button" class="acc-action-btn" id="tourNextBtn" style="width:auto;padding:8px 16px;">Next &rarr;</button>
+      </div>
+    </div>
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=43" defer></script>
+  <script src="./app.js?v=44" defer></script>
 </body>
 </html>

@@ -105,12 +105,21 @@
       btn.type = "button";
       btn.className = "role-popover-item";
       btn.dataset.roleId = role.id;
-      btn.innerHTML =
-        '<span class="role-popover-swatch" style="background:' + role.bg + ';"></span>' +
-        '<span class="role-popover-meta">' +
-        '<span class="role-popover-name">' + role.shortTitle + "</span>" +
-        '<span class="role-popover-sub">' + role.tagline + "</span>" +
-        "</span>";
+      const swatch = document.createElement("span");
+      swatch.className = "role-popover-swatch";
+      swatch.style.background = role.bg;
+      const meta = document.createElement("span");
+      meta.className = "role-popover-meta";
+      const name = document.createElement("span");
+      name.className = "role-popover-name";
+      name.textContent = role.shortTitle;
+      const sub = document.createElement("span");
+      sub.className = "role-popover-sub";
+      sub.textContent = role.tagline;
+      meta.appendChild(name);
+      meta.appendChild(sub);
+      btn.appendChild(swatch);
+      btn.appendChild(meta);
       btn.addEventListener("click", () => {
         engine.setSelectedRole(role.id);
         closePopover();
@@ -146,7 +155,7 @@
         all.length === 1
           ? "Active agent: 1 specialist (pull the mascot above to split more)"
           : "Active team: " + all.length + " specialist agents working together";
-      teamPillsRow.innerHTML = "";
+      teamPillsRow.replaceChildren();
       all.forEach((role, idx) => {
         const pill = document.createElement("span");
         pill.className = "team-member-pill";
@@ -298,7 +307,7 @@
     function populateModalTeam() {
       const st = engine.getState();
       const all = [st.mainRole, ...st.clones.map((c) => c.role)];
-      modalTeamBox.innerHTML = "";
+      modalTeamBox.replaceChildren();
       all.forEach((r, idx) => {
         const chip = document.createElement("span");
         chip.className = "modal-team-chip";

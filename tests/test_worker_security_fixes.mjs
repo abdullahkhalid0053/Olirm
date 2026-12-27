@@ -7,7 +7,7 @@ const workerPath = path.resolve("cloudflare-worker/worker.js");
 const src = fs.readFileSync(workerPath, "utf8");
 
 // Load worker source in an isolated VM context (strip export default for eval inspection)
-const stripped = src.replace(/export\s+default\s*\{[\s\S]*\}\s*;?\s*$/, "");
+const stripped = src.replace(/export\s+default\s*(\{[\s\S]*\})\s*;?\s*$/, "globalThis.__workerDefault = $1;");
 const ctx = vm.createContext({
   URL,
   URLSearchParams,
@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -49,19 +49,54 @@ vm.runInContext(
 const {
   SESSION_TTL_MS,
   SESSION_COOKIE_MAX_AGE_SEC,
+  UNIFORM_LOGIN_ERROR,
   resolveReturnUrl,
   enforceRateLimit,
   upsertOAuthUser,
   deriveSessionCsrfToken,
   verifyCsrfAndOrigin,
   createSession,
+  isAdminUser,
+  handleSignup,
+  handleLogin,
+  handleVerifyEmail,
+  handleAuthProviders,
+  wantsBearerTokenResponse,
+  computeLockoutDurationMs,
+  resolveCookieSameSite,
+  buildSessionCookieHeaders,
+  hashPassword,
   handleChatList,
   handleChatMessages,
   handleChatDelete,
   handleChatSaveTurn,
   handleUpdatePreferences,
   handleMemoryList,
+  inspectRequestWaf,
+  validateOutboundUrl,
+  encryptField,
+  decryptField,
+  createSignedResourceUrl,
+  verifySignedResourceUrl,
+  handleListSessions,
+  handleRevokeSession,
+  recordSecurityEvent,
+  verifyAuditLogChain,
+  withSingleflight,
+  requireAdmin,
+  generateTotpSecret,
+  generateTotpCode,
+  verifyTotpCode,
+  handleAdmin2faStatus,
+  handleAdmin2faSetup,
+  handleAdmin2faEnable,
+  handleAdmin2faVerify,
+  handleAdmin2faDisable,
+  enforceGeminiSpendAndQuota,
+  handleAdminSummary,
+  getGeminiBudgetSnapshot,
 } = ctx.__exports;
+const workerDefault = ctx.__workerDefault;
 
 // M8: 30-day session cap and no sliding renewal in requireAuth
 assert.equal(SESSION_TTL_MS, 30 * 24 * 60 * 60 * 1000, "SESSION_TTL_MS must be 30 days");
@@ -124,10 +159,12 @@ const mockDb = {
           async run() {
             if (sql.startsWith("UPDATE users SET")) {
               updateCount += 1;
-              const u = users.find((x) => x.id === params[5]);
+              const targetId = params[params.length - 1];
+              const u = users.find((x) => x.id === targetId);
               if (u) {
                 u.provider = params[0];
                 u.provider_sub = params[1];
+                u.email_verified = params[4];
               }
             }
             if (sql.startsWith("INSERT INTO users")) {
@@ -138,6 +175,7 @@ const mockDb = {
                 full_name: params[3],
                 provider: params[4],
                 provider_sub: params[5],
+                email_verified: params[6],
               });
             }
             return { meta: { changes: 1 } };
@@ -241,6 +279,9 @@ const idorDb = {
       bind(...params) {
         return {
           async first() {
+            if (sql.includes("INSERT INTO rate_limits")) {
+              return { hit_count: 1, window_start: params[1], blocked_until: null };
+            }
             if (sql.includes("FROM sessions s INNER JOIN users u")) {
               const s = dbState.sessions.find((x) => x.token_hash === params[0] && x.expires_at > params[1]);
               if (!s) return null;
@@ -344,4 +385,853 @@ const memResp = await handleMemoryList(new Request("https://olirm.pages.dev/api/
 const memJson = await memResp.json();
 assert.equal((memJson.memories || []).length, 0, "Bob must not see Alice's memories");
 
-console.log("ALL WORKER SECURITY FIX TESTS PASSED (M7, M8, L1, L2, H1-OAuthPreHijack, H2-Wrangler, H3-SessionCSRF, H4-2AccountIDOR).");
+// ===== Audit Item 8: CSRF fail-closed when neither CSRF_SECRET nor PASSWORD_PEPPER is set =====
+await assert.rejects(
+  () => deriveSessionCsrfToken(sessA, {}),
+  /CSRF signing secret is not configured/,
+  "deriveSessionCsrfToken must throw when no secret is configured"
+);
+const missingSecretCsrfCheck = await verifyCsrfAndOrigin(goodCsrfReq, new URL(goodCsrfReq.url), {});
+assert.equal(missingSecretCsrfCheck.ok, false, "verifyCsrfAndOrigin must fail closed without secret");
+assert.equal(missingSecretCsrfCheck.status, 503, "verifyCsrfAndOrigin must return 503 when secret is missing");
+
+// Pre-auth endpoints accept stale session cookies from trusted Origin without X-CSRF-Token (prevents post-cleanup lockout)
+const staleCookieLoginReq = new Request("https://olirm.pages.dev/api/auth/login", {
+  method: "POST",
+  headers: { Origin: "https://olirm.pages.dev", Cookie: "olirm_session=expired-revoked-cookie" },
+});
+assert.equal(
+  (await verifyCsrfAndOrigin(staleCookieLoginReq, new URL(staleCookieLoginReq.url), csrfEnv)).ok,
+  true,
+  "Pre-auth login must not be blocked by a stale session cookie from trusted Origin"
+);
+const evilOriginLoginReq = new Request("https://olirm.pages.dev/api/auth/login", {
+  method: "POST",
+  headers: { Origin: "https://evil.example", Cookie: "olirm_session=expired-revoked-cookie" },
+});
+assert.equal(
+  (await verifyCsrfAndOrigin(evilOriginLoginReq, new URL(evilOriginLoginReq.url), csrfEnv)).ok,
+  false,
+  "Pre-auth login from untrusted Origin must still be blocked"
+);
+const noCsrfPrefsReq = new Request("https://olirm.pages.dev/api/user/preferences", {
+  method: "POST",
+  headers: { Origin: "https://olirm.pages.dev", Cookie: `olirm_session=${sessA}` },
+});
+assert.equal(
+  (await verifyCsrfAndOrigin(noCsrfPrefsReq, new URL(noCsrfPrefsReq.url), csrfEnv)).ok,
+  false,
+  "Authenticated state-changing POST without X-CSRF-Token must still be blocked"
+);
+
+// ===== Audit Item 4: Atomic single-statement enforceRateLimit concurrency test =====
+const rlStore = new Map();
+let rlSqlCalls = 0;
+const atomicRlEnv = {
+  DB: {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              rlSqlCalls += 1;
+              assert.ok(sql.includes("INSERT INTO rate_limits"), "Rate limit must use single INSERT..ON CONFLICT..RETURNING statement");
+              assert.ok(sql.includes("RETURNING"), "Rate limit statement must use RETURNING");
+              await Promise.resolve();
+              const [bucketKey, now, maxHits, windowMs] = params;
+              const existing = rlStore.get(bucketKey);
+              let next;
+              if (!existing) {
+                next = {
+                  hit_count: 1,
+                  window_start: now,
+                  blocked_until: 1 > maxHits ? now + windowMs : null,
+                  updated_at: now,
+                };
+              } else if (existing.blocked_until !== null && now < existing.blocked_until) {
+                next = { ...existing, updated_at: now };
+              } else if (now - existing.window_start >= windowMs) {
+                next = {
+                  hit_count: 1,
+                  window_start: now,
+                  blocked_until: 1 > maxHits ? now + windowMs : null,
+                  updated_at: now,
+                };
+              } else {
+                const hit = existing.hit_count + 1;
+                next = {
+                  hit_count: hit,
+                  window_start: existing.window_start,
+                  blocked_until: hit > maxHits ? existing.window_start + windowMs : null,
+                  updated_at: now,
+                };
+              }
+              rlStore.set(bucketKey, next);
+              await Promise.resolve();
+              return { hit_count: next.hit_count, window_start: next.window_start, blocked_until: next.blocked_until };
+            },
+            async run() {
+              return { meta: { changes: 0 } };
+            },
+          };
+        },
+      };
+    },
+  },
+};
+const parallelResults = await Promise.all(
+  Array.from({ length: 20 }, () => enforceRateLimit(atomicRlEnv, "rl:gemini:u1", 5, 60000))
+);
+assert.equal(parallelResults.filter((r) => r.allowed).length, 5, "Exactly 5 of 20 parallel requests must be allowed");
+assert.equal(parallelResults.filter((r) => !r.allowed).length, 15, "Exactly 15 of 20 parallel requests must be denied");
+assert.equal(rlSqlCalls, 20, "Each enforceRateLimit call must execute exactly one SQL statement");
+
+// ===== Audit Item 2: Admin takeover fix & email verification rollout =====
+const adminEnv = { ADMIN_EMAILS: "boss@example.com" };
+assert.equal(
+  isAdminUser({ email: "boss@example.com", login_id: "boss@example.com", email_verified: false, role: "user" }, adminEnv),
+  false,
+  "Unverified email must NEVER grant admin via ADMIN_EMAILS"
+);
+assert.equal(
+  isAdminUser({ email: "", login_id: "boss@example.com", email_verified: true, role: "user" }, adminEnv),
+  false,
+  "login_id alone must NEVER grant admin via ADMIN_EMAILS"
+);
+assert.equal(
+  isAdminUser({ email: "boss@example.com", login_id: "boss@example.com", email_verified: true, role: "user" }, adminEnv),
+  true,
+  "Verified email matching ADMIN_EMAILS should grant admin"
+);
+assert.equal(
+  isAdminUser({ email: "other@example.com", login_id: "other@example.com", email_verified: false, role: "admin" }, adminEnv),
+  true,
+  "Explicit admin role in DB grants admin"
+);
+
+// End-to-end signup -> password-required verify (revokes old sessions) -> login + legacy grace + token exposure + IP cooldown
+const authState = {
+  users: [],
+  sessions: [],
+  loginAttempts: new Map(),
+  verifTokens: new Map(),
+  rateLimits: new Map(),
+  events: [],
+};
+const authDb = {
+  prepare(sql) {
+    const exec = {
+      params: [],
+      bind(...p) {
+        this.params = p;
+        return this;
+      },
+      async first() {
+        const p = this.params;
+        if (sql.includes("INSERT INTO rate_limits")) {
+          const [key, now, maxHits, winMs] = p;
+          const cur = authState.rateLimits.get(key);
+          const hit = !cur || now - cur.window_start >= winMs ? 1 : cur.hit_count + 1;
+          const ws = !cur || now - cur.window_start >= winMs ? now : cur.window_start;
+          const bu = cur && cur.blocked_until && now < cur.blocked_until ? cur.blocked_until : hit > maxHits ? ws + winMs : null;
+          const row = { hit_count: cur && cur.blocked_until && now < cur.blocked_until ? cur.hit_count : hit, window_start: ws, blocked_until: bu };
+          authState.rateLimits.set(key, row);
+          return row;
+        }
+        if (sql.includes("FROM users WHERE login_id = ?")) {
+          return authState.users.find((u) => u.login_id === p[0]) || null;
+        }
+        if (sql.includes("FROM users WHERE id = ? AND email = ?")) {
+          return authState.users.find((u) => u.id === p[0] && u.email === p[1]) || null;
+        }
+        if (sql.includes("FROM login_attempts WHERE login_id = ?")) {
+          return authState.loginAttempts.get(p[0]) || null;
+        }
+        if (sql.includes("FROM email_verification_tokens WHERE token_hash = ?")) {
+          return authState.verifTokens.get(p[0]) || null;
+        }
+        if (sql.includes("FROM user_preferences WHERE user_id = ?")) {
+          return null;
+        }
+        return null;
+      },
+      async all() {
+        return { results: [] };
+      },
+      async run() {
+        const p = this.params;
+        if (sql.startsWith("INSERT INTO users")) {
+          authState.users.push({
+            id: p[0],
+            login_id: p[1],
+            email: p[2],
+            full_name: p[3],
+            password_hash: p[4],
+            password_salt: p[5],
+            provider: "password",
+            role: "user",
+            email_verified: 0,
+            email_verification_required: p[6],
+          });
+        } else if (sql.startsWith("INSERT INTO email_verification_tokens")) {
+          authState.verifTokens.set(p[0], {
+            token_hash: p[0],
+            user_id: p[1],
+            email: p[2],
+            expires_at: p[3],
+            used_at: null,
+            created_at: p[4],
+          });
+        } else if (sql.startsWith("DELETE FROM email_verification_tokens WHERE user_id = ?")) {
+          for (const [k, v] of authState.verifTokens.entries()) {
+            if (v.user_id === p[0]) authState.verifTokens.delete(k);
+          }
+        } else if (sql.startsWith("UPDATE email_verification_tokens SET used_at = ?")) {
+          const rec = authState.verifTokens.get(p[1]);
+          if (rec && rec.used_at === null && rec.expires_at >= p[2]) {
+            rec.used_at = p[0];
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        } else if (sql.startsWith("UPDATE users SET email_verified = 1")) {
+          const u = authState.users.find((x) => x.id === p[1] && x.email === p[2]);
+          if (u) {
+            u.email_verified = 1;
+            u.email_verification_required = 0;
+          }
+        } else if (sql.startsWith("DELETE FROM sessions WHERE user_id = ?")) {
+          authState.sessions = authState.sessions.filter((s) => s.user_id !== p[0]);
+        } else if (sql.startsWith("INSERT INTO login_attempts")) {
+          authState.loginAttempts.set(p[0], { login_id: p[0], failed_attempts: p[1], locked_until: p[2], updated_at: p[3] });
+        } else if (sql.startsWith("DELETE FROM login_attempts WHERE login_id = ?")) {
+          authState.loginAttempts.delete(p[0]);
+          if (p[1]) {
+            const pref = String(p[1]).replace(/%$/, "");
+            for (const k of Array.from(authState.loginAttempts.keys())) {
+              if (k.startsWith(pref)) authState.loginAttempts.delete(k);
+            }
+          }
+        } else if (sql.startsWith("INSERT INTO sessions")) {
+          authState.sessions.push({ token_hash: p[0], user_id: p[1], created_at: p[2], expires_at: p[3] });
+        } else if (sql.startsWith("INSERT INTO security_events")) {
+          authState.events.push({ event_type: p[3], severity: p[4] });
+        }
+        return { meta: { changes: 1 } };
+      },
+    };
+    return exec;
+  },
+};
+const authEnv = {
+  DB: authDb,
+  CSRF_SECRET: "unit-test-csrf-secret",
+  PASSWORD_PEPPER: "unit-test-pepper",
+  REQUIRE_EMAIL_VERIFICATION: "true",
+  TURNSTILE_SITE_KEY: "0x4AAA_public_test_site_key",
+  TURNSTILE_SECRET_KEY: "",
+};
+
+const signupResp = await handleSignup(
+  new Request("https://olirm.pages.dev/api/auth/signup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "198.51.100.10" },
+    body: JSON.stringify({ full_name: "Test Alice", login_id: "alice@test.example", password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+const signupJson = await signupResp.json();
+assert.equal(signupResp.status, 201);
+assert.equal(signupJson.verification_required, true, "Email signup must require verification");
+assert.equal(signupJson.token, undefined, "Signup pending verification must not issue a token");
+assert.equal(authState.sessions.length, 0, "No session should exist before email verification");
+
+const blockedLoginResp = await handleLogin(
+  new Request("https://olirm.pages.dev/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ login_id: "alice@test.example", password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+assert.equal(blockedLoginResp.status, 403, "Unverified new account login must return 403");
+assert.equal((await blockedLoginResp.json()).verification_required, true);
+
+// Seed a pre-existing session to verify that email verification revokes all older sessions
+authState.sessions.push({ token_hash: "stale-old-session-hash", user_id: authState.users[0].id, created_at: 1000, expires_at: Date.now() + 60000 });
+const rawVerifyTok = "vtok_0123456789abcdefghijklmnopqrstuvwxyz";
+const verifyHashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawVerifyTok));
+const verifyHashHex = Array.from(new Uint8Array(verifyHashBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+authState.verifTokens.set(verifyHashHex, {
+  token_hash: verifyHashHex,
+  user_id: authState.users[0].id,
+  email: "alice@test.example",
+  expires_at: Date.now() + 60000,
+  used_at: null,
+  created_at: Date.now(),
+});
+// Missing password -> 400 and token NOT consumed
+const vNoPw = await handleVerifyEmail(
+  new Request("https://olirm.pages.dev/api/auth/verify-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ token: rawVerifyTok }),
+  }),
+  authEnv
+);
+assert.equal(vNoPw.status, 400, "Email verification without password must return 400");
+// Wrong password -> 401 and token NOT consumed
+const vWrongPw = await handleVerifyEmail(
+  new Request("https://olirm.pages.dev/api/auth/verify-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ token: rawVerifyTok, password: "WrongPassword!9" }),
+  }),
+  authEnv
+);
+assert.equal(vWrongPw.status, 401, "Email verification with wrong password must return 401");
+assert.equal(authState.verifTokens.get(verifyHashHex).used_at, null, "Wrong password must not burn token");
+assert.equal(authState.sessions.some((s) => s.user_id === authState.users[0].id), true, "Wrong password must not mutate sessions");
+// Correct password -> 200, token consumed, old sessions revoked, cookies cleared
+const vOk = await handleVerifyEmail(
+  new Request("https://olirm.pages.dev/api/auth/verify-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ token: rawVerifyTok, password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+assert.equal(vOk.status, 200, "Valid verification token + password must return 200");
+const vOkJson = await vOk.json();
+assert.equal(vOkJson.sessions_revoked, true, "Response must report sessions revoked");
+assert.equal(authState.sessions.some((s) => s.user_id === authState.users[0].id), false, "Old sessions must be revoked after email verification");
+const vReplay = await handleVerifyEmail(
+  new Request("https://olirm.pages.dev/api/auth/verify-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ token: rawVerifyTok, password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+assert.equal(vReplay.status, 401, "Replayed verification token must be rejected");
+authState.users[0].email_verified = 1;
+authState.users[0].email_verification_required = 0;
+
+// Legacy user grace + SameSite=Lax cookie check
+const legacyHash = await hashPassword("LegacyPass!1", undefined, authEnv.PASSWORD_PEPPER);
+authState.users.push({
+  id: "legacy-1",
+  login_id: "boss@example.com",
+  email: "boss@example.com",
+  full_name: "Legacy Boss",
+  password_hash: legacyHash.hashHex,
+  password_salt: legacyHash.saltHex,
+  provider: "password",
+  role: "user",
+  email_verified: 0,
+  email_verification_required: 0,
+});
+const legacyLoginResp = await handleLogin(
+  new Request("https://olirm.pages.dev/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "198.51.100.50" },
+    body: JSON.stringify({ login_id: "boss@example.com", password: "LegacyPass!1" }),
+  }),
+  authEnv
+);
+const legacyLoginJson = await legacyLoginResp.json();
+assert.equal(legacyLoginResp.status, 200, "Legacy unverified password user must not be locked out");
+assert.equal(legacyLoginJson.user.email_verified, false);
+assert.equal(isAdminUser(legacyLoginJson.user, { ADMIN_EMAILS: "boss@example.com" }), false);
+
+// ===== Audit Item 3 + SameSite=Lax verification =====
+assert.equal(legacyLoginJson.token, undefined, "Browser login response must NOT include raw session token");
+const legacySetCookies = legacyLoginResp.headers.getSetCookie
+  ? legacyLoginResp.headers.getSetCookie().join(";")
+  : legacyLoginResp.headers.get("Set-Cookie") || "";
+assert.ok(legacySetCookies.includes("olirm_session=") && legacySetCookies.includes("HttpOnly"), "Browser login must set HttpOnly session cookie");
+assert.ok(legacySetCookies.includes("SameSite=Lax") && !legacySetCookies.includes("SameSite=None"), "Same-origin olirm.pages.dev login must use SameSite=Lax");
+assert.equal(resolveCookieSameSite(new Request("https://olirm.pages.dev/api/auth/login", { headers: { Origin: "https://olirm.pages.dev" } })), "Lax");
+assert.equal(resolveCookieSameSite(new Request("https://olirm.pages.dev/api/auth/google/callback"), "https://olirm.pages.dev/app"), "Lax");
+assert.equal(resolveCookieSameSite(new Request("https://olirm.pages.dev/api/auth/login", { headers: { Origin: "https://abdullahkhalid0053.github.io" } })), "None");
+assert.equal(resolveCookieSameSite(new Request("https://olirm.pages.dev/api/auth/google/callback"), "https://abdullahkhalid0053.github.io/Olirm/"), "None");
+
+const cliLoginResp = await handleLogin(
+  new Request("https://olirm.pages.dev/api/auth/login", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Olirm-Auth-Mode": "bearer",
+      "CF-Connecting-IP": "198.51.100.51",
+    },
+    body: JSON.stringify({ login_id: "alice@test.example", password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+const cliLoginJson = await cliLoginResp.json();
+assert.equal(cliLoginResp.status, 200);
+assert.ok(typeof cliLoginJson.token === "string" && cliLoginJson.token.length > 20, "Non-browser bearer opt-in must still receive token");
+assert.equal(
+  wantsBearerTokenResponse(new Request("https://olirm.pages.dev/api/auth/login", { headers: { Origin: "https://olirm.pages.dev", "X-Olirm-Auth-Mode": "bearer" } })),
+  false,
+  "Requests with Origin header must never receive raw bearer token"
+);
+
+// Check OAuth callbacks, docs/app.js, and server/mobile_call_ui.py
+assert.ok(!src.includes("auth_token: sessionToken"), "OAuth callbacks must not emit auth_token in redirect hash");
+const appJsSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+assert.ok(!appJsSrc.includes("setItem(TOKEN_STORAGE_KEY"), "docs/app.js must not store session token in localStorage");
+assert.ok(!appJsSrc.includes('headers["Authorization"] = "Bearer "'), "docs/app.js must not send Authorization: Bearer");
+assert.ok(!appJsSrc.includes("handleEmailVerificationToken("), "docs/app.js must NOT auto-verify email on page load");
+assert.ok(appJsSrc.includes("openVerifyEmailPane("), "docs/app.js must open password-confirm verify_email pane");
+const mobileUiSrc = fs.readFileSync(path.resolve("server/mobile_call_ui.py"), "utf8");
+assert.ok(!mobileUiSrc.includes("handleEmailVerificationToken("), "mobile_call_ui.py must NOT auto-verify email on page load");
+
+// ===== Audit Item 5: Per-IP cooldown (attacker IP cannot lock out victim IP) =====
+for (let i = 0; i < 6; i++) {
+  await handleLogin(
+    new Request("https://olirm.pages.dev/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "203.0.113.99" },
+      body: JSON.stringify({ login_id: "alice@test.example", password: "WrongPassword!9" }),
+    }),
+    authEnv
+  );
+}
+const attackerLockedResp = await handleLogin(
+  new Request("https://olirm.pages.dev/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "203.0.113.99" },
+    body: JSON.stringify({ login_id: "alice@test.example", password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+assert.equal(attackerLockedResp.status, 429, "Attacker IP must be temporarily cooled down after repeated failures");
+assert.ok(attackerLockedResp.headers.get("Retry-After"), "Per-IP cooldown must include Retry-After header");
+const victimOkResp = await handleLogin(
+  new Request("https://olirm.pages.dev/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://olirm.pages.dev", "CF-Connecting-IP": "198.51.100.77" },
+    body: JSON.stringify({ login_id: "alice@test.example", password: "StrongPassword!1" }),
+  }),
+  authEnv
+);
+assert.equal(victimOkResp.status, 200, "Victim IP with correct password must NOT be locked out by attacker IP");
+
+// ===== Audit Item 7: Turnstile site key exposure (never leaks secret key) =====
+const provResp = handleAuthProviders({
+  TURNSTILE_SITE_KEY: "0x4AAA_public_site_key",
+  TURNSTILE_SECRET_KEY: "super-secret-turnstile-value",
+});
+const provText = await provResp.text();
+const provJson = JSON.parse(provText);
+assert.equal(provJson.turnstile.enabled, true);
+assert.equal(provJson.turnstile.site_key, "0x4AAA_public_site_key");
+assert.ok(!provText.includes("super-secret-turnstile-value"), "TURNSTILE_SECRET_KEY must never be leaked");
+assert.ok(computeLockoutDurationMs(4) === 0 && computeLockoutDurationMs(5) === 60000 && computeLockoutDurationMs(12) === 15 * 60 * 1000);
+
+// ===== Live 30-Point Upgrade Tests (#1, #3/#10, #4, #6, #7, #8, #9, #11, #14) =====
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/.env"), new URL("https://olirm.pages.dev/.env")).blocked, true, "WAF must block /.env");
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/api/../../etc/passwd"), new URL("https://olirm.pages.dev/api/../../etc/passwd")).blocked, true, "WAF must block path traversal");
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/api/chats?q=union%20select%201"), new URL("https://olirm.pages.dev/api/chats?q=union%20select%201")).blocked, true, "WAF must block SQLi");
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/api/auth/providers", { headers: { "User-Agent": "sqlmap/1.7" } }), new URL("https://olirm.pages.dev/api/auth/providers")).blocked, true, "WAF must block scanner UA");
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/api/auth/providers"), new URL("https://olirm.pages.dev/api/auth/providers")).blocked, false, "WAF must allow normal request");
+assert.equal(inspectRequestWaf(new Request("https://olirm.pages.dev/api/auth/google/callback?code=abc&state=xyz"), new URL("https://olirm.pages.dev/api/auth/google/callback?code=abc&state=xyz")).blocked, false, "WAF must allow OAuth callback");
+
+assert.equal(validateOutboundUrl("http://api.openai.com/v1/chat/completions").ok, false, "Must block HTTP");
+assert.equal(validateOutboundUrl("https://127.0.0.1/secret").ok, false, "Must block loopback IP");
+assert.equal(validateOutboundUrl("https://169.254.169.254/latest/meta-data").ok, false, "Must block metadata IP");
+assert.equal(validateOutboundUrl("https://[::1]/secret").ok, false, "Must block IPv6 loopback");
+assert.equal(validateOutboundUrl("https://evil.example/exfil").ok, false, "Must block non-allowlisted host");
+assert.equal(validateOutboundUrl("https://api.openai.com/v1/chat/completions").ok, true, "Must allow api.openai.com");
+assert.equal(validateOutboundUrl("https://generativelanguage.googleapis.com/v1alpha/auth_tokens").ok, true, "Must allow Gemini API");
+
+const encEnv = { DATA_ENCRYPTION_KEY: "super-strong-test-key-for-aes-gcm" };
+const cipher = await encryptField("Secret study note", encEnv);
+assert.ok(cipher.startsWith("enc:v1:"), "Encrypted field must have enc:v1 prefix");
+assert.notEqual(cipher, "Secret study note", "Ciphertext must differ from plaintext");
+assert.equal(await decryptField(cipher, encEnv), "Secret study note", "Decrypt must round-trip");
+assert.equal(await decryptField("legacy plaintext row", encEnv), "legacy plaintext row", "Plaintext rows must pass through");
+assert.equal(await encryptField("unchanged", {}), "unchanged", "Missing key keeps backward compatibility");
+
+const signEnv = { SIGNED_URL_SECRET: "test-signing-secret" };
+const signed = await createSignedResourceUrl(signEnv, "resources/algo-exams/mid1.pdf", 60);
+assert.equal((await verifySignedResourceUrl(signEnv, new URL("https://olirm.pages.dev" + signed.signed_url))).ok, true, "Valid signed URL must pass");
+assert.equal((await verifySignedResourceUrl(signEnv, new URL("https://olirm.pages.dev" + signed.signed_url.slice(0, -1) + (signed.signed_url.endsWith("0") ? "1" : "0")))).ok, false, "Tampered signed URL must fail");
+assert.equal((await verifySignedResourceUrl(signEnv, new URL("https://olirm.pages.dev/api/resources/signed?path=resources/a.pdf&exp=1&sig=" + "a".repeat(64)))).ok, false, "Expired signed URL must fail");
+
+const loginErrDb = {
+  prepare(sql) {
+    return {
+      bind(...params) {
+        return {
+          async first() {
+            if (sql.includes("INSERT INTO rate_limits")) return { hit_count: 1, window_start: params[1], blocked_until: null };
+            return null;
+          },
+          async run() { return { meta: { changes: 1 } }; },
+        };
+      },
+    };
+  },
+};
+const emptyLoginResp = await handleLogin(new Request("https://olirm.pages.dev/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ login_id: "", password: "" }) }), { DB: loginErrDb });
+assert.equal((await emptyLoginResp.json()).error, UNIFORM_LOGIN_ERROR, "Empty login must use uniform error");
+
+const devSessions = [];
+const devUsers = [
+  { id: "user-a", login_id: "alice@test.com", email: "alice@test.com", full_name: "Alice", provider: "password", role: "user" },
+  { id: "user-b", login_id: "bob@test.com", email: "bob@test.com", full_name: "Bob", provider: "password", role: "user" },
+];
+const devDb = {
+  prepare(sql) {
+    return {
+      bind(...params) {
+        return {
+          async first() {
+            if (sql.includes("INSERT INTO rate_limits")) return { hit_count: 1, window_start: params[1], blocked_until: null };
+            if (sql.includes("FROM sessions s INNER JOIN users u")) {
+              const s = devSessions.find((x) => x.token_hash === params[0] && x.expires_at > params[1]);
+              if (!s) return null;
+              const u = devUsers.find((x) => x.id === s.user_id);
+              return u ? { ...u, token_hash: s.token_hash, expires_at: s.expires_at } : null;
+            }
+            if (sql.includes("SELECT token_hash FROM sessions WHERE user_id = ? AND token_hash LIKE ?")) {
+              const pref = String(params[1]).replace(/%$/, "");
+              return devSessions.find((x) => x.user_id === params[0] && x.token_hash.startsWith(pref)) || null;
+            }
+            return null;
+          },
+          async all() {
+            if (sql.includes("FROM sessions WHERE user_id = ?")) {
+              return { results: devSessions.filter((x) => x.user_id === params[0] && x.expires_at > params[1]) };
+            }
+            return { results: [] };
+          },
+          async run() {
+            if (sql.startsWith("INSERT INTO sessions") && params.length === 9) {
+              devSessions.push({ token_hash: params[0], user_id: params[1], created_at: params[2], expires_at: params[3], user_agent: params[4], country: params[5], ip_hash: params[6], device_label: params[7], last_seen_at: params[8] });
+            } else if (sql.startsWith("DELETE FROM sessions WHERE user_id = ? AND token_hash = ?")) {
+              const idx = devSessions.findIndex((x) => x.user_id === params[0] && x.token_hash === params[1]);
+              if (idx !== -1) devSessions.splice(idx, 1);
+            }
+            return { meta: { changes: 1 } };
+          },
+        };
+      },
+    };
+  },
+};
+const devEnv = { DB: devDb };
+const aTok1 = await createSession(devEnv, "user-a", new Request("https://olirm.pages.dev/api/auth/login", { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/130.0", "CF-IPCountry": "PK" } }));
+const aTok2 = await createSession(devEnv, "user-a", new Request("https://olirm.pages.dev/api/auth/login", { headers: { "User-Agent": "Mozilla/5.0 (iPhone) Safari/17.0", "CF-IPCountry": "PK" } }));
+const bTok1 = await createSession(devEnv, "user-b", new Request("https://olirm.pages.dev/api/auth/login", { headers: { "User-Agent": "Mozilla/5.0 (Macintosh) Firefox/131.0", "CF-IPCountry": "US" } }));
+const aListJson = await (await handleListSessions(new Request("https://olirm.pages.dev/api/auth/sessions", { headers: { Authorization: "Bearer " + aTok1 } }), devEnv)).json();
+assert.equal(aListJson.ok, true);
+assert.equal(aListJson.sessions.length, 2, "Alice must see only her 2 devices, not Bob's");
+const bobDevId = devSessions.find((x) => x.user_id === "user-b").token_hash.slice(0, 16);
+assert.equal((await handleRevokeSession(new Request("https://olirm.pages.dev/api/auth/sessions/revoke", { method: "POST", headers: { Authorization: "Bearer " + aTok1, "Content-Type": "application/json" }, body: JSON.stringify({ session_id: bobDevId }) }), devEnv)).status, 404);
+const otherAliceId = aListJson.sessions.find((s) => !s.is_current).session_id;
+assert.equal((await handleRevokeSession(new Request("https://olirm.pages.dev/api/auth/sessions/revoke", { method: "POST", headers: { Authorization: "Bearer " + aTok1, "Content-Type": "application/json" }, body: JSON.stringify({ session_id: otherAliceId }) }), devEnv)).status, 200);
+assert.ok(aTok2 && bTok1);
+
+const auditRows = [];
+const chainDb = {
+  prepare(sql) {
+    return {
+      async first() {
+        if (sql.includes("SELECT seq, entry_hash FROM security_events")) return auditRows.length ? auditRows[auditRows.length - 1] : null;
+        return null;
+      },
+      async all() {
+        if (sql.includes("FROM security_events WHERE seq IS NOT NULL")) return { results: auditRows.slice() };
+        return { results: [] };
+      },
+      bind(...params) {
+        return {
+          async first() { return null; },
+          async all() { return { results: [] }; },
+          async run() {
+            if (sql.includes("INSERT INTO security_events") && params.length === 13) {
+              auditRows.push({ id: params[0], user_id: params[1], login_id: params[2], event_type: params[3], severity: params[4], ip_hash: params[5], country: params[6], user_agent: params[7], details: params[8], created_at: params[9], seq: params[10], prev_hash: params[11], entry_hash: params[12] });
+            }
+            return { meta: { changes: 1 } };
+          },
+        };
+      },
+    };
+  },
+};
+const auditEnv = { DB: chainDb, AUDIT_HMAC_SECRET: "audit-test-secret" };
+await recordSecurityEvent(auditEnv, null, { eventType: "ev1", severity: "info", details: "first" });
+await recordSecurityEvent(auditEnv, null, { eventType: "ev2", severity: "warning", details: "second" });
+assert.equal((await verifyAuditLogChain(auditEnv)).verified, true, "Intact hash-chained audit log must verify");
+auditRows[0].details = "TAMPERED";
+assert.equal((await verifyAuditLogChain(auditEnv)).verified, false, "Tampered audit log row must fail verification");
+
+const gwToken = await createSession(idorEnv, "admin-u");
+dbState.users.push({ id: "admin-u", login_id: "admin@example.com", email: "admin@example.com", full_name: "Admin", provider: "password", role: "admin" });
+const gwEnv = { DB: idorDb, ADMIN_GATEWAY_SECRET: "top-secret-gate" };
+assert.equal((await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + gwToken } }), gwEnv)).errorResponse.status, 403);
+assert.ok((await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + gwToken, "X-Olirm-Admin-Gate": "top-secret-gate" } }), gwEnv)).auth);
+
+let calls = 0;
+const flightMap = new Map();
+const [sf1, sf2, sf3] = await Promise.all([
+  withSingleflight(flightMap, "k1", async () => { calls++; await new Promise((r) => setTimeout(r, 15)); return 42; }),
+  withSingleflight(flightMap, "k1", async () => { calls++; return 99; }),
+  withSingleflight(flightMap, "k1", async () => { calls++; return 100; }),
+]);
+assert.equal(calls, 1);
+assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
+
+// ===== Admin TOTP 2FA (RFC 6238), Anti-Replay, Recovery Codes, and REQUIRE_ADMIN_2FA =====
+{
+  const totpSecret = generateTotpSecret();
+  assert.equal(totpSecret.length, 32, "TOTP secret should be 32 Base32 chars (160 bits)");
+  const fixedMs = 1700000000000;
+  const codeNow = await generateTotpCode(totpSecret, fixedMs);
+  assert.match(codeNow, /^\d{6}$/, "TOTP code must be 6 digits");
+  const ok1 = await verifyTotpCode(totpSecret, codeNow, fixedMs, 0);
+  assert.equal(ok1.ok, true, "Valid TOTP code must verify");
+  const replay = await verifyTotpCode(totpSecret, codeNow, fixedMs, ok1.step);
+  assert.equal(replay.ok, false, "Replayed TOTP step must be rejected");
+  const wrong = await verifyTotpCode(totpSecret, codeNow === "000000" ? "111111" : "000000", fixedMs, 0);
+  assert.equal(wrong.ok, false, "Wrong TOTP code must be rejected");
+
+  const tUsers = [
+    { id: "admin-2fa", login_id: "adm@olirm.test", email: "adm@olirm.test", full_name: "Adm", provider: "google", role: "admin", email_verified: 1 },
+  ];
+  const tSessions = [];
+  const tTotp = new Map();
+  const tEvents = [];
+  const tDb = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              if (sql.includes("INSERT INTO rate_limits")) return { hit_count: 1, window_start: params[1], blocked_until: null };
+              if (sql.includes("FROM sessions s INNER JOIN users u")) {
+                const s = tSessions.find((x) => x.token_hash === params[0] && x.expires_at > params[1]);
+                if (!s) return null;
+                const u = tUsers.find((x) => x.id === s.user_id);
+                return u ? { ...u, token_hash: s.token_hash, expires_at: s.expires_at, mfa_verified_at: s.mfa_verified_at || 0 } : null;
+              }
+              if (sql.includes("FROM admin_totp WHERE user_id = ?")) return tTotp.get(params[0]) || null;
+              if (sql.includes("SELECT seq, entry_hash FROM security_events")) return null;
+              return null;
+            },
+            async all() { return { results: [] }; },
+            async run() {
+              if (sql.includes("INSERT INTO sessions")) {
+                tSessions.push({ token_hash: params[0], user_id: params[1], created_at: params[2], expires_at: params[3], mfa_verified_at: 0 });
+              } else if (sql.includes("INSERT INTO admin_totp")) {
+                tTotp.set(params[0], { user_id: params[0], secret_enc: params[1], enabled: 0, recovery_codes_json: null, last_step: 0 });
+              } else if (sql.includes("UPDATE admin_totp SET enabled = 1")) {
+                const r = tTotp.get(params[3]);
+                if (r) { r.enabled = 1; r.recovery_codes_json = params[0]; r.last_step = params[1]; }
+              } else if (sql.includes("UPDATE admin_totp SET last_step = ?") && sql.includes("last_step < ?")) {
+                const r = tTotp.get(params[2]);
+                if (!r || r.last_step >= params[3]) return { meta: { changes: 0 } };
+                r.last_step = params[0];
+                return { meta: { changes: 1 } };
+              } else if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?")) {
+                const r = tTotp.get(params[2]);
+                if (r) r.recovery_codes_json = params[0];
+              } else if (sql.includes("DELETE FROM admin_totp WHERE user_id = ?")) {
+                tTotp.delete(params[0]);
+              } else if (sql.includes("UPDATE sessions SET mfa_verified_at = ?")) {
+                const s = tSessions.find((x) => x.token_hash === params[1]);
+                if (s) s.mfa_verified_at = params[0];
+              } else if (sql.includes("INSERT INTO security_events")) {
+                tEvents.push(params[3]);
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  const tEnv = { DB: tDb, CSRF_SECRET: "test-csrf-2fa", DATA_ENCRYPTION_KEY: "test-enc-2fa-key", REQUIRE_ADMIN_2FA: "1" };
+  const tokA = await createSession(tEnv, "admin-2fa");
+  const tokB = await createSession(tEnv, "admin-2fa");
+
+  // REQUIRE_ADMIN_2FA blocks unenrolled admin
+  const unenrolled = await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokA } }), tEnv);
+  assert.equal(unenrolled.errorResponse.status, 403);
+  assert.equal((await unenrolled.errorResponse.json()).mfa_setup_required, true);
+
+  // Setup stores encrypted secret (not plaintext)
+  const setupResp = await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: { Authorization: "Bearer " + tokA } }), tEnv);
+  const setupJson = await setupResp.json();
+  assert.equal(setupResp.status, 200);
+  assert.ok(setupJson.otpauth_uri.startsWith("otpauth://totp/"));
+  assert.ok(tTotp.get("admin-2fa").secret_enc.startsWith("enc:v1:"), "TOTP secret must be encrypted at rest");
+  assert.notEqual(tTotp.get("admin-2fa").secret_enc, setupJson.secret);
+
+  // Enable with valid TOTP code returns 8 one-time recovery codes
+  const enableCode = await generateTotpCode(setupJson.secret, Date.now());
+  const enableResp = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokA, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableCode }) }), tEnv);
+  const enableJson = await enableResp.json();
+  assert.equal(enableResp.status, 200);
+  assert.equal(enableJson.enabled, true);
+  assert.equal(enableJson.recovery_codes.length, 8);
+
+  // Status reflects enabled + verified on tokA
+  const statusA = await (await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: { Authorization: "Bearer " + tokA } }), tEnv)).json();
+  assert.equal(statusA.enabled, true);
+  assert.equal(statusA.mfa_verified, true);
+  assert.equal(statusA.recovery_codes_remaining, 8);
+
+  // tokB is NOT MFA-verified yet -> requireAdmin denies with mfa_required: true
+  const deniedB = await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv);
+  assert.equal(deniedB.errorResponse.status, 403);
+  assert.equal((await deniedB.errorResponse.json()).mfa_required, true);
+
+  // Verify tokB with a one-time recovery code -> works once, fails second time
+  const rc1 = enableJson.recovery_codes[0];
+  const verB = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
+  assert.equal(verB.status, 200);
+  assert.equal((await verB.json()).used_recovery_code, true);
+  assert.ok((await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv)).auth);
+  const rcReplay = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
+  assert.equal(rcReplay.status, 401, "Used recovery code must be rejected on replay");
+
+  // Disable requires verified session + valid recovery/TOTP code
+  const disResp = await handleAdmin2faDisable(new Request("https://olirm.pages.dev/api/admin/2fa/disable", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableJson.recovery_codes[1] }) }), tEnv);
+  assert.equal(disResp.status, 200);
+  assert.equal(tTotp.has("admin-2fa"), false);
+}
+
+// ===== Gemini Global Quotas & Daily/Monthly Spending Caps =====
+{
+  const budgetMap = new Map();
+  const budgetEvents = [];
+  const budgetDb = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              if (sql.includes("INSERT INTO ai_usage_budget")) {
+                const key = params[0];
+                const addCost = params[1];
+                const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, warn_sent: 0 };
+                const next = { request_count: prev.request_count + 1, estimated_cost_microusd: prev.estimated_cost_microusd + addCost, warn_sent: prev.warn_sent };
+                budgetMap.set(key, next);
+                return { ...next };
+              }
+              if (sql.includes("FROM ai_usage_budget WHERE period_key = ?")) return budgetMap.get(params[0]) || null;
+              return null;
+            },
+            async all() { return { results: [] }; },
+            async run() {
+              if (sql.includes("UPDATE ai_usage_budget SET request_count = MAX(0")) {
+                const r = budgetMap.get(params[1]);
+                if (r) { r.request_count = Math.max(0, r.request_count - 1); r.estimated_cost_microusd = Math.max(0, r.estimated_cost_microusd - params[0]); }
+              } else if (sql.includes("UPDATE ai_usage_budget SET warn_sent = 1")) {
+                const r = budgetMap.get(params[0]);
+                if (r) r.warn_sent = 1;
+              } else if (sql.includes("INSERT INTO security_events")) {
+                budgetEvents.push(params[3]);
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  // daily cap = $0.02 (20,000 microUSD); live_session costs $0.015 (15,000 microUSD)
+  const bEnv = { DB: budgetDb, GEMINI_DAILY_SPEND_CAP_USD: "0.02", GEMINI_MONTHLY_SPEND_CAP_USD: "0.05", GEMINI_DAILY_GLOBAL_REQUEST_LIMIT: "100" };
+  const b1 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
+  assert.equal(b1.allowed, true);
+  const b2 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
+  assert.equal(b2.allowed, false, "Second live session ($0.03 > $0.02 cap) must be blocked");
+  const snap = await getGeminiBudgetSnapshot(bEnv);
+  assert.equal(snap.daily_requests, 1, "Blocked call must roll back counter");
+  assert.equal(snap.daily_cap_usd, 0.02);
+}
+
+// ===== Multipart Upload Rejection (415) & Tight CORS on fetch() Router =====
+{
+  const routerEnv = { DB: idorDb, CSRF_SECRET: "router-csrf-secret" };
+  const evilOpt = await workerDefault.fetch(new Request("https://olirm.pages.dev/api/auth/me", { method: "OPTIONS", headers: { Origin: "https://evil.example" } }), routerEnv, {});
+  assert.equal(evilOpt.status, 403, "Disallowed CORS Origin OPTIONS must return 403");
+  assert.equal(evilOpt.headers.get("Access-Control-Allow-Origin"), null);
+
+  const mpResp = await workerDefault.fetch(new Request("https://olirm.pages.dev/api/papers/ask", { method: "POST", headers: { Origin: "https://olirm.pages.dev", "Content-Type": "multipart/form-data; boundary=----abc" }, body: "x" }), routerEnv, {});
+  assert.equal(mpResp.status, 415, "multipart/form-data upload to API endpoint must be rejected with 415");
+
+  const healthResp = await workerDefault.fetch(new Request("https://olirm.pages.dev/health", { headers: { Origin: "https://evil.example" } }), routerEnv, {});
+  assert.equal(healthResp.headers.get("Access-Control-Allow-Origin"), null, "Evil origin must never receive ACAO header");
+  assert.equal(healthResp.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains; preload");
+  assert.equal(healthResp.headers.get("X-Frame-Options"), "DENY");
+  assert.ok((healthResp.headers.get("Content-Security-Policy") || "").includes("frame-ancestors 'none'"));
+}
+
+// ===== Security Alert Webhook (High/Warning fires, Info skipped, Private/HTTP blocked) =====
+{
+  const webhookCalls = [];
+  const origFetch = ctx.fetch;
+  ctx.fetch = async (url, init) => {
+    webhookCalls.push({ url: String(url), method: init && init.method });
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const whEnv = { SECURITY_ALERT_WEBHOOK_URL: "https://alerts.example.com/hook" };
+    await recordSecurityEvent(whEnv, null, { eventType: "ok_info", severity: "info", details: "skip" });
+    assert.equal(webhookCalls.length, 0, "Info events must not trigger alert webhook");
+    await recordSecurityEvent(whEnv, null, { eventType: "bad_event", severity: "high", details: "fire" });
+    assert.equal(webhookCalls.length, 1, "High severity event must trigger alert webhook");
+    const badWhEnv = { SECURITY_ALERT_WEBHOOK_URL: "http://127.0.0.1/internal" };
+    await recordSecurityEvent(badWhEnv, null, { eventType: "ssrf_test", severity: "high", details: "blocked" });
+    assert.equal(webhookCalls.length, 1, "HTTP/loopback alert webhook must be blocked by SSRF guard");
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+// ===== docs/_worker.js Edge Headers, HTTP->HTTPS Redirect, Strict CSP, Clickjacking & WAF =====
+{
+  const pagesSrc = fs.readFileSync(path.resolve("docs/_worker.js"), "utf8");
+  const pagesEval = pagesSrc
+    .replace(/export\s+const\s+/g, "const ")
+    .replace(/export\s+function\s+/g, "function ")
+    .replace(/export\s+default\s*(\{[\s\S]*\})\s*;?\s*$/, "globalThis.__pagesWorker = $1;");
+  const pCtx = vm.createContext({ URL, Headers, Response, Request, JSON, String, Object, RegExp, console, fetch: async () => new Response("ok") });
+  vm.runInContext(pagesEval + "\nglobalThis.__p = { checkEdgeWaf, getPagesCsp, getPagesPermissionsPolicy, PAGES_SECURITY_HEADERS };", pCtx, { filename: "_worker.js" });
+  const pagesW = pCtx.__pagesWorker;
+  const mockAssets = { fetch: async () => new Response("<html>ok</html>", { status: 200, headers: { "Content-Type": "text/html" } }) };
+
+  const redir = await pagesW.fetch(new Request("http://olirm.pages.dev/app"), { ASSETS: mockAssets }, {});
+  assert.equal(redir.status, 301, "HTTP request must redirect 301 to HTTPS");
+  assert.equal(redir.headers.get("Location"), "https://olirm.pages.dev/app");
+
+  for (const route of ["/", "/app", "/privacy.html"]) {
+    const r = await pagesW.fetch(new Request("https://olirm.pages.dev" + route), { ASSETS: mockAssets }, {});
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("X-Frame-Options"), "DENY");
+    assert.equal(r.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains; preload");
+    const csp = r.headers.get("Content-Security-Policy") || "";
+    assert.ok(csp.includes("frame-ancestors 'none'"), `Route ${route} CSP must include frame-ancestors 'none'`);
+    assert.ok(csp.includes("upgrade-insecure-requests"), `Route ${route} CSP must include upgrade-insecure-requests`);
+    assert.ok(Boolean(r.headers.get("Permissions-Policy")), `Route ${route} must include Permissions-Policy`);
+  }
+  const envBlocked = await pagesW.fetch(new Request("https://olirm.pages.dev/.env"), { ASSETS: mockAssets }, {});
+  assert.equal(envBlocked.status, 403);
+}
+
+// ===== Static Frontend Checks: Zero innerHTML & Zero Token/Secret Persistence in localStorage =====
+{
+  for (const f of ["docs/app.js", "docs/olirm-ui.js", "docs/voice-app.html", "docs/index.html"]) {
+    const txt = fs.readFileSync(path.resolve(f), "utf8");
+    assert.ok(!/\.(innerHTML|outerHTML)\s*[+=]|insertAdjacentHTML/.test(txt), `${f} must not use innerHTML/outerHTML/insertAdjacentHTML`);
+  }
+  const appJs = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(!/localStorage\.setItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not persist nuvos_mobile_secret in localStorage");
+  assert.ok(!/localStorage\.getItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not read nuvos_mobile_secret from localStorage");
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML).");

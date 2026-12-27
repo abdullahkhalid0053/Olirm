@@ -365,6 +365,257 @@ class SecurityFixesTests(unittest.TestCase):
                     err = ws.receive_json()
                     self.assertEqual(err["type"], "error")
 
+    def test_powershell_injection_toasts_and_subprocess_hardening(self) -> None:
+        from types import ModuleType
+        from core import scheduler
+        from server import twilio_bridge
+        from tools import system_controls, vision_tools
+
+        if "PyQt6" not in sys.modules:
+            try:
+                import PyQt6  # noqa: F401
+            except ImportError:
+                class _StubModule(ModuleType):
+                    def __getattr__(self, _name: str) -> Any:
+                        return object
+
+                sys.modules["PyQt6"] = _StubModule("PyQt6")
+                sys.modules["PyQt6.QtCore"] = _StubModule("PyQt6.QtCore")
+                sys.modules["PyQt6.QtGui"] = _StubModule("PyQt6.QtGui")
+                sys.modules["PyQt6.QtWidgets"] = _StubModule("PyQt6.QtWidgets")
+        from tools import install_shortcut
+
+        payloads = [
+            "$(Start-Process calc.exe)",
+            "`whoami`",
+            "straight 'single' and \"double\" quotes",
+            "curly \u2018single\u2019 and \u201cdouble\u201d quotes",
+            "<text id='1'>&injected;</text>\nnewline\x00nul",
+        ]
+
+        # Ensure constant scripts use CreateTextNode and NEVER LoadXml or string interpolation
+        for script in (scheduler._TOAST_PS_SCRIPT, twilio_bridge._URGENT_TOAST_PS_SCRIPT):
+            self.assertIn("CreateTextNode", script)
+            self.assertIn("$env:OLIRM_TOAST_TITLE", script)
+            self.assertIn("$env:OLIRM_TOAST_BODY", script)
+            self.assertNotIn("LoadXml", script)
+
+        with patch.dict(os.environ, {"NUVOS_DISABLE_TOASTS": "0"}):
+            for payload in payloads:
+                expected = payload.replace("\x00", "")
+                with patch("core.scheduler.subprocess.Popen") as sched_popen:
+                    scheduler._show_desktop_toast(payload, payload)
+                    sched_popen.assert_called_once()
+                    cmd = sched_popen.call_args.args[0]
+                    kwargs = sched_popen.call_args.kwargs
+                    self.assertEqual(cmd[-1], scheduler._TOAST_PS_SCRIPT)
+                    self.assertNotIn(expected.replace("\n", ""), cmd[-1])
+                    self.assertEqual(kwargs["env"]["OLIRM_TOAST_TITLE"], expected)
+                    self.assertEqual(kwargs["env"]["OLIRM_TOAST_BODY"], expected)
+
+                with patch("server.twilio_bridge.subprocess.Popen") as bridge_popen:
+                    twilio_bridge._send_local_urgent_toast(payload, payload)
+                    bridge_popen.assert_called_once()
+                    cmd = bridge_popen.call_args.args[0]
+                    kwargs = bridge_popen.call_args.kwargs
+                    self.assertEqual(cmd[-1], twilio_bridge._URGENT_TOAST_PS_SCRIPT)
+                    self.assertEqual(kwargs["env"]["OLIRM_TOAST_TITLE"], expected)
+                    self.assertEqual(kwargs["env"]["OLIRM_TOAST_BODY"], expected)
+
+        # Verify shortcut, vision, and wireless helpers pass constant scripts + env vars
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            tricky = "O\u2019Brien $(id) `x` 'q'"
+            with patch("tools.install_shortcut.subprocess.run") as run_mock:
+                run_mock.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+                install_shortcut._write_shortcut(
+                    tmp / "a.lnk",
+                    tmp / "pythonw.exe",
+                    tricky,
+                    tmp,
+                    tmp / "icon.ico",
+                    tricky,
+                )
+                cmd = run_mock.call_args.args[0]
+                env = run_mock.call_args.kwargs["env"]
+                self.assertEqual(cmd[-1], install_shortcut._SHORTCUT_PS_SCRIPT)
+                self.assertNotIn(tricky, cmd[-1])
+                self.assertEqual(env["OLIRM_DESCRIPTION"], tricky)
+                self.assertEqual(env["OLIRM_ARGUMENTS"], tricky)
+
+            with patch("tools.vision_tools.subprocess.run") as run_mock:
+                run_mock.return_value = SimpleNamespace(returncode=1, stdout="", stderr="mock")
+                with self.assertRaises(RuntimeError):
+                    vision_tools.capture_screen_png_bytes(800)
+                cmd = run_mock.call_args.args[0]
+                env = run_mock.call_args.kwargs["env"]
+                self.assertEqual(cmd[-1], vision_tools._CAPTURE_SCREEN_PS_SCRIPT)
+                self.assertEqual(env["OLIRM_CAPTURE_MAX_WIDTH"], "800")
+
+            with patch("tools.system_controls.subprocess.run") as run_mock:
+                run_mock.return_value = SimpleNamespace(returncode=0, stdout="Bluetooth:On:Allowed", stderr="")
+                system_controls.toggle_wireless("bluetooth", "on")
+                cmd = run_mock.call_args.args[0]
+                env = run_mock.call_args.kwargs["env"]
+                self.assertEqual(cmd[-1], system_controls._TOGGLE_WIRELESS_PS_SCRIPT)
+                self.assertEqual(env["OLIRM_RADIO_KIND"], "Bluetooth")
+                self.assertEqual(env["OLIRM_RADIO_STATE"], "On")
+
+        # Verify macro close_apps rejects invalid process names before invoking taskkill
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = MacroEngine(Path(tmpdir) / "macros.json")
+            engine.save_macro("bad_close", "bad", ["bad"], [{"action": "close_apps", "processes": ["foo.exe & calc"]}])
+            with patch("tools.macros.subprocess.run") as run_mock:
+                out = engine.execute_macro("bad_close")
+                self.assertIn("blocked invalid process name", out)
+                run_mock.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Live Windows PowerShell test")
+    def test_powershell_toast_xml_no_execution_on_windows(self) -> None:
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sentinel = Path(tmpdir) / "pwned.txt"
+            malicious_title = f"$(Set-Content -Path '{sentinel}' -Value 'bad') `whoami` ' \" \u2018\u2019\u201c\u201d"
+            malicious_body = f"line1 <text id='1'>&amp;</text> \u2019); New-Item '{sentinel}'; # 'line2"
+            ps_check = (
+                "$doc = New-Object System.Xml.XmlDocument; "
+                "$toast = $doc.CreateElement('toast'); "
+                "$visual = $doc.CreateElement('visual'); "
+                "$binding = $doc.CreateElement('binding'); "
+                "$binding.SetAttribute('template', 'ToastText02'); "
+                "$t1 = $doc.CreateElement('text'); $t1.SetAttribute('id', '1'); "
+                "$t1.AppendChild($doc.CreateTextNode([string]$env:OLIRM_TOAST_TITLE)) | Out-Null; "
+                "$t2 = $doc.CreateElement('text'); $t2.SetAttribute('id', '2'); "
+                "$t2.AppendChild($doc.CreateTextNode([string]$env:OLIRM_TOAST_BODY)) | Out-Null; "
+                "$binding.AppendChild($t1) | Out-Null; "
+                "$binding.AppendChild($t2) | Out-Null; "
+                "$visual.AppendChild($binding) | Out-Null; "
+                "$toast.AppendChild($visual) | Out-Null; "
+                "$doc.AppendChild($toast) | Out-Null; "
+                "[Console]::Out.Write($doc.OuterXml)"
+            )
+            env = os.environ.copy()
+            env["OLIRM_TOAST_TITLE"] = malicious_title
+            env["OLIRM_TOAST_BODY"] = malicious_body
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_check],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(sentinel.exists(), "PowerShell injection executed sentinel file creation!")
+            root = ET.fromstring(proc.stdout)
+            texts = [el.text for el in root.iter("text")]
+            self.assertEqual(texts[0], malicious_title)
+            self.assertEqual(texts[1], malicious_body)
+
+    def test_local_bridge_defaults_to_loopback(self) -> None:
+        from config.settings import reload_settings
+
+        self.assertEqual(NuvosSettings().phone_bridge_host, "127.0.0.1")
+        with patch.dict(os.environ, {"PHONE_BRIDGE_HOST": ""}, clear=False):
+            cfg = reload_settings()
+            self.assertEqual(cfg.phone_bridge_host, "127.0.0.1")
+
+    def test_no_mobile_secret_in_localstorage(self) -> None:
+        for rel in ("docs/app.js", "server/mobile_call_ui.py"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn('localStorage.setItem("nuvos_mobile_secret"', txt)
+            self.assertNotIn('localStorage.getItem("nuvos_mobile_secret"', txt)
+
+    def test_no_shell_true_or_os_system_in_python_code(self) -> None:
+        import re
+
+        for folder in ("core", "server", "tools"):
+            for py_file in sorted((ROOT / folder).rglob("*.py")):
+                txt = py_file.read_text(encoding="utf-8", errors="ignore")
+                self.assertIsNone(re.search(r"shell\s*=\s*True", txt), f"shell=True found in {py_file}")
+                self.assertIsNone(re.search(r"\bos\.system\s*\(", txt), f"os.system found in {py_file}")
+                self.assertIsNone(re.search(r"\bos\.popen\s*\(", txt), f"os.popen found in {py_file}")
+
+    def test_d1_backup_and_restore_roundtrip_and_tamper_detection(self) -> None:
+        from contextlib import closing
+        import json
+        import sqlite3
+        from scripts.d1_backup_restore import (
+            backup_sqlite_db,
+            init_schema,
+            restore_sqlite_db,
+            verify_backup,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_db = tmp / "source.sqlite"
+            backup_dir = tmp / "backups"
+            restored_db = tmp / "restored.sqlite"
+            init_schema(src_db)
+            with closing(sqlite3.connect(str(src_db))) as conn:
+                conn.execute(
+                    "INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at, updated_at) "
+                    "VALUES ('u1', 'alice@test.example', 'alice@test.example', 'Alice', 'password', 'admin', 1, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, mfa_verified_at) "
+                    "VALUES ('th1', 'u1', 9999999999999, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) "
+                    "VALUES ('u1', 'enc:v1:abc.def', 1, '[]', 42, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO ai_usage_budget (period_key, request_count, estimated_cost_microusd, warn_sent, updated_at) "
+                    "VALUES ('day:2026-12-27', 3, 9000, 0, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO security_events (id, user_id, login_id, event_type, severity, details, created_at, seq, prev_hash, entry_hash) "
+                    "VALUES ('ev1', 'u1', 'alice@test.example', 'login_success', 'info', 'ok', 1000, 1, 'GENESIS', 'hash1')"
+                )
+                conn.execute(
+                    "INSERT INTO chat_conversations (id, user_id, title, created_at, updated_at) "
+                    "VALUES ('c1', 'u1', 'Past Papers', 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) "
+                    "VALUES ('m1', 'c1', 'u1', 'user', 'Explain BFS', 1000)"
+                )
+                conn.commit()
+
+            manifest = backup_sqlite_db(src_db, backup_dir)
+            self.assertTrue(manifest.is_file())
+            summary = restore_sqlite_db(manifest, restored_db)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["table_counts"]["users"], 1)
+            self.assertEqual(summary["table_counts"]["admin_totp"], 1)
+            self.assertEqual(summary["table_counts"]["ai_usage_budget"], 1)
+            self.assertEqual(summary["table_counts"]["chat_messages"], 1)
+            with closing(sqlite3.connect(str(restored_db))) as conn:
+                row = conn.execute("SELECT login_id, role, email_verified FROM users WHERE id = 'u1'").fetchone()
+                self.assertEqual(row, ("alice@test.example", "admin", 1))
+                msg = conn.execute("SELECT content FROM chat_messages WHERE id = 'm1'").fetchone()
+                self.assertEqual(msg, ("Explain BFS",))
+
+            # Tamper with SQL dump and confirm verify_backup fails
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            sql_file = backup_dir / meta["sql_dump_file"]
+            sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_backup(manifest)
+
+    def test_secret_scanner_detects_synthetic_secret_and_redacts(self) -> None:
+        from scripts.scan_secrets import scan_text_redacted, scan_working_tree
+
+        fake_secret = "AIza" + ("0" * 35)
+        hits = scan_text_redacted(f"GEMINI_API_KEY={fake_secret}", "test-loc", "dummy.txt")
+        self.assertEqual(hits, [("test-loc", "dummy.txt", "google_api_key")])
+        self.assertNotIn(fake_secret, repr(hits))
+        self.assertEqual(scan_working_tree(ROOT), [], "Working tree must have zero secret findings")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

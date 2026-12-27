@@ -39,10 +39,28 @@ const GUEST_ALLOWED_TOOLS = new Set([
 ]);
 const GUEST_RATE_LIMITS = new Map();
 const GUEST_RATE_LIMIT_MAX_ENTRIES = 2000;
-const LOCKOUT_THRESHOLD = 4;
-const LOCKOUT_DURATION_MS = 2 * 60 * 60 * 1000;
+const LOCKOUT_THRESHOLD = 5;
+const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+const UNIFORM_LOGIN_ERROR = "Incorrect login ID or password. Please try again.";
 const LOCKOUT_MESSAGE =
-  "Too many incorrect password attempts. Please try again after some time.";
+  "Too many incorrect password attempts from this network. Please wait a moment and try again.";
+const EMAIL_VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function computeLockoutDurationMs(attempts) {
+  const n = Number(attempts || 0);
+  if (n < LOCKOUT_THRESHOLD) return 0;
+  if (n < 8) return 60 * 1000;
+  if (n < 12) return 5 * 60 * 1000;
+  if (n < 16) return 15 * 60 * 1000;
+  return 30 * 60 * 1000;
+}
+
+function wantsBearerTokenResponse(request) {
+  if (!request || !request.headers) return false;
+  const mode = String(request.headers.get("X-Olirm-Auth-Mode") || "").trim().toLowerCase();
+  const hasOrigin = Boolean(String(request.headers.get("Origin") || "").trim());
+  return mode === "bearer" && !hasOrigin;
+}
 const MAX_MEMORIES_PER_USER = 120;
 const PROMPT_MEMORY_LIMIT = 60;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -66,6 +84,366 @@ const LOGIN_ID_RE = /^[a-z0-9._@+-]{3,120}$/;
 
 const JWKS_CACHE = new Map();
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
+const JWKS_INFLIGHT = new Map();
+const TOOL_CACHE = new Map();
+const TOOL_CACHE_TTL_MS = 5 * 60 * 1000;
+const TOOL_CACHE_MAX_ENTRIES = 250;
+const TOOL_INFLIGHT = new Map();
+
+const ALLOWED_OUTBOUND_HOSTS = new Set([
+  "challenges.cloudflare.com",
+  "oauth2.googleapis.com",
+  "www.googleapis.com",
+  "appleid.apple.com",
+  "generativelanguage.googleapis.com",
+  "api.openai.com",
+  "api.x.ai",
+  "api.anthropic.com",
+  "openrouter.ai",
+  "integrate.api.nvidia.com",
+  "api.fish.audio",
+  "api.elevenlabs.io",
+  "api.resend.com",
+  "api.bigdatacloud.net",
+  "geocoding-api.open-meteo.com",
+  "api.open-meteo.com",
+  "en.wikipedia.org",
+  "api.duckduckgo.com",
+  "olirm.pages.dev",
+]);
+
+const WAF_BLOCKED_PATHS = [
+  /\/\.env(\b|\/|\.)/i,
+  /\/\.git(\b|\/)/i,
+  /\/\.htaccess/i,
+  /\/\.htpasswd/i,
+  /\/wp-admin(\b|\/)/i,
+  /\/wp-login\.php/i,
+  /\/xmlrpc\.php/i,
+  /\/phpmyadmin(\b|\/)/i,
+  /\/actuator(\b|\/)/i,
+  /\/etc\/passwd/i,
+  /\/proc\/self/i,
+];
+const WAF_BAD_UA = /(sqlmap|nikto|acunetix|masscan|zgrab|\bnmap\b|nessus|havij|dirbuster)/i;
+const WAF_SQLI_XSS = /(\bunion\s+(?:all\s+)?select\b|<\s*script\b|javascript\s*:|\bonerror\s*=|\bonload\s*=|\bdocument\.cookie\b|\/\*\!)/i;
+
+const AUDIT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const ADMIN_MV_MAX_AGE_MS = 5 * 60 * 1000;
+const SIGNED_URL_PATH_RE = /^resources\/[A-Za-z0-9._()\-\/ %+]+\.pdf$/i;
+const DATA_ENC_PREFIX = "enc:v1:";
+const _encKeyCache = new Map();
+
+function inspectRequestWaf(request, url) {
+  const fullUrl = String((request && request.url) || (url && url.toString()) || "");
+  if (fullUrl.length > 2048) {
+    return { blocked: true, status: 414, reason: "URL exceeds maximum length" };
+  }
+  const method = String((request && request.method) || "GET").toUpperCase();
+  if (method !== "GET" && method !== "POST" && method !== "OPTIONS" && method !== "HEAD") {
+    return { blocked: true, status: 405, reason: "Unsupported HTTP method" };
+  }
+  const ua = String((request && request.headers && request.headers.get("User-Agent")) || "");
+  if (ua && WAF_BAD_UA.test(ua)) {
+    return { blocked: true, status: 403, reason: "Blocked scanner user-agent" };
+  }
+  const rawPath = (url && url.pathname) || "/";
+  let decodedPath = rawPath;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return { blocked: true, status: 400, reason: "Malformed URL encoding" };
+  }
+  if (
+    rawPath.includes("\0") ||
+    decodedPath.includes("\0") ||
+    /(^|\/)\.\.(\/|$)/.test(decodedPath) ||
+    /%2e%2e/i.test(rawPath)
+  ) {
+    return { blocked: true, status: 403, reason: "Path traversal attempt" };
+  }
+  for (const rx of WAF_BLOCKED_PATHS) {
+    if (rx.test(decodedPath)) {
+      return { blocked: true, status: 403, reason: "Blocked probe path" };
+    }
+  }
+  const isOAuthCallback =
+    rawPath === "/api/auth/google/callback" || rawPath === "/api/auth/apple/callback";
+  if (!isOAuthCallback) {
+    let decodedQuery = "";
+    try {
+      decodedQuery = decodeURIComponent((url && url.search) || "");
+    } catch {
+      return { blocked: true, status: 400, reason: "Malformed query encoding" };
+    }
+    if (WAF_SQLI_XSS.test(decodedPath) || WAF_SQLI_XSS.test(decodedQuery)) {
+      return { blocked: true, status: 403, reason: "Suspicious payload pattern" };
+    }
+  }
+  return { blocked: false };
+}
+
+function isBlockedIpOrHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h === "metadata.google.internal" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h.includes(":")
+  ) {
+    return true;
+  }
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    // Reject all raw IPv4 literals (private, loopback, link-local, metadata, and direct IP SSRF)
+    return true;
+  }
+  return false;
+}
+
+function validateOutboundUrl(rawUrl, options = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ""));
+  } catch {
+    return { ok: false, reason: "Invalid URL" };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: "Only HTTPS outbound requests are allowed" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "Credentials in URL are forbidden" };
+  }
+  if (parsed.port && parsed.port !== "443") {
+    return { ok: false, reason: "Non-standard outbound port blocked" };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isBlockedIpOrHost(host)) {
+    return { ok: false, reason: "Private, loopback, or IP literal host blocked" };
+  }
+  if (options.allowAnyPublicHttps) {
+    return { ok: true, url: parsed };
+  }
+  const extras = options.extraAllowedHosts instanceof Set
+    ? options.extraAllowedHosts
+    : Array.isArray(options.extraAllowedHosts)
+    ? new Set(options.extraAllowedHosts.map((x) => String(x || "").toLowerCase()))
+    : null;
+  if (!ALLOWED_OUTBOUND_HOSTS.has(host) && !(extras && extras.has(host))) {
+    return { ok: false, reason: "Outbound host not in allowlist: " + host };
+  }
+  return { ok: true, url: parsed };
+}
+
+async function safeFetch(rawUrl, init = {}, options = {}) {
+  const check = validateOutboundUrl(rawUrl, options);
+  if (!check.ok) {
+    throw new Error("Blocked outbound request: " + check.reason);
+  }
+  const nextInit = { ...(init || {}) };
+  if (!nextInit.redirect) {
+    nextInit.redirect = "error";
+  }
+  return fetch(check.url.toString(), nextInit);
+}
+
+function withSingleflight(inflightMap, key, factory) {
+  const existing = inflightMap.get(key);
+  if (existing) return existing;
+  const p = Promise.resolve()
+    .then(factory)
+    .finally(() => {
+      inflightMap.delete(key);
+    });
+  inflightMap.set(key, p);
+  return p;
+}
+
+async function getCachedToolValue(cacheKey, ttlMs, factory) {
+  const now = Date.now();
+  const hit = TOOL_CACHE.get(cacheKey);
+  if (hit && now < hit.expiresAt) {
+    return hit.value;
+  }
+  return withSingleflight(TOOL_INFLIGHT, cacheKey, async () => {
+    const val = await factory();
+    if (TOOL_CACHE.size >= TOOL_CACHE_MAX_ENTRIES) {
+      const oldestKey = TOOL_CACHE.keys().next().value;
+      if (oldestKey !== undefined) TOOL_CACHE.delete(oldestKey);
+    }
+    TOOL_CACHE.set(cacheKey, { value: val, expiresAt: Date.now() + ttlMs });
+    return val;
+  });
+}
+
+async function getFieldEncryptionKey(env) {
+  const raw = String((env && env.DATA_ENCRYPTION_KEY) || "").trim();
+  if (!raw) return null;
+  const cached = _encKeyCache.get(raw);
+  if (cached) return cached;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("olirm-dek-v1:" + raw));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    digest,
+    { name: "AES-GCM" },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  if (_encKeyCache.size > 4) _encKeyCache.clear();
+  _encKeyCache.set(raw, key);
+  return key;
+}
+
+async function encryptField(plaintext, env) {
+  const str = String(plaintext == null ? "" : plaintext);
+  if (!str || str.startsWith(DATA_ENC_PREFIX)) return str;
+  const key = await getFieldEncryptionKey(env);
+  if (!key) return str;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(str)
+  );
+  return DATA_ENC_PREFIX + bytesToBase64Url(iv) + "." + bytesToBase64Url(new Uint8Array(ct));
+}
+
+async function decryptField(value, env) {
+  const str = String(value == null ? "" : value);
+  if (!str || !str.startsWith(DATA_ENC_PREFIX)) return str;
+  const key = await getFieldEncryptionKey(env);
+  if (!key) return "[Encrypted content]";
+  const body = str.slice(DATA_ENC_PREFIX.length);
+  const dot = body.indexOf(".");
+  if (dot <= 0) return "[Encrypted content]";
+  try {
+    const iv = base64UrlToBytes(body.slice(0, dot));
+    const ct = base64UrlToBytes(body.slice(dot + 1));
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+    return new TextDecoder().decode(pt);
+  } catch {
+    return "[Encrypted content]";
+  }
+}
+
+async function computeHmacHex(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(String(secret || "")),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(String(message || "")));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function getSignedUrlSecret(env) {
+  return String(
+    (env && (env.SIGNED_URL_SECRET || env.CSRF_SECRET || env.PASSWORD_PEPPER)) ||
+      "olirm-signed-url-v1"
+  );
+}
+
+function normalizeSignedResourcePath(rawPath) {
+  const cleaned = String(rawPath || "")
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "");
+  if (!cleaned || cleaned.includes("..") || cleaned.includes("//") || cleaned.includes("\\") || cleaned.includes("\0")) {
+    return "";
+  }
+  if (!SIGNED_URL_PATH_RE.test(cleaned)) return "";
+  return cleaned;
+}
+
+async function createSignedResourceUrl(env, resourcePath, ttlSec = 600) {
+  const cleanPath = normalizeSignedResourcePath(resourcePath);
+  if (!cleanPath) {
+    throw new Error("Invalid resource path.");
+  }
+  const safeTtl = Math.max(30, Math.min(3600, Math.floor(Number(ttlSec) || 600)));
+  const exp = Date.now() + safeTtl * 1000;
+  const sig = await computeHmacHex(getSignedUrlSecret(env), cleanPath + "|" + exp);
+  const signedUrl =
+    "/api/resources/signed?path=" +
+    encodeURIComponent(cleanPath) +
+    "&exp=" +
+    encodeURIComponent(String(exp)) +
+    "&sig=" +
+    encodeURIComponent(sig);
+  return { signed_url: signedUrl, path: cleanPath, expires_at: exp };
+}
+
+async function verifySignedResourceUrl(env, url) {
+  const rawPath = (url && url.searchParams && url.searchParams.get("path")) || "";
+  const cleanPath = normalizeSignedResourcePath(rawPath);
+  const expRaw = String((url && url.searchParams && url.searchParams.get("exp")) || "").trim();
+  const sig = String((url && url.searchParams && url.searchParams.get("sig")) || "").trim();
+  if (!cleanPath || !expRaw || !sig || !/^\d+$/.test(expRaw) || !/^[a-f0-9]{64}$/i.test(sig)) {
+    return { ok: false, status: 403, error: "Invalid signed URL parameters." };
+  }
+  const exp = Number(expRaw);
+  const expected = await computeHmacHex(getSignedUrlSecret(env), cleanPath + "|" + exp);
+  const enc = new TextEncoder();
+  if (!timingSafeEqual(enc.encode(expected.toLowerCase()), enc.encode(sig.toLowerCase()))) {
+    return { ok: false, status: 403, error: "Signed URL signature mismatch." };
+  }
+  if (Date.now() > exp) {
+    return { ok: false, status: 410, error: "Signed URL has expired." };
+  }
+  return { ok: true, path: cleanPath, expires_at: exp };
+}
+
+function parseDeviceLabel(userAgent) {
+  const ua = String(userAgent || "");
+  if (!ua) return "Unknown device";
+  let browser = "Browser";
+  if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/OPR\/|Opera/i.test(ua)) browser = "Opera";
+  else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browser = "Chrome";
+  else if (/Firefox\//i.test(ua)) browser = "Firefox";
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+
+  let os = "Device";
+  if (/iPhone/i.test(ua)) os = "iPhone";
+  else if (/iPad/i.test(ua)) os = "iPad";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Macintosh|Mac OS X/i.test(ua)) os = "macOS";
+  else if (/Linux/i.test(ua)) os = "Linux";
+  return browser + " on " + os;
+}
+
+function getAuditSecret(env) {
+  return String(
+    (env && (env.AUDIT_HMAC_SECRET || env.CSRF_SECRET || env.PASSWORD_PEPPER)) ||
+      "olirm-audit-chain-v1"
+  );
+}
+
+async function computeAuditEntryHash(secret, prevHash, row) {
+  const payload = [
+    String(row.seq || 0),
+    String(prevHash || "GENESIS"),
+    String(row.id || ""),
+    String(row.user_id || ""),
+    String(row.login_id || ""),
+    String(row.event_type || ""),
+    String(row.severity || ""),
+    String(row.details || ""),
+    String(row.created_at || 0),
+  ].join("|");
+  return computeHmacHex(secret, payload);
+}
 
 const WMO_WEATHER_CODES = {
   0: "Clear sky",
@@ -137,12 +515,18 @@ function generateCsrfToken() {
   return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
 }
 
+function getCsrfSecret(env) {
+  const raw = String((env && (env.CSRF_SECRET || env.PASSWORD_PEPPER)) || "").trim();
+  if (!raw) {
+    throw new Error("CSRF signing secret is not configured.");
+  }
+  return "olirm-csrf-v1:" + raw;
+}
+
 async function deriveSessionCsrfToken(sessionToken, env) {
   const tok = String(sessionToken || "").trim();
   if (!tok) return generateCsrfToken();
-  const secret =
-    "olirm-csrf-v1:" +
-    String((env && (env.CSRF_SECRET || env.PASSWORD_PEPPER)) || "olirm-session-binding");
+  const secret = getCsrfSecret(env);
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -164,7 +548,7 @@ async function verifyTurnstileToken(request, env, token) {
     const form = new URLSearchParams({ secret, response });
     const remoteIp = String(request && request.headers && request.headers.get("CF-Connecting-IP") || "").trim();
     if (remoteIp) form.set("remoteip", remoteIp);
-    const resp = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    const resp = await safeFetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
@@ -181,9 +565,29 @@ async function verifyTurnstileToken(request, env, token) {
   }
 }
 
-function buildSessionCookieHeaders(token, csrfToken, { clear = false } = {}) {
+function resolveCookieSameSite(request, returnToUrl = "") {
+  const origin = String((request && request.headers && request.headers.get("Origin")) || "").trim();
+  const checkCrossSite = (raw) => {
+    if (!raw) return false;
+    try {
+      const u = new URL(raw);
+      return u.hostname !== "olirm.pages.dev" && ALLOWED_ORIGINS.has(u.origin);
+    } catch {
+      return false;
+    }
+  };
+  if (checkCrossSite(origin) || checkCrossSite(returnToUrl)) {
+    return "None";
+  }
+  return "Lax";
+}
+
+function buildSessionCookieHeaders(token, csrfToken, { clear = false, sameSite = "Lax" } = {}) {
+  const safeSameSite = sameSite === "None" ? "None" : "Lax";
   if (clear) {
     return [
+      SESSION_COOKIE_NAME + "=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+      CSRF_COOKIE_NAME + "=; Secure; SameSite=Lax; Path=/; Max-Age=0",
       SESSION_COOKIE_NAME + "=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0",
       CSRF_COOKIE_NAME + "=; Secure; SameSite=None; Path=/; Max-Age=0",
       LEGACY_SESSION_COOKIE_NAME + "=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0",
@@ -196,7 +600,9 @@ function buildSessionCookieHeaders(token, csrfToken, { clear = false } = {}) {
       SESSION_COOKIE_NAME +
         "=" +
         encodeURIComponent(token) +
-        "; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=" +
+        "; HttpOnly; Secure; SameSite=" +
+        safeSameSite +
+        "; Path=/; Max-Age=" +
         SESSION_COOKIE_MAX_AGE_SEC
     );
   }
@@ -205,7 +611,9 @@ function buildSessionCookieHeaders(token, csrfToken, { clear = false } = {}) {
       CSRF_COOKIE_NAME +
         "=" +
         encodeURIComponent(csrfToken) +
-        "; Secure; SameSite=None; Path=/; Max-Age=" +
+        "; Secure; SameSite=" +
+        safeSameSite +
+        "; Path=/; Max-Age=" +
         SESSION_COOKIE_MAX_AGE_SEC
     );
   }
@@ -225,6 +633,17 @@ function jsonResponseWithCookies(payload, status = 200, cookieList = [], extraHe
   return resp;
 }
 
+const PRE_AUTH_POST_PATHS = new Set([
+  "/api/auth/login",
+  "/api/auth/signup",
+  "/api/auth/google",
+  "/api/auth/apple",
+  "/api/auth/password-reset/request",
+  "/api/auth/password-reset/confirm",
+  "/api/auth/verify-email",
+  "/api/auth/verify-email/resend",
+]);
+
 async function verifyCsrfAndOrigin(request, url, env) {
   if (!request || request.method !== "POST") return { ok: true };
   if (url && url.pathname === "/api/auth/apple/callback") return { ok: true };
@@ -232,6 +651,9 @@ async function verifyCsrfAndOrigin(request, url, env) {
   const origin = String(request.headers.get("Origin") || "").trim();
   if (origin && !ALLOWED_ORIGINS.has(origin)) {
     return { ok: false, reason: "Untrusted Origin header" };
+  }
+  if (url && PRE_AUTH_POST_PATHS.has(url.pathname)) {
+    return { ok: true };
   }
 
   const bearer = extractBearerToken(request);
@@ -252,7 +674,16 @@ async function verifyCsrfAndOrigin(request, url, env) {
     if (!csrfCookie || !csrfHeader) {
       return { ok: false, reason: "Missing CSRF token" };
     }
-    const expectedCsrf = await deriveSessionCsrfToken(sessionCookie, env);
+    let expectedCsrf;
+    try {
+      expectedCsrf = await deriveSessionCsrfToken(sessionCookie, env);
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        reason: "Server CSRF protection is not configured.",
+      };
+    }
     const enc = new TextEncoder();
     const expectedBytes = enc.encode(expectedCsrf);
     if (
@@ -347,50 +778,57 @@ async function getClientIpHash(request) {
 async function enforceRateLimit(env, bucketKey, maxHits, windowMs) {
   if (!env || !env.DB || !bucketKey) return { allowed: true };
   const now = Date.now();
+  const limit = Math.max(0, Number(maxHits || 0));
+  const winMs = Math.max(1000, Number(windowMs || 60000));
   try {
+    // Single atomic D1 statement avoids SELECT-then-UPDATE TOCTOU races under parallel requests.
     const row = await env.DB.prepare(
-      "SELECT hit_count, window_start, blocked_until FROM rate_limits WHERE bucket_key = ?"
+      "INSERT INTO rate_limits (bucket_key, hit_count, window_start, blocked_until, updated_at) " +
+        "VALUES (?1, 1, ?2, CASE WHEN 1 > ?3 THEN ?2 + ?4 ELSE NULL END, ?2) " +
+        "ON CONFLICT(bucket_key) DO UPDATE SET " +
+          "window_start = CASE " +
+            "WHEN rate_limits.blocked_until IS NOT NULL AND ?2 < rate_limits.blocked_until THEN rate_limits.window_start " +
+            "WHEN (?2 - rate_limits.window_start) >= ?4 THEN ?2 " +
+            "ELSE rate_limits.window_start " +
+          "END, " +
+          "hit_count = CASE " +
+            "WHEN rate_limits.blocked_until IS NOT NULL AND ?2 < rate_limits.blocked_until THEN rate_limits.hit_count " +
+            "WHEN (?2 - rate_limits.window_start) >= ?4 THEN 1 " +
+            "ELSE rate_limits.hit_count + 1 " +
+          "END, " +
+          "blocked_until = CASE " +
+            "WHEN rate_limits.blocked_until IS NOT NULL AND ?2 < rate_limits.blocked_until THEN rate_limits.blocked_until " +
+            "WHEN (?2 - rate_limits.window_start) >= ?4 THEN (CASE WHEN 1 > ?3 THEN ?2 + ?4 ELSE NULL END) " +
+            "WHEN (rate_limits.hit_count + 1) > ?3 THEN rate_limits.window_start + ?4 " +
+            "ELSE NULL " +
+          "END, " +
+          "updated_at = ?2 " +
+        "RETURNING hit_count, window_start, blocked_until"
     )
-      .bind(bucketKey)
+      .bind(bucketKey, now, limit, winMs)
       .first();
 
-    if (row && row.blocked_until && now < Number(row.blocked_until)) {
-      const retryAfterSec = Math.max(1, Math.ceil((Number(row.blocked_until) - now) / 1000));
-      return { allowed: false, retryAfterSec };
-    }
-
-    let nextCount = 1;
-    let windowStart = now;
-    let blockedUntil = null;
-    if (row && now - Number(row.window_start || 0) < windowMs) {
-      windowStart = Number(row.window_start);
-      nextCount = Number(row.hit_count || 0) + 1;
-      if (nextCount > maxHits) {
-        blockedUntil = windowStart + windowMs;
-      }
-    }
-
-    await env.DB.prepare(
-      "INSERT INTO rate_limits (bucket_key, hit_count, window_start, blocked_until, updated_at) " +
-        "VALUES (?, ?, ?, ?, ?) " +
-        "ON CONFLICT(bucket_key) DO UPDATE SET hit_count = excluded.hit_count, window_start = excluded.window_start, blocked_until = excluded.blocked_until, updated_at = excluded.updated_at"
-    )
-      .bind(bucketKey, nextCount, windowStart, blockedUntil, now)
-      .run();
-
     if (Math.random() < 0.02) {
-      await env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?")
+      env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?")
         .bind(now - 24 * 60 * 60 * 1000)
-        .run();
+        .run()
+        .catch(() => {});
     }
 
-    if (blockedUntil) {
-      const retryAfterSec = Math.max(1, Math.ceil((blockedUntil - now) / 1000));
-      return { allowed: false, retryAfterSec };
+    if (row) {
+      const blockedUntil = row.blocked_until ? Number(row.blocked_until) : 0;
+      const hitCount = Number(row.hit_count || 0);
+      const winStart = Number(row.window_start || now);
+      if ((blockedUntil && now < blockedUntil) || hitCount > limit) {
+        const retryTarget = blockedUntil && now < blockedUntil ? blockedUntil : winStart + winMs;
+        const retryAfterSec = Math.max(1, Math.ceil((retryTarget - now) / 1000));
+        return { allowed: false, retryAfterSec, hitCount };
+      }
+      return { allowed: true, hitCount };
     }
-    return { allowed: true };
+    return { allowed: false, retryAfterSec: 15 };
   } catch {
-    const failClosed = /^(?:rl:login:|rl:signup:|rl:oauth:|rl:gauth:|rl:aauth:|rl:pwreset_|rl:chpw:|rl:admin:)/.test(
+    const failClosed = /^(?:rl:login:|rl:signup:|rl:oauth:|rl:gauth:|rl:aauth:|rl:pwreset_|rl:verify:|rl:chpw:|rl:admin:|rl:gemini:)/.test(
       String(bucketKey || "")
     );
     return failClosed ? { allowed: false, retryAfterSec: 15 } : { allowed: true };
@@ -578,6 +1016,7 @@ function publicUserShape(row, env = null) {
     id: row.id,
     login_id: row.login_id,
     email: emailVal,
+    email_verified: Boolean(Number(row.email_verified) === 1 || row.email_verified === true),
     full_name: row.full_name || "",
     provider: row.provider || "password",
     role: row.role === "admin" ? "admin" : "user",
@@ -649,6 +1088,93 @@ async function ensureSecuritySchema(env) {
     } catch {
       // Column already exists
     }
+    const extraSessionCols = [
+      "ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE sessions ADD COLUMN country TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE sessions ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER",
+    ];
+    for (const stmt of extraSessionCols) {
+      try { await env.DB.prepare(stmt).run(); } catch { /* already exists */ }
+    }
+    const extraAuditCols = [
+      "ALTER TABLE security_events ADD COLUMN seq INTEGER",
+      "ALTER TABLE security_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE security_events ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
+    ];
+    for (const stmt of extraAuditCols) {
+      try { await env.DB.prepare(stmt).run(); } catch { /* already exists */ }
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS security_events_archive (" +
+        "day_key TEXT NOT NULL, " +
+        "event_type TEXT NOT NULL, " +
+        "severity TEXT NOT NULL, " +
+        "event_count INTEGER NOT NULL, " +
+        "archived_at INTEGER NOT NULL, " +
+        "PRIMARY KEY (day_key, event_type, severity))"
+    ).run();
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS admin_stats_mv (" +
+        "metric_key TEXT PRIMARY KEY, " +
+        "metric_value INTEGER NOT NULL, " +
+        "updated_at INTEGER NOT NULL)"
+    ).run();
+    try {
+      await env.DB.prepare(
+        "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0"
+      ).run();
+    } catch {
+      // Column already exists
+    }
+    try {
+      await env.DB.prepare(
+        "ALTER TABLE users ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0"
+      ).run();
+    } catch {
+      // Column already exists
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS email_verification_tokens (" +
+        "token_hash TEXT PRIMARY KEY, " +
+        "user_id TEXT NOT NULL, " +
+        "email TEXT NOT NULL, " +
+        "expires_at INTEGER NOT NULL, " +
+        "used_at INTEGER, " +
+        "created_at INTEGER NOT NULL, " +
+        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
+    ).run();
+    try {
+      await env.DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_email_verif_user_id ON email_verification_tokens(user_id)"
+      ).run();
+    } catch {
+      // Index may already exist
+    }
+    try {
+      await env.DB.prepare("ALTER TABLE sessions ADD COLUMN mfa_verified_at INTEGER").run();
+    } catch {
+      // Column already exists
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS admin_totp (" +
+        "user_id TEXT PRIMARY KEY, " +
+        "secret_enc TEXT NOT NULL, " +
+        "enabled INTEGER NOT NULL DEFAULT 0, " +
+        "recovery_codes_json TEXT, " +
+        "last_step INTEGER NOT NULL DEFAULT 0, " +
+        "created_at INTEGER NOT NULL, " +
+        "updated_at INTEGER NOT NULL)"
+    ).run();
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS ai_usage_budget (" +
+        "period_key TEXT PRIMARY KEY, " +
+        "request_count INTEGER NOT NULL DEFAULT 0, " +
+        "estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, " +
+        "warn_sent INTEGER NOT NULL DEFAULT 0, " +
+        "updated_at INTEGER NOT NULL)"
+    ).run();
     securitySchemaReady = true;
   } catch {
     // Non-fatal schema init retry on next request
@@ -678,23 +1204,70 @@ async function recordSecurityEvent(env, request, { userId = null, loginId = "", 
   if (env && env.DB) {
     try {
       await ensureSecuritySchema(env);
-      await env.DB.prepare(
-        "INSERT INTO security_events (id, user_id, login_id, event_type, severity, ip_hash, country, user_agent, details, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-      )
-        .bind(
-          crypto.randomUUID(),
-          userId || null,
-          cleanLoginId,
-          cleanType,
-          cleanSeverity,
-          ipHash,
-          country,
-          userAgent,
-          cleanDetails,
-          now
+      const id = crypto.randomUUID();
+      let prevHash = "GENESIS";
+      let seq = 1;
+      try {
+        const last = await env.DB.prepare(
+          "SELECT seq, entry_hash FROM security_events ORDER BY seq DESC, created_at DESC LIMIT 1"
+        ).first();
+        if (last) {
+          seq = Number(last.seq || 0) + 1;
+          if (last.entry_hash) prevHash = String(last.entry_hash);
+        }
+      } catch {
+        // Legacy schema or mock DB without seq/entry_hash
+      }
+      const entryHash = await computeAuditEntryHash(getAuditSecret(env), prevHash, {
+        seq,
+        id,
+        user_id: userId || "",
+        login_id: cleanLoginId,
+        event_type: cleanType,
+        severity: cleanSeverity,
+        details: cleanDetails,
+        created_at: now,
+      });
+      try {
+        await env.DB.prepare(
+          "INSERT INTO security_events (id, user_id, login_id, event_type, severity, ip_hash, country, user_agent, details, created_at, seq, prev_hash, entry_hash) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        .run();
+          .bind(
+            id,
+            userId || null,
+            cleanLoginId,
+            cleanType,
+            cleanSeverity,
+            ipHash,
+            country,
+            userAgent,
+            cleanDetails,
+            now,
+            seq,
+            prevHash,
+            entryHash
+          )
+          .run();
+      } catch {
+        await env.DB.prepare(
+          "INSERT INTO security_events (id, user_id, login_id, event_type, severity, ip_hash, country, user_agent, details, created_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+          .bind(
+            id,
+            userId || null,
+            cleanLoginId,
+            cleanType,
+            cleanSeverity,
+            ipHash,
+            country,
+            userAgent,
+            cleanDetails,
+            now
+          )
+          .run();
+      }
     } catch {
       // Never block request flow on audit log failure
     }
@@ -714,20 +1287,24 @@ async function recordSecurityEvent(env, request, { userId = null, loginId = "", 
 
   const webhookUrl = String((env && env.SECURITY_ALERT_WEBHOOK_URL) || "").trim();
   if (webhookUrl && (cleanSeverity === "high" || cleanSeverity === "warning")) {
-    const sendAlert = fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        service: "olirm-security",
-        event_type: cleanType,
-        severity: cleanSeverity,
-        login_id: cleanLoginId,
-        country,
-        details: cleanDetails,
-        created_at: now,
-      }),
-      signal: AbortSignal.timeout(4000),
-    }).catch(() => {});
+    const sendAlert = safeFetch(
+      webhookUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          service: "olirm-security",
+          event_type: cleanType,
+          severity: cleanSeverity,
+          login_id: cleanLoginId,
+          country,
+          details: cleanDetails,
+          created_at: now,
+        }),
+        signal: AbortSignal.timeout(4000),
+      },
+      { allowAnyPublicHttps: true }
+    ).catch(() => {});
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(sendAlert);
     }
@@ -790,6 +1367,7 @@ async function detectAndLogNewLogin(env, request, user, ctx = null) {
 function isAdminUser(user, env) {
   if (!user) return false;
   if (user.role === "admin") return true;
+  if (user.email_verified !== true) return false;
   const adminCsv = String((env && env.ADMIN_EMAILS) || "").trim();
   if (!adminCsv) return false;
   const allowSet = new Set(
@@ -799,11 +1377,291 @@ function isAdminUser(user, env) {
       .filter(Boolean)
   );
   const email = String(user.email || "").trim().toLowerCase();
-  const loginId = String(user.login_id || "").trim().toLowerCase();
-  return Boolean((email && allowSet.has(email)) || (loginId && allowSet.has(loginId)));
+  return Boolean(email && email.includes("@") && allowSet.has(email));
 }
 
-async function requireAdmin(request, env, ctx = null) {
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes) {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function base32Decode(str) {
+  const clean = String(str || "").toUpperCase().replace(/[\s\-=]+/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (let i = 0; i < clean.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx === -1) throw new Error("Invalid Base32 character");
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function generateTotpSecret() {
+  const raw = crypto.getRandomValues(new Uint8Array(20));
+  return base32Encode(raw);
+}
+
+async function generateTotpCode(secretBase32, timeMs = Date.now(), stepSec = 30, digits = 6) {
+  const keyBytes = base32Decode(secretBase32);
+  const counter = Math.floor(Math.max(0, Number(timeMs)) / 1000 / stepSec);
+  const msg = new Uint8Array(8);
+  let c = counter;
+  for (let i = 7; i >= 0; i--) {
+    msg[i] = c & 0xff;
+    c = Math.floor(c / 256);
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-1" },
+    false,
+    ["sign"]
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const offset = sig[sig.length - 1] & 0x0f;
+  const bin =
+    ((sig[offset] & 0x7f) << 24) |
+    ((sig[offset + 1] & 0xff) << 16) |
+    ((sig[offset + 2] & 0xff) << 8) |
+    (sig[offset + 3] & 0xff);
+  const mod = Math.pow(10, digits);
+  return String(bin % mod).padStart(digits, "0");
+}
+
+async function verifyTotpCode(secretBase32, code, nowMs = Date.now(), lastStep = 0, windowSteps = 1) {
+  const cleanCode = String(code || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanCode)) return { ok: false, step: 0 };
+  const enc = new TextEncoder();
+  const providedBytes = enc.encode(cleanCode);
+  const currentStep = Math.floor(Math.max(0, Number(nowMs)) / 1000 / 30);
+  const prevStep = Number(lastStep || 0);
+  let matchedStep = 0;
+  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
+    const step = currentStep + delta;
+    if (step <= 0) continue;
+    const expected = await generateTotpCode(secretBase32, step * 30 * 1000, 30, 6);
+    if (timingSafeEqual(enc.encode(expected), providedBytes)) {
+      if (step > prevStep && matchedStep === 0) {
+        matchedStep = step;
+      }
+    }
+  }
+  return matchedStep > 0 ? { ok: true, step: matchedStep } : { ok: false, step: 0 };
+}
+
+function getTotpEncryptionEnv(env) {
+  const material = String(
+    (env && (env.DATA_ENCRYPTION_KEY || env.CSRF_SECRET || env.PASSWORD_PEPPER)) || ""
+  ).trim();
+  return material ? { DATA_ENCRYPTION_KEY: material } : {};
+}
+
+async function encryptTotpSecret(secret, env) {
+  return encryptField(String(secret || ""), getTotpEncryptionEnv(env));
+}
+
+async function decryptTotpSecret(stored, env) {
+  const plain = await decryptField(String(stored || ""), getTotpEncryptionEnv(env));
+  return plain === "[Encrypted content]" ? "" : plain;
+}
+
+function generateRecoveryCodes(count = 8) {
+  const codes = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = crypto.getRandomValues(new Uint8Array(4));
+    const hex = Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
+      .join("");
+    codes.push(hex.slice(0, 4) + "-" + hex.slice(4, 8));
+  }
+  return codes;
+}
+
+async function hashRecoveryCode(userId, code) {
+  const norm = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return sha256Hex("olirm-rc-v1:" + String(userId || "") + ":" + norm);
+}
+
+const DEFAULT_GEMINI_DAILY_GLOBAL_REQUEST_LIMIT = 5000;
+const DEFAULT_GEMINI_DAILY_SPEND_CAP_USD = 10;
+const DEFAULT_GEMINI_MONTHLY_SPEND_CAP_USD = 100;
+const GEMINI_OPERATION_COST_MICROUSD = {
+  live_session: 15000,
+  paper_ai: 3000,
+  memory_extract: 1000,
+};
+
+function getGeminiBudgetConfig(env) {
+  const numOr = (raw, fallback) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const dailyReqLimit = Math.floor(
+    numOr(env && env.GEMINI_DAILY_GLOBAL_REQUEST_LIMIT, DEFAULT_GEMINI_DAILY_GLOBAL_REQUEST_LIMIT)
+  );
+  const dailyCapUsd = numOr(env && env.GEMINI_DAILY_SPEND_CAP_USD, DEFAULT_GEMINI_DAILY_SPEND_CAP_USD);
+  const monthlyCapUsd = numOr(env && env.GEMINI_MONTHLY_SPEND_CAP_USD, DEFAULT_GEMINI_MONTHLY_SPEND_CAP_USD);
+  return {
+    dailyReqLimit,
+    dailyCapUsd,
+    monthlyCapUsd,
+    dailyCapMicroUsd: Math.round(dailyCapUsd * 1_000_000),
+    monthlyCapMicroUsd: Math.round(monthlyCapUsd * 1_000_000),
+  };
+}
+
+async function enforceGeminiSpendAndQuota(env, request, { operation = "paper_ai", userId = null, ctx = null } = {}) {
+  const cfg = getGeminiBudgetConfig(env);
+  if (!env || !env.DB) {
+    return { allowed: true, dayCount: 0, dayCostUsd: 0, monthCostUsd: 0, skipped: true };
+  }
+  await ensureSecuritySchema(env);
+  const now = Date.now();
+  const iso = new Date(now).toISOString();
+  const dayKey = "day:" + iso.slice(0, 10);
+  const monthKey = "month:" + iso.slice(0, 7);
+  const opCost = GEMINI_OPERATION_COST_MICROUSD[operation] || 3000;
+  const upsertSql =
+    "INSERT INTO ai_usage_budget (period_key, request_count, estimated_cost_microusd, warn_sent, updated_at) " +
+    "VALUES (?, 1, ?, 0, ?) " +
+    "ON CONFLICT(period_key) DO UPDATE SET " +
+    "request_count = request_count + 1, " +
+    "estimated_cost_microusd = estimated_cost_microusd + excluded.estimated_cost_microusd, " +
+    "updated_at = excluded.updated_at " +
+    "RETURNING request_count, estimated_cost_microusd, warn_sent";
+  let dayRow = null;
+  let monthRow = null;
+  try {
+    dayRow = await env.DB.prepare(upsertSql).bind(dayKey, opCost, now).first();
+    monthRow = await env.DB.prepare(upsertSql).bind(monthKey, opCost, now).first();
+  } catch {
+    // Mock DB or legacy schema without ai_usage_budget
+    return { allowed: true, dayCount: 0, dayCostUsd: 0, monthCostUsd: 0, skipped: true };
+  }
+  const dayCount = Number((dayRow && dayRow.request_count) || 0);
+  const dayMicro = Number((dayRow && dayRow.estimated_cost_microusd) || 0);
+  const monthMicro = Number((monthRow && monthRow.estimated_cost_microusd) || 0);
+  const exceededReason =
+    dayCount > cfg.dailyReqLimit
+      ? "Global daily Gemini request quota reached"
+      : dayMicro > cfg.dailyCapMicroUsd
+      ? "Global daily Gemini spending cap reached"
+      : monthMicro > cfg.monthlyCapMicroUsd
+      ? "Global monthly Gemini spending cap reached"
+      : "";
+  if (exceededReason) {
+    try {
+      await env.DB.prepare(
+        "UPDATE ai_usage_budget SET request_count = MAX(0, request_count - 1), estimated_cost_microusd = MAX(0, estimated_cost_microusd - ?) WHERE period_key = ?"
+      )
+        .bind(opCost, dayKey)
+        .run();
+      await env.DB.prepare(
+        "UPDATE ai_usage_budget SET request_count = MAX(0, request_count - 1), estimated_cost_microusd = MAX(0, estimated_cost_microusd - ?) WHERE period_key = ?"
+      )
+        .bind(opCost, monthKey)
+        .run();
+    } catch {
+      // Best-effort rollback
+    }
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId,
+        eventType: "gemini_budget_exceeded",
+        severity: "high",
+        details: exceededReason + " (op=" + operation + ")",
+      },
+      ctx
+    );
+    return {
+      allowed: false,
+      reason: exceededReason,
+      retryAfterSec: 3600,
+    };
+  }
+  const nearDaily = dayMicro >= Math.round(cfg.dailyCapMicroUsd * 0.8);
+  const nearMonthly = monthMicro >= Math.round(cfg.monthlyCapMicroUsd * 0.8);
+  if ((nearDaily && Number((dayRow && dayRow.warn_sent) || 0) === 0) || (nearMonthly && Number((monthRow && monthRow.warn_sent) || 0) === 0)) {
+    const warnKey = nearDaily ? dayKey : monthKey;
+    try {
+      await env.DB.prepare("UPDATE ai_usage_budget SET warn_sent = 1 WHERE period_key = ?").bind(warnKey).run();
+    } catch {}
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId,
+        eventType: "gemini_budget_warning",
+        severity: "warning",
+        details: "Gemini usage crossed 80% of " + (nearDaily ? "daily" : "monthly") + " spending cap",
+      },
+      ctx
+    );
+  }
+  return {
+    allowed: true,
+    dayCount,
+    dayCostUsd: Number((dayMicro / 1_000_000).toFixed(4)),
+    monthCostUsd: Number((monthMicro / 1_000_000).toFixed(4)),
+  };
+}
+
+async function getGeminiBudgetSnapshot(env) {
+  const cfg = getGeminiBudgetConfig(env);
+  const now = new Date();
+  const dayKey = "day:" + now.toISOString().slice(0, 10);
+  const monthKey = "month:" + now.toISOString().slice(0, 7);
+  let dayRow = null;
+  let monthRow = null;
+  try {
+    dayRow = await env.DB.prepare(
+      "SELECT request_count, estimated_cost_microusd FROM ai_usage_budget WHERE period_key = ?"
+    )
+      .bind(dayKey)
+      .first();
+    monthRow = await env.DB.prepare(
+      "SELECT request_count, estimated_cost_microusd FROM ai_usage_budget WHERE period_key = ?"
+    )
+      .bind(monthKey)
+      .first();
+  } catch {
+    // Non-fatal snapshot failure
+  }
+  return {
+    daily_requests: Number((dayRow && dayRow.request_count) || 0),
+    daily_request_limit: cfg.dailyReqLimit,
+    daily_spend_usd: Number((Number((dayRow && dayRow.estimated_cost_microusd) || 0) / 1_000_000).toFixed(4)),
+    daily_cap_usd: cfg.dailyCapUsd,
+    monthly_spend_usd: Number((Number((monthRow && monthRow.estimated_cost_microusd) || 0) / 1_000_000).toFixed(4)),
+    monthly_cap_usd: cfg.monthlyCapUsd,
+  };
+}
+
+async function requireAdmin(request, env, ctx = null, options = {}) {
   const auth = await requireAuth(request, env);
   if (!auth) {
     return {
@@ -827,21 +1685,472 @@ async function requireAdmin(request, env, ctx = null) {
       errorResponse: jsonResponse({ ok: false, error: "Admin role required." }, 403),
     };
   }
+
+  // Optional Admin Access Gateway #1: shared gateway secret header (if configured)
+  const gateSecret = String((env && env.ADMIN_GATEWAY_SECRET) || "").trim();
+  if (gateSecret) {
+    const providedGate = String(request.headers.get("X-Olirm-Admin-Gate") || "").trim();
+    const enc = new TextEncoder();
+    const gateOk =
+      Boolean(providedGate) &&
+      timingSafeEqual(enc.encode(gateSecret), enc.encode(providedGate));
+    if (!gateOk) {
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId: auth.user.id,
+          loginId: auth.user.login_id,
+          eventType: "admin_access_gateway_denied",
+          severity: "high",
+          details: "Missing or invalid X-Olirm-Admin-Gate header",
+        },
+        ctx
+      );
+      return {
+        errorResponse: jsonResponse({ ok: false, error: "Admin gateway verification required." }, 403),
+      };
+    }
+  }
+
+  // Optional Admin Access Gateway #2: Cloudflare Zero Trust Access JWT (if configured)
+  const accessDomain = String((env && env.CF_ACCESS_TEAM_DOMAIN) || "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .toLowerCase();
+  const accessAud = String((env && env.CF_ACCESS_AUD) || "").trim();
+  if (accessDomain && accessAud) {
+    const cookies = parseCookies(request);
+    const assertion = String(
+      request.headers.get("CF-Access-Jwt-Assertion") || cookies.CF_Authorization || ""
+    ).trim();
+    if (!assertion) {
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId: auth.user.id,
+          loginId: auth.user.login_id,
+          eventType: "admin_access_gateway_denied",
+          severity: "high",
+          details: "Missing Cloudflare Access JWT assertion",
+        },
+        ctx
+      );
+      return {
+        errorResponse: jsonResponse({ ok: false, error: "Cloudflare Access login required." }, 403),
+      };
+    }
+    try {
+      await verifyOidcJwt(assertion, {
+        jwksUrl: "https://" + accessDomain + "/cdn-cgi/access/certs",
+        validIssuers: ["https://" + accessDomain],
+        expectedAud: accessAud,
+        extraAllowedHosts: [accessDomain],
+      });
+    } catch {
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId: auth.user.id,
+          loginId: auth.user.login_id,
+          eventType: "admin_access_gateway_denied",
+          severity: "high",
+          details: "Invalid Cloudflare Access JWT assertion",
+        },
+        ctx
+      );
+      return {
+        errorResponse: jsonResponse({ ok: false, error: "Invalid Cloudflare Access token." }, 403),
+      };
+    }
+  }
+
+  if (!options || !options.allowWithoutMfa) {
+    let totpRow = null;
+    try {
+      totpRow = await env.DB.prepare(
+        "SELECT secret_enc, enabled, last_step FROM admin_totp WHERE user_id = ?"
+      )
+        .bind(auth.user.id)
+        .first();
+    } catch {
+      totpRow = null;
+    }
+    if (totpRow && Number(totpRow.enabled) === 1) {
+      if (!auth.mfaVerifiedAt || auth.mfaVerifiedAt <= 0) {
+        const headerCode = String(request.headers.get("X-Olirm-Admin-TOTP") || "").trim();
+        let verifiedByHeader = false;
+        if (headerCode && totpRow.secret_enc) {
+          const secret = await decryptTotpSecret(totpRow.secret_enc, env);
+          if (secret) {
+            const check = await verifyTotpCode(secret, headerCode, Date.now(), Number(totpRow.last_step || 0));
+            if (check.ok) {
+              const upd = await env.DB.prepare(
+                "UPDATE admin_totp SET last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?"
+              )
+                .bind(check.step, Date.now(), auth.user.id, check.step)
+                .run();
+              if (upd && upd.meta && Number(upd.meta.changes) > 0) {
+                try {
+                  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+                    .bind(Date.now(), auth.tokenHash)
+                    .run();
+                } catch {}
+                verifiedByHeader = true;
+              }
+            }
+          }
+        }
+        if (!verifiedByHeader) {
+          await recordSecurityEvent(
+            env,
+            request,
+            {
+              userId: auth.user.id,
+              loginId: auth.user.login_id,
+              eventType: "admin_2fa_required_denied",
+              severity: "high",
+              details: "Admin endpoint accessed without verified 2FA session",
+            },
+            ctx
+          );
+          return {
+            errorResponse: jsonResponse(
+              { ok: false, mfa_required: true, error: "Admin 2FA verification required." },
+              403
+            ),
+          };
+        }
+      }
+    } else {
+      const requireFlag = String((env && env.REQUIRE_ADMIN_2FA) || "").trim().toLowerCase();
+      if (requireFlag === "1" || requireFlag === "true") {
+        await recordSecurityEvent(
+          env,
+          request,
+          {
+            userId: auth.user.id,
+            loginId: auth.user.login_id,
+            eventType: "admin_2fa_setup_required",
+            severity: "warning",
+            details: "Admin endpoint blocked until admin enrolls in 2FA",
+          },
+          ctx
+        );
+        return {
+          errorResponse: jsonResponse(
+            {
+              ok: false,
+              mfa_setup_required: true,
+              error: "Admin 2FA enrollment is required before accessing admin endpoints.",
+            },
+            403
+          ),
+        };
+      }
+    }
+  }
+
   return { auth };
 }
 
-async function createSession(env, userId) {
+async function handleAdmin2faStatus(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  await ensureSecuritySchema(env);
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      "SELECT enabled, recovery_codes_json FROM admin_totp WHERE user_id = ?"
+    )
+      .bind(res.auth.user.id)
+      .first();
+  } catch {
+    row = null;
+  }
+  let rcCount = 0;
+  if (row && row.recovery_codes_json) {
+    try {
+      const parsed = JSON.parse(row.recovery_codes_json);
+      if (Array.isArray(parsed)) rcCount = parsed.length;
+    } catch {}
+  }
+  return jsonResponse({
+    ok: true,
+    enrolled: Boolean(row),
+    enabled: Boolean(row && Number(row.enabled) === 1),
+    mfa_verified: Boolean(res.auth.mfaVerifiedAt && res.auth.mfaVerifiedAt > 0),
+    recovery_codes_remaining: rcCount,
+  });
+}
+
+async function handleAdmin2faSetup(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const rl = await enforceRateLimit(env, "rl:admin2fa:setup:" + res.auth.user.id, 10, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  await ensureSecuritySchema(env);
+  let existing = null;
+  try {
+    existing = await env.DB.prepare("SELECT enabled FROM admin_totp WHERE user_id = ?")
+      .bind(res.auth.user.id)
+      .first();
+  } catch {}
+  if (existing && Number(existing.enabled) === 1 && (!res.auth.mfaVerifiedAt || res.auth.mfaVerifiedAt <= 0)) {
+    return jsonResponse(
+      { ok: false, mfa_required: true, error: "Verify your current 2FA code before resetting 2FA." },
+      403
+    );
+  }
+  const secret = generateTotpSecret();
+  const secretEnc = await encryptTotpSecret(secret, env);
+  const now = Date.now();
+  await env.DB.prepare(
+    "INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) " +
+      "VALUES (?, ?, 0, NULL, 0, ?, ?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET secret_enc = excluded.secret_enc, enabled = 0, recovery_codes_json = NULL, last_step = 0, updated_at = excluded.updated_at"
+  )
+    .bind(res.auth.user.id, secretEnc, now, now)
+    .run();
+  const label = encodeURIComponent("Olirm:" + (res.auth.user.email || res.auth.user.login_id));
+  const otpauthUri =
+    "otpauth://totp/" + label + "?secret=" + encodeURIComponent(secret) + "&issuer=Olirm&algorithm=SHA1&digits=6&period=30";
+  return jsonResponse({ ok: true, secret, otpauth_uri: otpauthUri });
+}
+
+async function handleAdmin2faEnable(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const ipHash = await getClientIpHash(request);
+  const [rlU, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 8, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:2fa:ip:" + ipHash, 20, 15 * 60 * 1000),
+  ]);
+  if (!rlU.allowed) return rateLimitResponse(rlU.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const code = String(body.code || "").trim();
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || !row.secret_enc) {
+    return jsonResponse({ ok: false, error: "Run 2FA setup first." }, 400);
+  }
+  const secret = await decryptTotpSecret(row.secret_enc, env);
+  const check = await verifyTotpCode(secret, code, Date.now(), Number(row.last_step || 0));
+  if (!check.ok) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: res.auth.user.id,
+        loginId: res.auth.user.login_id,
+        eventType: "admin_2fa_enable_failed",
+        severity: "warning",
+        details: "Invalid TOTP code during admin 2FA enrollment",
+      },
+      ctx
+    );
+    return jsonResponse({ ok: false, error: "Invalid verification code." }, 401);
+  }
+  const recoveryCodes = generateRecoveryCodes(8);
+  const hashedCodes = await Promise.all(recoveryCodes.map((c) => hashRecoveryCode(res.auth.user.id, c)));
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE admin_totp SET enabled = 1, recovery_codes_json = ?, last_step = ?, updated_at = ? WHERE user_id = ?"
+  )
+    .bind(JSON.stringify(hashedCodes), check.step, now, res.auth.user.id)
+    .run();
+  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+    .bind(now, res.auth.tokenHash)
+    .run();
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_enabled",
+      severity: "info",
+      details: "Admin enabled TOTP 2FA with 8 recovery codes",
+    },
+    ctx
+  );
+  return jsonResponse({ ok: true, enabled: true, mfa_verified: true, recovery_codes: recoveryCodes });
+}
+
+async function verifyAdminTotpOrRecovery(env, userId, row, code) {
+  const raw = String(code || "").trim();
+  if (!raw || !row) return { ok: false, usedRecovery: false };
+  if (/^\d{6}$/.test(raw.replace(/\s+/g, ""))) {
+    const secret = await decryptTotpSecret(row.secret_enc, env);
+    if (!secret) return { ok: false, usedRecovery: false };
+    const check = await verifyTotpCode(secret, raw, Date.now(), Number(row.last_step || 0));
+    if (!check.ok) return { ok: false, usedRecovery: false };
+    const upd = await env.DB.prepare(
+      "UPDATE admin_totp SET last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?"
+    )
+      .bind(check.step, Date.now(), userId, check.step)
+      .run();
+    if (!upd || !upd.meta || Number(upd.meta.changes) < 1) {
+      return { ok: false, usedRecovery: false };
+    }
+    return { ok: true, usedRecovery: false };
+  }
+  const list = (() => {
+    try {
+      const p = JSON.parse(row.recovery_codes_json || "[]");
+      return Array.isArray(p) ? p : [];
+    } catch {
+      return [];
+    }
+  })();
+  const candidateHash = await hashRecoveryCode(userId, raw);
+  const enc = new TextEncoder();
+  const candBytes = enc.encode(candidateHash);
+  let matchIdx = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (timingSafeEqual(enc.encode(String(list[i] || "")), candBytes)) {
+      matchIdx = i;
+    }
+  }
+  if (matchIdx === -1) return { ok: false, usedRecovery: false };
+  const nextList = list.filter((_, idx) => idx !== matchIdx);
+  await env.DB.prepare(
+    "UPDATE admin_totp SET recovery_codes_json = ?, updated_at = ? WHERE user_id = ?"
+  )
+    .bind(JSON.stringify(nextList), Date.now(), userId)
+    .run();
+  return { ok: true, usedRecovery: true };
+}
+
+async function handleAdmin2faVerify(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const ipHash = await getClientIpHash(request);
+  const [rlU, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 8, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:2fa:ip:" + ipHash, 20, 15 * 60 * 1000),
+  ]);
+  if (!rlU.allowed) return rateLimitResponse(rlU.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, recovery_codes_json, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || Number(row.enabled) !== 1) {
+    return jsonResponse({ ok: false, error: "Admin 2FA is not enabled." }, 400);
+  }
+  const result = await verifyAdminTotpOrRecovery(env, res.auth.user.id, row, body.code);
+  if (!result.ok) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: res.auth.user.id,
+        loginId: res.auth.user.login_id,
+        eventType: "admin_2fa_failed",
+        severity: "warning",
+        details: "Invalid TOTP or recovery code",
+      },
+      ctx
+    );
+    return jsonResponse({ ok: false, error: "Invalid 2FA or recovery code." }, 401);
+  }
+  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+    .bind(Date.now(), res.auth.tokenHash)
+    .run();
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_verified",
+      severity: "info",
+      details: result.usedRecovery ? "Admin verified via one-time recovery code" : "Admin verified via TOTP",
+    },
+    ctx
+  );
+  return jsonResponse({ ok: true, mfa_verified: true, used_recovery_code: result.usedRecovery });
+}
+
+async function handleAdmin2faDisable(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx);
+  if (res.errorResponse) return res.errorResponse;
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, recovery_codes_json, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || Number(row.enabled) !== 1) {
+    return jsonResponse({ ok: false, error: "Admin 2FA is not enabled." }, 400);
+  }
+  const result = await verifyAdminTotpOrRecovery(env, res.auth.user.id, row, body.code);
+  if (!result.ok) {
+    return jsonResponse({ ok: false, error: "Invalid 2FA or recovery code." }, 401);
+  }
+  await env.DB.prepare("DELETE FROM admin_totp WHERE user_id = ?").bind(res.auth.user.id).run();
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_disabled",
+      severity: "warning",
+      details: "Admin disabled TOTP 2FA",
+    },
+    ctx
+  );
+  return jsonResponse({ ok: true, enabled: false });
+}
+
+async function createSession(env, userId, request = null) {
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_MS;
   const rawBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = bytesToBase64Url(rawBytes);
   const tokenHash = await sha256Hex(token);
+  const userAgent = request
+    ? String((request.headers && request.headers.get("User-Agent")) || "").trim().slice(0, 180)
+    : "";
+  const country = request
+    ? String(
+        (request.cf && request.cf.country) ||
+          (request.headers && request.headers.get("CF-IPCountry")) ||
+          ""
+      )
+        .trim()
+        .slice(0, 12)
+    : "";
+  const ipHash = request ? await getClientIpHash(request) : "";
+  const deviceLabel = parseDeviceLabel(userAgent);
 
-  await env.DB.prepare(
-    "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
-  )
-    .bind(tokenHash, userId, now, expiresAt)
-    .run();
+  try {
+    await env.DB.prepare(
+      "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent, country, ip_hash, device_label, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(tokenHash, userId, now, expiresAt, userAgent, country, ipHash, deviceLabel, now)
+      .run();
+  } catch {
+    await env.DB.prepare(
+      "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
+    )
+      .bind(tokenHash, userId, now, expiresAt)
+      .run();
+  }
 
   try {
     await env.DB.prepare(
@@ -889,45 +2198,71 @@ async function requireAuth(request, env) {
   let row = null;
   try {
     row = await env.DB.prepare(
-      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at, COALESCE(s.mfa_verified_at, 0) AS mfa_verified_at " +
         "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
         "WHERE s.token_hash = ? AND s.expires_at > ?"
     )
       .bind(tokenHash, now)
       .first();
   } catch {
-    row = await env.DB.prepare(
-      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, s.token_hash AS token_hash, s.expires_at AS expires_at " +
-        "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
-        "WHERE s.token_hash = ? AND s.expires_at > ?"
-    )
-      .bind(tokenHash, now)
-      .first();
+    try {
+      row = await env.DB.prepare(
+        "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+          "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
+          "WHERE s.token_hash = ? AND s.expires_at > ?"
+      )
+        .bind(tokenHash, now)
+        .first();
+    } catch {
+      row = await env.DB.prepare(
+        "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+          "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
+          "WHERE s.token_hash = ? AND s.expires_at > ?"
+      )
+        .bind(tokenHash, now)
+        .first();
+    }
   }
   if (!row) return null;
+  try {
+    // Update last_seen_at only (never extend session expiry)
+    await env.DB.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?")
+      .bind(now, row.token_hash)
+      .run();
+  } catch {
+    // Legacy schema or mock DB
+  }
   return {
     user: publicUserShape(row, env),
     tokenHash: row.token_hash,
+    mfaVerifiedAt: Number(row.mfa_verified_at || 0),
   };
 }
 
-async function fetchJwksKeys(jwksUrl, forceRefresh = false) {
+async function fetchJwksKeys(jwksUrl, forceRefresh = false, extraAllowedHosts = null) {
   const now = Date.now();
   const cached = JWKS_CACHE.get(jwksUrl);
   if (!forceRefresh && cached && now < cached.expiresAt) {
     return cached.keys;
   }
-  const resp = await fetch(jwksUrl, { signal: AbortSignal.timeout(5000) });
-  if (!resp.ok) {
-    throw new Error("JWKS fetch failed (" + resp.status + ")");
-  }
-  const data = await resp.json();
-  const keys = Array.isArray(data.keys) ? data.keys : [];
-  JWKS_CACHE.set(jwksUrl, { keys, expiresAt: now + JWKS_CACHE_TTL_MS });
-  return keys;
+  const flightKey = jwksUrl + (forceRefresh ? ":force" : "");
+  return withSingleflight(JWKS_INFLIGHT, flightKey, async () => {
+    const resp = await safeFetch(
+      jwksUrl,
+      { signal: AbortSignal.timeout(5000) },
+      { extraAllowedHosts }
+    );
+    if (!resp.ok) {
+      throw new Error("JWKS fetch failed (" + resp.status + ")");
+    }
+    const data = await resp.json();
+    const keys = Array.isArray(data.keys) ? data.keys : [];
+    JWKS_CACHE.set(jwksUrl, { keys, expiresAt: Date.now() + JWKS_CACHE_TTL_MS });
+    return keys;
+  });
 }
 
-async function verifyOidcJwt(idToken, { jwksUrl, validIssuers, expectedAud }) {
+async function verifyOidcJwt(idToken, { jwksUrl, validIssuers, expectedAud, extraAllowedHosts = null }) {
   const parts = String(idToken || "").trim().split(".");
   if (parts.length !== 3) {
     throw new Error("Invalid token format.");
@@ -939,10 +2274,10 @@ async function verifyOidcJwt(idToken, { jwksUrl, validIssuers, expectedAud }) {
     throw new Error("Unsupported token algorithm.");
   }
 
-  let keys = await fetchJwksKeys(jwksUrl, false);
+  let keys = await fetchJwksKeys(jwksUrl, false, extraAllowedHosts);
   let jwk = keys.find((k) => k.kid === header.kid);
   if (!jwk) {
-    keys = await fetchJwksKeys(jwksUrl, true);
+    keys = await fetchJwksKeys(jwksUrl, true, extraAllowedHosts);
     jwk = keys.find((k) => k.kid === header.kid);
   }
   if (!jwk) {
@@ -1012,9 +2347,9 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
       const nextName = user.full_name || displayName;
       // Prevent OAuth pre-hijacking: strip any prior password credentials & revoke all old sessions/reset tokens
       await env.DB.prepare(
-        "UPDATE users SET provider = ?, provider_sub = ?, email = COALESCE(email, ?), full_name = ?, password_hash = NULL, password_salt = NULL, updated_at = ? WHERE id = ?"
+        "UPDATE users SET provider = ?, provider_sub = ?, email = COALESCE(email, ?), full_name = ?, password_hash = NULL, password_salt = NULL, email_verified = ?, email_verification_required = 0, updated_at = ? WHERE id = ?"
       )
-        .bind(provider, String(sub), cleanEmail, nextName, now, user.id)
+        .bind(provider, String(sub), cleanEmail, nextName, emailVerified ? 1 : 0, now, user.id)
         .run();
       await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?")
         .bind(user.id)
@@ -1022,11 +2357,14 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
       await env.DB.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?")
         .bind(user.id)
         .run();
-      await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ?")
-        .bind(cleanEmail)
+      await env.DB.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?")
+        .bind(user.id)
+        .run();
+      await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?")
+        .bind(cleanEmail, cleanEmail + "#%")
         .run();
       user = await env.DB.prepare(
-        "SELECT id, login_id, full_name, provider FROM users WHERE id = ?"
+        "SELECT id, login_id, email, full_name, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE id = ?"
       )
         .bind(user.id)
         .first();
@@ -1035,9 +2373,10 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
 
   if (!user) {
     const userId = crypto.randomUUID();
+    const verifiedFlag = emailVerified ? 1 : 0;
     await env.DB.prepare(
-      "INSERT INTO users (id, login_id, email, full_name, password_hash, password_salt, provider, provider_sub, created_at, updated_at) " +
-        "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)"
+      "INSERT INTO users (id, login_id, email, full_name, password_hash, password_salt, provider, provider_sub, email_verified, email_verification_required, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, 0, ?, ?)"
     )
       .bind(
         userId,
@@ -1046,6 +2385,7 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
         displayName || "Olirm User",
         provider,
         String(sub),
+        verifiedFlag,
         now,
         now
       )
@@ -1053,8 +2393,11 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
     user = {
       id: userId,
       login_id: preferredLoginId,
+      email: cleanEmail || "",
       full_name: displayName || "Olirm User",
       provider,
+      role: "user",
+      email_verified: verifiedFlag,
     };
   }
 
@@ -1067,6 +2410,7 @@ function handleAuthProviders(env) {
   const googleClientId = String(env.GOOGLE_CLIENT_ID || "").trim();
   const googleClientSecret = String(env.GOOGLE_CLIENT_SECRET || "").trim();
   const appleClientId = String(env.APPLE_CLIENT_ID || "").trim();
+  const turnstileSiteKey = String(env.TURNSTILE_SITE_KEY || "").trim();
   return jsonResponse({
     ok: true,
     google: {
@@ -1078,6 +2422,10 @@ function handleAuthProviders(env) {
       enabled: Boolean(appleClientId),
       client_id: appleClientId,
       start_url: "/api/auth/apple/start",
+    },
+    turnstile: {
+      enabled: Boolean(turnstileSiteKey),
+      site_key: turnstileSiteKey,
     },
   });
 }
@@ -1274,7 +2622,7 @@ async function handleGoogleCallback(request, env, url, ctx = null) {
       grant_type: "authorization_code",
       code_verifier: stateRow.code_verifier || "",
     });
-    const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+    const tokenResp = await safeFetch("https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: tokenForm.toString(),
@@ -1310,20 +2658,20 @@ async function handleGoogleCallback(request, env, url, ctx = null) {
       fullName: payload.name || payload.given_name || "",
       emailVerified: payload.email_verified === true,
     });
-    const sessionToken = await createSession(env, user.id);
+    const sessionToken = await createSession(env, user.id, request);
     const csrfToken = await deriveSessionCsrfToken(sessionToken, env);
     const prefs = await loadUserPreferences(env, user.id, user);
     await detectAndLogNewLogin(env, request, user, ctx);
     return redirectWithHash(
       returnTo,
       {
-        auth_token: sessionToken,
+        auth_ok: "1",
         auth_theme: prefs.design_theme,
         auth_voice: prefs.voice_style,
         auth_mode: prefs.call_mode,
       },
       302,
-      buildSessionCookieHeaders(sessionToken, csrfToken)
+      buildSessionCookieHeaders(sessionToken, csrfToken, { sameSite: resolveCookieSameSite(request, returnTo) })
     );
   } catch {
     return redirectWithHash(returnTo, {
@@ -1449,20 +2797,20 @@ async function handleAppleCallback(request, env, ctx = null) {
       fullName,
       emailVerified: appleEmailVerified,
     });
-    const sessionToken = await createSession(env, user.id);
+    const sessionToken = await createSession(env, user.id, request);
     const csrfToken = await deriveSessionCsrfToken(sessionToken, env);
     const prefs = await loadUserPreferences(env, user.id, user);
     await detectAndLogNewLogin(env, request, user, ctx);
     return redirectWithHash(
       returnTo,
       {
-        auth_token: sessionToken,
+        auth_ok: "1",
         auth_theme: prefs.design_theme,
         auth_voice: prefs.voice_style,
         auth_mode: prefs.call_mode,
       },
       303,
-      buildSessionCookieHeaders(sessionToken, csrfToken)
+      buildSessionCookieHeaders(sessionToken, csrfToken, { sameSite: resolveCookieSameSite(request, returnTo) })
     );
   } catch {
     return redirectWithHash(returnTo, {
@@ -1485,7 +2833,240 @@ function validateStrongPassword(password) {
   return "";
 }
 
-async function handleSignup(request, env) {
+function shouldEnforceEmailVerification(env) {
+  const flag = String((env && env.REQUIRE_EMAIL_VERIFICATION) || "").trim().toLowerCase();
+  if (flag === "false") return false;
+  if (flag === "true") return true;
+  const resendKey = String((env && env.RESEND_API_KEY) || "").trim();
+  const emailFrom = String((env && env.EMAIL_FROM) || "").trim();
+  return Boolean(resendKey && emailFrom);
+}
+
+async function createAndSendEmailVerification(env, userId, email, ctx = null) {
+  if (!env || !env.DB || !userId || !email) return { sent: false };
+  await ensureSecuritySchema(env);
+  const now = Date.now();
+  const rawToken = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const tokenHash = await sha256Hex(rawToken);
+  const expiresAt = now + EMAIL_VERIFICATION_TTL_MS;
+
+  await env.DB.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?")
+    .bind(userId)
+    .run();
+  await env.DB.prepare(
+    "INSERT INTO email_verification_tokens (token_hash, user_id, email, expires_at, used_at, created_at) " +
+      "VALUES (?, ?, ?, ?, NULL, ?)"
+  )
+    .bind(tokenHash, userId, email, expiresAt, now)
+    .run();
+
+  const resendKey = String((env && env.RESEND_API_KEY) || "").trim();
+  const emailFrom = String((env && env.EMAIL_FROM) || "").trim();
+  if (!resendKey || !emailFrom) {
+    return { sent: false, token: rawToken };
+  }
+
+  const verifyLink = DEFAULT_APP_RETURN_URL + "app#verify_token=" + encodeURIComponent(rawToken);
+  const emailTask = safeFetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + resendKey,
+    },
+    body: JSON.stringify({
+      from: emailFrom,
+      to: [email],
+      subject: "Verify your Olirm email address",
+      text:
+        "Welcome to Olirm! Open this link within 24 hours and confirm with your account password to verify your email address:\n\n" +
+        verifyLink +
+        "\n\nIf you did not create this account, you can safely ignore this email.",
+    }),
+    signal: AbortSignal.timeout(6000),
+  }).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(emailTask);
+  }
+  return { sent: true };
+}
+
+async function handleVerifyEmail(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const ipHash = await getClientIpHash(request);
+  const rl = await enforceRateLimit(env, "rl:verify:ip:" + ipHash, 20, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+
+  const rawToken = String(body.token || "").trim();
+  const password = String(body.password || "");
+  if (!password) {
+    return jsonResponse(
+      { ok: false, error: "Please enter your account password to verify your email." },
+      400
+    );
+  }
+  const rlPw = await enforceRateLimit(env, "rl:verify:pw:" + ipHash, 6, 15 * 60 * 1000);
+  if (!rlPw.allowed) return rateLimitResponse(rlPw.retryAfterSec);
+
+  const pepper = String((env && env.PASSWORD_PEPPER) || "");
+  const invalidVerifResp = () =>
+    jsonResponse(
+      { ok: false, error: "Incorrect password or invalid verification link." },
+      401
+    );
+
+  if (!rawToken || rawToken.length < 20 || rawToken.length > 128) {
+    await hashPassword(password, DUMMY_SALT_HEX, pepper);
+    return invalidVerifResp();
+  }
+
+  await ensureSecuritySchema(env);
+  const now = Date.now();
+  const tokenHash = await sha256Hex(rawToken);
+  const row = await env.DB.prepare(
+    "SELECT token_hash, user_id, email, expires_at, used_at FROM email_verification_tokens WHERE token_hash = ?"
+  )
+    .bind(tokenHash)
+    .first();
+  if (!row || row.used_at !== null || now > Number(row.expires_at || 0)) {
+    await hashPassword(password, DUMMY_SALT_HEX, pepper);
+    return invalidVerifResp();
+  }
+
+  const user = await env.DB.prepare(
+    "SELECT id, login_id, email, password_hash, password_salt, provider FROM users WHERE id = ? AND email = ?"
+  )
+    .bind(row.user_id, row.email)
+    .first();
+
+  let passwordValid = false;
+  if (user && user.provider === "password" && user.password_hash && user.password_salt) {
+    const derived = await hashPassword(password, user.password_salt, pepper);
+    passwordValid = timingSafeEqual(
+      hexToBytes(derived.hashHex),
+      hexToBytes(user.password_hash)
+    );
+    if (!passwordValid && pepper) {
+      const legacy = await hashPassword(password, user.password_salt, "");
+      if (timingSafeEqual(hexToBytes(legacy.hashHex), hexToBytes(user.password_hash))) {
+        passwordValid = true;
+      }
+    }
+  } else {
+    await hashPassword(password, DUMMY_SALT_HEX, pepper);
+  }
+
+  if (!passwordValid || !user) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: row.user_id,
+        loginId: row.email,
+        eventType: "email_verify_failed",
+        severity: "warning",
+        details: "Email verification failed password confirmation",
+      },
+      ctx
+    );
+    return invalidVerifResp();
+  }
+
+  const consumeRes = await env.DB.prepare(
+    "UPDATE email_verification_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at >= ?"
+  )
+    .bind(now, tokenHash, now)
+    .run();
+  const changed = consumeRes && consumeRes.meta ? Number(consumeRes.meta.changes || 0) : 0;
+  if (changed < 1) {
+    return jsonResponse(
+      { ok: false, error: "Verification link is invalid or has expired." },
+      400
+    );
+  }
+
+  await env.DB.prepare(
+    "UPDATE users SET email_verified = 1, email_verification_required = 0, updated_at = ? WHERE id = ? AND email = ?"
+  )
+    .bind(now, row.user_id, row.email)
+    .run();
+
+  // Revoke all older sessions so any pre-verification session cannot survive email ownership confirmation.
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?")
+    .bind(row.user_id)
+    .run();
+  if (user.login_id) {
+    await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?")
+      .bind(user.login_id, user.login_id + "#%")
+      .run();
+  }
+
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: row.user_id,
+      loginId: row.email,
+      eventType: "email_verified",
+      severity: "info",
+      details: "Email address verified with account password; all prior sessions revoked",
+    },
+    ctx
+  );
+
+  return jsonResponseWithCookies(
+    {
+      ok: true,
+      sessions_revoked: true,
+      message: "Your email is verified and older sessions were signed out. Please sign in to continue.",
+    },
+    200,
+    buildSessionCookieHeaders("", "", { clear: true })
+  );
+}
+
+async function handleResendVerification(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const ipHash = await getClientIpHash(request);
+  const rlIp = await enforceRateLimit(env, "rl:verify:resend:ip:" + ipHash, 10, 15 * 60 * 1000);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+
+  const loginId = normalizeLoginId(body.login_id || body.email);
+  const genericMsg =
+    "If an unverified account exists for that email, a fresh verification link has been sent.";
+  if (!loginId || !loginId.includes("@")) {
+    return jsonResponse({ ok: true, message: genericMsg });
+  }
+  const rlAcct = await enforceRateLimit(env, "rl:verify:resend:id:" + loginId, 5, 15 * 60 * 1000);
+  if (!rlAcct.allowed) return rateLimitResponse(rlAcct.retryAfterSec);
+
+  const tsCheck = await verifyTurnstileToken(request, env, body.turnstile_token);
+  if (!tsCheck.ok) {
+    return jsonResponse({ ok: false, error: tsCheck.error }, 403);
+  }
+
+  await ensureSecuritySchema(env);
+  const user = await env.DB.prepare(
+    "SELECT id, login_id, email, provider, COALESCE(email_verified, 0) AS email_verified FROM users WHERE login_id = ?"
+  )
+    .bind(loginId)
+    .first();
+  if (user && user.provider === "password" && user.email && Number(user.email_verified) !== 1) {
+    await createAndSendEmailVerification(env, user.id, user.email, ctx);
+  }
+  return jsonResponse({ ok: true, message: genericMsg });
+}
+
+async function handleSignup(request, env, ctx = null) {
   if (!env.DB) {
     return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
   }
@@ -1529,6 +3110,7 @@ async function handleSignup(request, env) {
     return jsonResponse({ ok: false, error: pwErr }, 400);
   }
 
+  await ensureSecuritySchema(env);
   const existing = await env.DB.prepare("SELECT id FROM users WHERE login_id = ?")
     .bind(loginId)
     .first();
@@ -1545,50 +3127,89 @@ async function handleSignup(request, env) {
   const now = Date.now();
   const userId = crypto.randomUUID();
   const email = loginId.includes("@") ? loginId : null;
+  const requireVerify = Boolean(email && shouldEnforceEmailVerification(env));
   const pepper = String((env && env.PASSWORD_PEPPER) || "");
   const { hashHex, saltHex } = await hashPassword(password, undefined, pepper);
 
   await env.DB.prepare(
-    "INSERT INTO users (id, login_id, email, full_name, password_hash, password_salt, provider, provider_sub, created_at, updated_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, 'password', NULL, ?, ?)"
+    "INSERT INTO users (id, login_id, email, full_name, password_hash, password_salt, provider, provider_sub, email_verified, email_verification_required, created_at, updated_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, 'password', NULL, 0, ?, ?, ?)"
   )
-    .bind(userId, loginId, email, fullName, hashHex, saltHex, now, now)
+    .bind(userId, loginId, email, fullName, hashHex, saltHex, email ? 1 : 0, now, now)
     .run();
 
-  await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ?")
-    .bind(loginId)
+  await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?")
+    .bind(loginId, loginId + "#%")
     .run();
 
   const createdUser = {
     id: userId,
     login_id: loginId,
     email: email || "",
+    email_verified: false,
     full_name: fullName,
     provider: "password",
     role: "user",
   };
   await ensureEmailAccountIdentityMemory(env, createdUser);
 
-  const token = await createSession(env, userId);
+  if (email) {
+    await createAndSendEmailVerification(env, userId, email, ctx);
+  }
+
+  if (requireVerify) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId,
+        loginId,
+        eventType: "signup_pending_verification",
+        severity: "info",
+        details: "Password account created; awaiting email verification",
+      },
+      ctx
+    );
+    return jsonResponse(
+      {
+        ok: true,
+        verification_required: true,
+        email,
+        message:
+          "Account created! Please check your email and click the verification link before signing in.",
+      },
+      201
+    );
+  }
+
+  const token = await createSession(env, userId, request);
   const csrfToken = await deriveSessionCsrfToken(token, env);
-  await recordSecurityEvent(env, request, {
-    userId,
-    loginId,
-    eventType: "login_success",
-    severity: "info",
-    details: "Account created via password signup",
-  });
-  const preferences = await loadUserPreferences(env, userId, createdUser);
-  return jsonResponseWithCookies(
+  await recordSecurityEvent(
+    env,
+    request,
     {
-      ok: true,
-      token,
-      csrf_token: csrfToken,
-      user: createdUser,
-      preferences,
+      userId,
+      loginId,
+      eventType: "login_success",
+      severity: "info",
+      details: "Account created via password signup",
     },
+    ctx
+  );
+  const preferences = await loadUserPreferences(env, userId, createdUser);
+  const payload = {
+    ok: true,
+    csrf_token: csrfToken,
+    user: createdUser,
+    preferences,
+  };
+  if (wantsBearerTokenResponse(request)) {
+    payload.token = token;
+  }
+  return jsonResponseWithCookies(
+    payload,
     201,
-    buildSessionCookieHeaders(token, csrfToken)
+    buildSessionCookieHeaders(token, csrfToken, { sameSite: resolveCookieSameSite(request) })
   );
 }
 
@@ -1608,13 +3229,9 @@ async function handleLogin(request, env, ctx = null) {
   const password = String(body.password || "");
   if (!loginId || !password) {
     return jsonResponse(
-      { ok: false, locked: false, error: "Please enter your login ID and password." },
+      { ok: false, locked: false, error: UNIFORM_LOGIN_ERROR },
       400
     );
-  }
-  const rlLoginAcct = await enforceRateLimit(env, "rl:login:id:" + loginId, 12, 15 * 60 * 1000);
-  if (!rlLoginAcct.allowed) {
-    return rateLimitResponse(rlLoginAcct.retryAfterSec);
   }
   const tsCheck = await verifyTurnstileToken(request, env, body.turnstile_token);
   if (!tsCheck.ok) {
@@ -1623,13 +3240,16 @@ async function handleLogin(request, env, ctx = null) {
 
   await ensureSecuritySchema(env);
   const now = Date.now();
+  // Scope failed-attempt lockout to (login_id + ip_hash) so an attacker cannot lock out the real user from another network.
+  const attemptKey = loginId + "#" + ipHash;
   const attemptRow = await env.DB.prepare(
     "SELECT failed_attempts, locked_until FROM login_attempts WHERE login_id = ?"
   )
-    .bind(loginId)
+    .bind(attemptKey)
     .first();
 
   if (attemptRow && attemptRow.locked_until && now < Number(attemptRow.locked_until)) {
+    const retryAfterSec = Math.max(1, Math.ceil((Number(attemptRow.locked_until) - now) / 1000));
     await recordSecurityEvent(
       env,
       request,
@@ -1637,26 +3257,38 @@ async function handleLogin(request, env, ctx = null) {
         loginId,
         eventType: "login_locked_attempt",
         severity: "warning",
-        details: "Login attempted while account is locked",
+        details: "Login attempted while this IP is temporarily cooled down",
       },
       ctx
     );
-    return jsonResponse({ ok: false, locked: true, error: LOCKOUT_MESSAGE }, 429);
+    return jsonResponse(
+      { ok: false, locked: true, error: LOCKOUT_MESSAGE },
+      429,
+      { "Retry-After": String(retryAfterSec) }
+    );
   }
 
   let user = null;
   try {
     user = await env.DB.prepare(
-      "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role FROM users WHERE login_id = ?"
+      "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified, COALESCE(email_verification_required, 0) AS email_verification_required FROM users WHERE login_id = ?"
     )
       .bind(loginId)
       .first();
   } catch {
-    user = await env.DB.prepare(
-      "SELECT id, login_id, email, full_name, password_hash, password_salt, provider FROM users WHERE login_id = ?"
-    )
-      .bind(loginId)
-      .first();
+    try {
+      user = await env.DB.prepare(
+        "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role FROM users WHERE login_id = ?"
+      )
+        .bind(loginId)
+        .first();
+    } catch {
+      user = await env.DB.prepare(
+        "SELECT id, login_id, email, full_name, password_hash, password_salt, provider FROM users WHERE login_id = ?"
+      )
+        .bind(loginId)
+        .first();
+    }
   }
 
   const pepper = String((env && env.PASSWORD_PEPPER) || "");
@@ -1688,45 +3320,80 @@ async function handleLogin(request, env, ctx = null) {
   }
 
   if (passwordValid && user) {
+    if (
+      user.email &&
+      Number(user.email_verification_required) === 1 &&
+      Number(user.email_verified) !== 1 &&
+      shouldEnforceEmailVerification(env)
+    ) {
+      return jsonResponse(
+        {
+          ok: false,
+          locked: false,
+          verification_required: true,
+          error: "Please verify your email address before signing in. Check your inbox or resend the link.",
+        },
+        403
+      );
+    }
     await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ?")
-      .bind(loginId)
+      .bind(attemptKey)
       .run();
     const shaped = publicUserShape(user, env);
     await ensureEmailAccountIdentityMemory(env, shaped);
-    const token = await createSession(env, user.id);
+    const token = await createSession(env, user.id, request);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, shaped, ctx);
     const preferences = await loadUserPreferences(env, user.id, shaped);
+    const payload = {
+      ok: true,
+      csrf_token: csrfToken,
+      user: shaped,
+      preferences,
+    };
+    if (wantsBearerTokenResponse(request)) {
+      payload.token = token;
+    }
     return jsonResponseWithCookies(
-      {
-        ok: true,
-        token,
-        csrf_token: csrfToken,
-        user: shaped,
-        preferences,
-      },
+      payload,
       200,
-      buildSessionCookieHeaders(token, csrfToken)
+      buildSessionCookieHeaders(token, csrfToken, { sameSite: resolveCookieSameSite(request) })
     );
   }
 
   const prev =
     attemptRow && (!attemptRow.locked_until || now >= Number(attemptRow.locked_until))
-      ? attemptRow.locked_until && now >= Number(attemptRow.locked_until)
-        ? 0
-        : Number(attemptRow.failed_attempts || 0)
+      ? Number(attemptRow.failed_attempts || 0)
       : 0;
   const nextAttempts = prev + 1;
-  const isNowLocked = nextAttempts >= LOCKOUT_THRESHOLD;
-  const nextLockedUntil = isNowLocked ? now + LOCKOUT_DURATION_MS : null;
+  const cooldownMs = computeLockoutDurationMs(nextAttempts);
+  const isNowLocked = cooldownMs > 0;
+  const nextLockedUntil = isNowLocked ? now + cooldownMs : null;
 
   await env.DB.prepare(
     "INSERT INTO login_attempts (login_id, failed_attempts, locked_until, updated_at) " +
       "VALUES (?, ?, ?, ?) " +
       "ON CONFLICT(login_id) DO UPDATE SET failed_attempts = excluded.failed_attempts, locked_until = excluded.locked_until, updated_at = excluded.updated_at"
   )
-    .bind(loginId, nextAttempts, nextLockedUntil, now)
+    .bind(attemptKey, nextAttempts, nextLockedUntil, now)
     .run();
+
+  // Monitor distributed credential-stuffing across IPs without locking out the legitimate user on a clean network.
+  const acctFailRl = await enforceRateLimit(env, "rl:login:fail:id:" + loginId, 30, 15 * 60 * 1000);
+  if (!acctFailRl.allowed) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: user ? user.id : null,
+        loginId,
+        eventType: "credential_stuffing_alert",
+        severity: "high",
+        details: "High volume of failed logins across IPs for this account",
+      },
+      ctx
+    );
+  }
 
   await recordSecurityEvent(
     env,
@@ -1737,20 +3404,24 @@ async function handleLogin(request, env, ctx = null) {
       eventType: isNowLocked ? "login_locked" : "login_failed",
       severity: isNowLocked ? "high" : "warning",
       details: isNowLocked
-        ? "Account locked after " + nextAttempts + " failed attempts"
+        ? "IP cooled down for " + Math.round(cooldownMs / 1000) + "s after " + nextAttempts + " failed attempts"
         : "Failed password attempt (" + nextAttempts + "/" + LOCKOUT_THRESHOLD + ")",
     },
     ctx
   );
 
   if (isNowLocked) {
-    return jsonResponse({ ok: false, locked: true, error: LOCKOUT_MESSAGE }, 429);
+    return jsonResponse(
+      { ok: false, locked: true, error: LOCKOUT_MESSAGE },
+      429,
+      { "Retry-After": String(Math.max(1, Math.ceil(cooldownMs / 1000))) }
+    );
   }
   return jsonResponse(
     {
       ok: false,
       locked: false,
-      error: "Incorrect login ID or password. Please try again.",
+      error: UNIFORM_LOGIN_ERROR,
     },
     401
   );
@@ -1797,14 +3468,16 @@ async function handleGoogleAuth(request, env, ctx = null) {
       fullName: payload.name || payload.given_name || "",
       emailVerified: payload.email_verified === true,
     });
-    const token = await createSession(env, user.id);
+    const token = await createSession(env, user.id, request);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, user, ctx);
     const preferences = await loadUserPreferences(env, user.id, user);
+    const respPayload = { ok: true, csrf_token: csrfToken, user, preferences };
+    if (wantsBearerTokenResponse(request)) respPayload.token = token;
     return jsonResponseWithCookies(
-      { ok: true, token, csrf_token: csrfToken, user, preferences },
+      respPayload,
       200,
-      buildSessionCookieHeaders(token, csrfToken)
+      buildSessionCookieHeaders(token, csrfToken, { sameSite: resolveCookieSameSite(request) })
     );
   } catch {
     return jsonResponse(
@@ -1854,14 +3527,16 @@ async function handleAppleAuth(request, env, ctx = null) {
       fullName: body.full_name || "",
       emailVerified: appleEmailVerified,
     });
-    const token = await createSession(env, user.id);
+    const token = await createSession(env, user.id, request);
     const csrfToken = await deriveSessionCsrfToken(token, env);
     await detectAndLogNewLogin(env, request, user, ctx);
     const preferences = await loadUserPreferences(env, user.id, user);
+    const respPayload = { ok: true, csrf_token: csrfToken, user, preferences };
+    if (wantsBearerTokenResponse(request)) respPayload.token = token;
     return jsonResponseWithCookies(
-      { ok: true, token, csrf_token: csrfToken, user, preferences },
+      respPayload,
       200,
-      buildSessionCookieHeaders(token, csrfToken)
+      buildSessionCookieHeaders(token, csrfToken, { sameSite: resolveCookieSameSite(request) })
     );
   } catch {
     return jsonResponse(
@@ -1877,7 +3552,11 @@ async function handleAuthMe(request, env) {
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   await ensureEmailAccountIdentityMemory(env, auth.user);
   const cookies = parseCookies(request);
@@ -1885,13 +3564,21 @@ async function handleAuthMe(request, env) {
   const csrfToken = await deriveSessionCsrfToken(rawTok, env);
   const extraCookies = cookies[CSRF_COOKIE_NAME] === csrfToken
     ? []
-    : buildSessionCookieHeaders("", csrfToken);
+    : buildSessionCookieHeaders("", csrfToken, { sameSite: resolveCookieSameSite(request) });
   const preferences = await loadUserPreferences(env, auth.user.id, auth.user);
-  return jsonResponseWithCookies(
-    { ok: true, user: auth.user, csrf_token: csrfToken, preferences },
-    200,
-    extraCookies
-  );
+  const payload = { ok: true, user: auth.user, csrf_token: csrfToken, preferences };
+  if (isAdminUser(auth.user, env)) {
+    let mfaEnrolled = false;
+    try {
+      const mfaRow = await env.DB.prepare("SELECT enabled FROM admin_totp WHERE user_id = ?")
+        .bind(auth.user.id)
+        .first();
+      mfaEnrolled = Boolean(mfaRow && Number(mfaRow.enabled) === 1);
+    } catch {}
+    payload.mfa_enrolled = mfaEnrolled;
+    payload.mfa_verified = Boolean(auth.mfaVerifiedAt && auth.mfaVerifiedAt > 0);
+  }
+  return jsonResponseWithCookies(payload, 200, extraCookies);
 }
 
 async function handleLogout(request, env) {
@@ -1915,7 +3602,11 @@ async function handleLogout(request, env) {
 async function handleLogoutAll(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:logoutall:u:" + auth.user.id, 10, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -1929,6 +3620,130 @@ async function handleLogoutAll(request, env) {
     200,
     buildSessionCookieHeaders("", "", { clear: true })
   );
+}
+
+async function handleListSessions(request, env) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+  }
+  const rl = await enforceRateLimit(env, "rl:sessions:u:" + auth.user.id, 40, 10 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const now = Date.now();
+  let rows = [];
+  try {
+    const res = await env.DB.prepare(
+      "SELECT token_hash, created_at, expires_at, device_label, country, user_agent, last_seen_at " +
+        "FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY COALESCE(last_seen_at, created_at) DESC"
+    )
+      .bind(auth.user.id, now)
+      .all();
+    rows = Array.isArray(res.results) ? res.results : [];
+  } catch {
+    const res = await env.DB.prepare(
+      "SELECT token_hash, created_at, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC"
+    )
+      .bind(auth.user.id, now)
+      .all();
+    rows = Array.isArray(res.results) ? res.results : [];
+  }
+  const sessions = rows.map((r) => ({
+    session_id: String(r.token_hash || "").slice(0, 16),
+    device_label: r.device_label || parseDeviceLabel(r.user_agent || ""),
+    country: r.country || "",
+    created_at: Number(r.created_at || 0),
+    last_seen_at: Number(r.last_seen_at || r.created_at || 0),
+    expires_at: Number(r.expires_at || 0),
+    is_current: r.token_hash === auth.tokenHash,
+  }));
+  return jsonResponse({ ok: true, count: sessions.length, sessions });
+}
+
+async function handleRevokeSession(request, env, ctx = null) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+  }
+  const rl = await enforceRateLimit(env, "rl:sessions:revoke:" + auth.user.id, 30, 10 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const sessionId = String(body.session_id || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{16}$/.test(sessionId)) {
+    return jsonResponse({ ok: false, error: "Valid session_id is required." }, 400);
+  }
+  const prefix = sessionId + "%";
+  const row = await env.DB.prepare(
+    "SELECT token_hash FROM sessions WHERE user_id = ? AND token_hash LIKE ? LIMIT 1"
+  )
+    .bind(auth.user.id, prefix)
+    .first();
+  if (!row || !row.token_hash) {
+    return jsonResponse({ ok: false, error: "Session not found." }, 404);
+  }
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash = ?")
+    .bind(auth.user.id, row.token_hash)
+    .run();
+  const isCurrent = row.token_hash === auth.tokenHash;
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: auth.user.id,
+      loginId: auth.user.login_id,
+      eventType: "session_revoked",
+      severity: "info",
+      details: isCurrent ? "User revoked current device session" : "User revoked another device session",
+    },
+    ctx
+  );
+  if (isCurrent) {
+    return jsonResponseWithCookies(
+      { ok: true, revoked: true, is_current: true },
+      200,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
+  }
+  return jsonResponse({ ok: true, revoked: true, is_current: false });
+}
+
+async function handleSignResource(request, env) {
+  const guestMode = isGuestRequest(request) && !extractAuthToken(request);
+  const auth = guestMode ? null : await requireAuth(request, env);
+  if (!auth && !guestMode) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+  }
+  const ipHash = await getClientIpHash(request);
+  const rlKey = guestMode ? "rl:sign:ip:" + ipHash : "rl:sign:u:" + auth.user.id;
+  const rl = await enforceRateLimit(env, rlKey, 60, 10 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const ttlSec = body.ttl_sec !== undefined ? Number(body.ttl_sec) : 600;
+  try {
+    const signed = await createSignedResourceUrl(env, body.path, ttlSec);
+    return jsonResponse({ ok: true, ...signed });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err && err.message ? err.message : "Invalid resource path." }, 400);
+  }
+}
+
+async function handleGetSignedResource(request, env, url) {
+  const verified = await verifySignedResourceUrl(env, url);
+  if (!verified.ok) {
+    return jsonResponse({ ok: false, error: verified.error }, verified.status || 403);
+  }
+  const encodedPath = verified.path
+    .split("/")
+    .map((seg) => encodeURIComponent(decodeURIComponent(seg)))
+    .join("/");
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: "https://olirm.pages.dev/" + encodedPath,
+      "Cache-Control": "no-store",
+    },
+  });
 }
 
 async function handlePasswordResetRequest(request, env, ctx = null) {
@@ -1995,7 +3810,7 @@ async function handlePasswordResetRequest(request, env, ctx = null) {
     const recipient = String(user.email || (user.login_id.includes("@") ? user.login_id : "")).trim();
     if (resendKey && emailFrom && recipient) {
       const resetLink = DEFAULT_APP_RETURN_URL + "#reset_token=" + encodeURIComponent(rawToken);
-      const emailTask = fetch("https://api.resend.com/emails", {
+      const emailTask = safeFetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2086,8 +3901,8 @@ async function handlePasswordResetConfirm(request, env, ctx = null) {
     .bind(row.user_id)
     .first();
   if (uRow && uRow.login_id) {
-    await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ?")
-      .bind(uRow.login_id)
+    await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?")
+      .bind(uRow.login_id, uRow.login_id + "#%")
       .run();
   }
 
@@ -2126,24 +3941,170 @@ async function handleAdminSecurityEvents(request, env, ctx = null) {
   });
 }
 
+async function verifyAuditLogChain(env) {
+  await ensureSecuritySchema(env);
+  const res = await env.DB.prepare(
+    "SELECT id, user_id, login_id, event_type, severity, details, created_at, seq, prev_hash, entry_hash " +
+      "FROM security_events WHERE seq IS NOT NULL AND entry_hash != '' ORDER BY seq ASC"
+  ).all();
+  const rows = Array.isArray(res.results) ? res.results : [];
+  const secret = getAuditSecret(env);
+  let prev = null;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const expectedPrev = i === 0 ? String(r.prev_hash || "GENESIS") : prev;
+    if (String(r.prev_hash || "") !== expectedPrev) {
+      return { verified: false, checked_count: i + 1, broken_at_id: r.id, reason: "prev_hash mismatch" };
+    }
+    const recomputed = await computeAuditEntryHash(secret, expectedPrev, r);
+    if (recomputed !== String(r.entry_hash || "")) {
+      return { verified: false, checked_count: i + 1, broken_at_id: r.id, reason: "entry_hash mismatch" };
+    }
+    prev = String(r.entry_hash || "");
+  }
+  return { verified: true, checked_count: rows.length, broken_at_id: null };
+}
+
+async function handleAdminAuditVerify(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx);
+  if (res.errorResponse) return res.errorResponse;
+  const rl = await enforceRateLimit(env, "rl:admin:" + res.auth.user.id, 20, 10 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const result = await verifyAuditLogChain(env);
+  return jsonResponse({ ok: true, ...result });
+}
+
+async function refreshAdminStatsMv(env) {
+  if (!env || !env.DB) return null;
+  await ensureSecuritySchema(env);
+  const now = Date.now();
+  const since24h = now - 24 * 60 * 60 * 1000;
+  const readCount = async (sql, bindArgs = []) => {
+    try {
+      const stmt = env.DB.prepare(sql);
+      const row = bindArgs.length ? await stmt.bind(...bindArgs).first() : await stmt.first();
+      return Number((row && row.cnt) || 0);
+    } catch {
+      return 0;
+    }
+  };
+  const [usersCount, alerts24h, activeSessions, conversationsCount, memoriesCount, archivedEvents] =
+    await Promise.all([
+      readCount("SELECT COUNT(*) AS cnt FROM users"),
+      readCount(
+        "SELECT COUNT(*) AS cnt FROM security_events WHERE severity IN ('warning', 'high') AND created_at >= ?",
+        [since24h]
+      ),
+      readCount("SELECT COUNT(*) AS cnt FROM sessions WHERE expires_at > ?", [now]),
+      readCount("SELECT COUNT(*) AS cnt FROM chat_conversations"),
+      readCount("SELECT COUNT(*) AS cnt FROM user_memories"),
+      readCount("SELECT COALESCE(SUM(event_count), 0) AS cnt FROM security_events_archive"),
+    ]);
+  const entries = [
+    ["users_count", usersCount],
+    ["alerts_last_24h", alerts24h],
+    ["active_sessions_count", activeSessions],
+    ["conversations_count", conversationsCount],
+    ["memories_count", memoriesCount],
+    ["archived_events_count", archivedEvents],
+  ];
+  for (const [k, v] of entries) {
+    try {
+      await env.DB.prepare(
+        "INSERT INTO admin_stats_mv (metric_key, metric_value, updated_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(metric_key) DO UPDATE SET metric_value = excluded.metric_value, updated_at = excluded.updated_at"
+      )
+        .bind(k, v, now)
+        .run();
+    } catch {
+      // Non-fatal MV write failure
+    }
+  }
+  return {
+    users_count: usersCount,
+    alerts_last_24h: alerts24h,
+    active_sessions_count: activeSessions,
+    conversations_count: conversationsCount,
+    memories_count: memoriesCount,
+    archived_events_count: archivedEvents,
+    materialized_at: now,
+  };
+}
+
+async function runMaintenanceAndMaterialize(env) {
+  if (!env || !env.DB) return { ok: false };
+  await ensureSecuritySchema(env);
+  const now = Date.now();
+  const auditCutoff = now - AUDIT_RETENTION_MS;
+  const rlCutoff = now - 48 * 60 * 60 * 1000;
+  try { await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM password_reset_tokens WHERE expires_at < ? OR used_at IS NOT NULL").bind(now).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM oauth_states WHERE expires_at < ?").bind(now).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?").bind(rlCutoff).run(); } catch {}
+  try {
+    const oldRows = await env.DB.prepare(
+      "SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day_key, event_type, severity, COUNT(*) AS cnt " +
+        "FROM security_events WHERE created_at < ? GROUP BY day_key, event_type, severity"
+    )
+      .bind(auditCutoff)
+      .all();
+    const list = Array.isArray(oldRows.results) ? oldRows.results : [];
+    for (const r of list) {
+      if (!r || !r.day_key) continue;
+      await env.DB.prepare(
+        "INSERT INTO security_events_archive (day_key, event_type, severity, event_count, archived_at) VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(day_key, event_type, severity) DO UPDATE SET event_count = event_count + excluded.event_count, archived_at = excluded.archived_at"
+      )
+        .bind(r.day_key, r.event_type, r.severity, Number(r.cnt || 0), now)
+        .run();
+    }
+    if (list.length > 0) {
+      // Preserve the single newest event row as audit chain head
+      await env.DB.prepare(
+        "DELETE FROM security_events WHERE created_at < ? AND id NOT IN (SELECT id FROM security_events ORDER BY seq DESC, created_at DESC LIMIT 1)"
+      )
+        .bind(auditCutoff)
+        .run();
+    }
+  } catch {
+    // Non-fatal archive failure
+  }
+  const stats = await refreshAdminStatsMv(env);
+  return { ok: true, stats };
+}
+
 async function handleAdminSummary(request, env, ctx = null) {
   const res = await requireAdmin(request, env, ctx);
   if (res.errorResponse) return res.errorResponse;
   const rl = await enforceRateLimit(env, "rl:admin:" + res.auth.user.id, 30, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
   await ensureSecuritySchema(env);
-  const since = Date.now() - 24 * 60 * 60 * 1000;
-  const usersCntRow = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first();
-  const alertsCntRow = await env.DB.prepare(
-    "SELECT COUNT(*) AS cnt FROM security_events WHERE severity IN ('warning', 'high') AND created_at >= ?"
-  )
-    .bind(since)
-    .first();
-  return jsonResponse({
-    ok: true,
-    users_count: Number((usersCntRow && usersCntRow.cnt) || 0),
-    alerts_last_24h: Number((alertsCntRow && alertsCntRow.cnt) || 0),
-  });
+  const now = Date.now();
+  const aiBudget = await getGeminiBudgetSnapshot(env);
+  try {
+    const mvRes = await env.DB.prepare("SELECT metric_key, metric_value, updated_at FROM admin_stats_mv").all();
+    const mvRows = Array.isArray(mvRes.results) ? mvRes.results : [];
+    const newest = mvRows.reduce((m, r) => Math.max(m, Number(r.updated_at || 0)), 0);
+    if (mvRows.length >= 2 && now - newest < ADMIN_MV_MAX_AGE_MS) {
+      const map = Object.fromEntries(mvRows.map((r) => [r.metric_key, Number(r.metric_value || 0)]));
+      return jsonResponse({
+        ok: true,
+        source: "materialized_view",
+        materialized_at: newest,
+        users_count: map.users_count || 0,
+        alerts_last_24h: map.alerts_last_24h || 0,
+        active_sessions_count: map.active_sessions_count || 0,
+        conversations_count: map.conversations_count || 0,
+        memories_count: map.memories_count || 0,
+        archived_events_count: map.archived_events_count || 0,
+        ai_budget: aiBudget,
+      });
+    }
+  } catch {
+    // Refresh below
+  }
+  const refreshed = await refreshAdminStatsMv(env);
+  return jsonResponse({ ok: true, source: "refreshed", ...(refreshed || {}), ai_budget: aiBudget });
 }
 
 const GEMINI_PREBUILT_VOICES = new Set(["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck"]);
@@ -2198,7 +4159,11 @@ async function loadUserPreferences(env, userId, user = null) {
 async function handleUpdatePreferences(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:prefs:u:" + auth.user.id, 60, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -2325,17 +4290,18 @@ async function handleChangePassword(request, env) {
   await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?")
     .bind(auth.user.id)
     .run();
-  const newToken = await createSession(env, auth.user.id);
+  const newToken = await createSession(env, auth.user.id, request);
   const newCsrf = await deriveSessionCsrfToken(newToken, env);
+  const chpwPayload = {
+    ok: true,
+    csrf_token: newCsrf,
+    message: "Password updated. Other devices have been signed out.",
+  };
+  if (wantsBearerTokenResponse(request)) chpwPayload.token = newToken;
   return jsonResponseWithCookies(
-    {
-      ok: true,
-      token: newToken,
-      csrf_token: newCsrf,
-      message: "Password updated. Other devices have been signed out.",
-    },
+    chpwPayload,
     200,
-    buildSessionCookieHeaders(newToken, newCsrf)
+    buildSessionCookieHeaders(newToken, newCsrf, { sameSite: resolveCookieSameSite(request) })
   );
 }
 
@@ -2358,28 +4324,31 @@ function cleanLocation(raw) {
 }
 
 async function reverseGeocode(lat, lon) {
-  const url =
-    "https://api.bigdatacloud.net/data/reverse-geocode-client" +
-    "?latitude=" +
-    lat.toFixed(5) +
-    "&longitude=" +
-    lon.toFixed(5) +
-    "&localityLanguage=en";
-  try {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(2500) });
-    if (!resp.ok) return {};
-    const data = await resp.json();
-    const city = String(
-      data.city || data.locality || data.principalSubdivision || ""
-    ).trim();
-    return {
-      city,
-      region: String(data.principalSubdivision || "").trim(),
-      country: String(data.countryName || "").trim(),
-    };
-  } catch {
-    return {};
-  }
+  const key = "geo:" + lat.toFixed(3) + "," + lon.toFixed(3);
+  return getCachedToolValue(key, TOOL_CACHE_TTL_MS, async () => {
+    const url =
+      "https://api.bigdatacloud.net/data/reverse-geocode-client" +
+      "?latitude=" +
+      lat.toFixed(5) +
+      "&longitude=" +
+      lon.toFixed(5) +
+      "&localityLanguage=en";
+    try {
+      const resp = await safeFetch(url, { signal: AbortSignal.timeout(2500) });
+      if (!resp.ok) return {};
+      const data = await resp.json();
+      const city = String(
+        data.city || data.locality || data.principalSubdivision || ""
+      ).trim();
+      return {
+        city,
+        region: String(data.principalSubdivision || "").trim(),
+        country: String(data.countryName || "").trim(),
+      };
+    } catch {
+      return {};
+    }
+  });
 }
 
 function looksSecret(text) {
@@ -2451,7 +4420,14 @@ async function loadUserMemories(env, userId, limit = PROMPT_MEMORY_LIMIT) {
     .bind(userId, limit)
     .all();
   const rows = Array.isArray(res.results) ? res.results : [];
-  return rows.filter((r) => !isAssistantSelfEchoFact(r && r.fact_text));
+  const out = [];
+  for (const r of rows) {
+    const decrypted = await decryptField(r && r.fact_text, env);
+    if (!isAssistantSelfEchoFact(decrypted)) {
+      out.push({ ...r, fact_text: decrypted });
+    }
+  }
+  return out;
 }
 
 async function saveUserMemory(env, userId, { category, fact_key, fact_text, source = "call" }) {
@@ -2476,13 +4452,14 @@ async function saveUserMemory(env, userId, { category, fact_key, fact_text, sour
   const key = normalizeFactKey(fact_key, factText);
   const now = Date.now();
   const id = crypto.randomUUID();
+  const storedFactText = await encryptField(factText, env);
 
   await env.DB.prepare(
     "INSERT INTO user_memories (id, user_id, category, fact_key, fact_text, source, created_at, updated_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(user_id, fact_key) DO UPDATE SET category = excluded.category, fact_text = excluded.fact_text, source = excluded.source, updated_at = excluded.updated_at"
   )
-    .bind(id, userId, cat, key, factText, String(source || "call").slice(0, 32), now, now)
+    .bind(id, userId, cat, key, storedFactText, String(source || "call").slice(0, 32), now, now)
     .run();
 
   try {
@@ -2655,7 +4632,7 @@ async function callGeminiBackend(env, { systemPrompt, userPrompt, temperature = 
       if (responseMimeType) {
         generationConfig.responseMimeType = responseMimeType;
       }
-      const resp = await fetch(
+      const resp = await safeFetch(
         "https://generativelanguage.googleapis.com/v1beta/models/" +
           model +
           ":generateContent?key=" +
@@ -2693,7 +4670,7 @@ async function callOpenAiBackend(env, { systemPrompt, userPrompt, temperature = 
   if (!apiKey) return "";
   for (const model of ["gpt-4.1-mini", "gpt-4o-mini"]) {
     try {
-      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+      const resp = await safeFetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2726,7 +4703,7 @@ async function callGrokBackend(env, { systemPrompt, userPrompt, temperature = 0.
   if (!apiKey) return "";
   for (const model of ["grok-3-mini", "grok-3", "grok-2-latest"]) {
     try {
-      const resp = await fetch("https://api.x.ai/v1/chat/completions", {
+      const resp = await safeFetch("https://api.x.ai/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2759,7 +4736,7 @@ async function callClaudeBackend(env, { systemPrompt, userPrompt, temperature = 
   if (!apiKey) return "";
   for (const model of ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]) {
     try {
-      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+      const resp = await safeFetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2793,7 +4770,7 @@ async function callOpenRouterModel(env, modelSlug, { systemPrompt, userPrompt, t
   const openrouterKey = String(env.OPENROUTER_API_KEY || "").trim();
   if (!openrouterKey || !modelSlug) return "";
   try {
-    const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    const resp = await safeFetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2838,7 +4815,7 @@ async function runCloudChatCompletion(env, { systemPrompt, userPrompt, temperatu
   if (nvidiaKey) {
     for (const model of ["nvidia/llama-3.1-nemotron-70b-instruct", "meta/llama-3.3-70b-instruct"]) {
       try {
-        const resp = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+        const resp = await safeFetch("https://integrate.api.nvidia.com/v1/chat/completions", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -2937,10 +4914,14 @@ async function runMultiModelConsensus(env, { systemPrompt, userPrompt, evidenceP
   return synthesized || candidates[0];
 }
 
-async function handleMemoryExtract(request, env) {
+async function handleMemoryExtract(request, env, ctx = null) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const [rl, rlDailyTool] = await Promise.all([
     enforceRateLimit(env, "rl:api:u:" + auth.user.id, 80, 10 * 60 * 1000),
@@ -2961,6 +4942,18 @@ async function handleMemoryExtract(request, env) {
       { ok: false, error: "Daily assistant tool quota reached. Please try again tomorrow." },
       429,
       { "Retry-After": String(rlDailyTool.retryAfterSec) }
+    );
+  }
+  const budgetMem = await enforceGeminiSpendAndQuota(env, request, {
+    operation: "memory_extract",
+    userId: auth.user.id,
+    ctx,
+  });
+  if (!budgetMem.allowed) {
+    return jsonResponse(
+      { ok: false, error: "AI service daily/monthly budget limit reached. Please try again later." },
+      429,
+      { "Retry-After": String(budgetMem.retryAfterSec || 3600) }
     );
   }
   const { data: body, errorResponse } = await parseJsonOrError(request);
@@ -3031,7 +5024,11 @@ async function handleMemoryExtract(request, env) {
 async function handleMemoryList(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:memlist:u:" + auth.user.id, 40, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -3287,8 +5284,17 @@ async function fetchLiveWeather(city, userLocation) {
     .join(", ");
 
   const targetCity = String(city || "").trim();
+  const wxCacheKey = targetCity
+    ? "wx:city:" + targetCity.toLowerCase()
+    : Number.isFinite(lat) && Number.isFinite(lon)
+    ? "wx:geo:" + lat.toFixed(2) + "," + lon.toFixed(2)
+    : "";
+  if (wxCacheKey) {
+    const cached = TOOL_CACHE.get(wxCacheKey);
+    if (cached && Date.now() < cached.expiresAt) return cached.value;
+  }
   if (targetCity) {
-    const geoResp = await fetch(
+    const geoResp = await safeFetch(
       "https://geocoding-api.open-meteo.com/v1/search?name=" +
         encodeURIComponent(targetCity) +
         "&count=1&language=en&format=json",
@@ -3316,91 +5322,103 @@ async function fetchLiveWeather(city, userLocation) {
     };
   }
 
-  const wxUrl =
-    "https://api.open-meteo.com/v1/forecast?latitude=" +
-    lat +
-    "&longitude=" +
-    lon +
-    "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
-    "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
-  const wxResp = await fetch(wxUrl, { signal: AbortSignal.timeout(4500) });
-  if (!wxResp.ok) {
-    return { ok: false, error: "Weather service returned HTTP " + wxResp.status + "." };
-  }
-  const wx = await wxResp.json();
-  const cur = wx.current || {};
-  const daily = wx.daily || {};
-  const code = Number(cur.weather_code || 0);
-  return {
-    ok: true,
-    location: resolvedLabel || "your location",
-    condition: WMO_WEATHER_CODES[code] || "Clear",
-    temperature_c: cur.temperature_2m,
-    feels_like_c: cur.apparent_temperature,
-    humidity_pct: cur.relative_humidity_2m,
-    wind_kmh: cur.wind_speed_10m,
-    high_c: daily.temperature_2m_max?.[0] ?? null,
-    low_c: daily.temperature_2m_min?.[0] ?? null,
-  };
+  return withSingleflight(TOOL_INFLIGHT, wxCacheKey || "wx:anon", async () => {
+    const wxUrl =
+      "https://api.open-meteo.com/v1/forecast?latitude=" +
+      lat +
+      "&longitude=" +
+      lon +
+      "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
+      "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
+    const wxResp = await safeFetch(wxUrl, { signal: AbortSignal.timeout(4500) });
+    if (!wxResp.ok) {
+      return { ok: false, error: "Weather service returned HTTP " + wxResp.status + "." };
+    }
+    const wx = await wxResp.json();
+    const cur = wx.current || {};
+    const daily = wx.daily || {};
+    const code = Number(cur.weather_code || 0);
+    const result = {
+      ok: true,
+      location: resolvedLabel || "your location",
+      condition: WMO_WEATHER_CODES[code] || "Clear",
+      temperature_c: cur.temperature_2m,
+      feels_like_c: cur.apparent_temperature,
+      humidity_pct: cur.relative_humidity_2m,
+      wind_kmh: cur.wind_speed_10m,
+      high_c: daily.temperature_2m_max?.[0] ?? null,
+      low_c: daily.temperature_2m_min?.[0] ?? null,
+    };
+    if (wxCacheKey) {
+      TOOL_CACHE.set(wxCacheKey, { value: result, expiresAt: Date.now() + TOOL_CACHE_TTL_MS });
+    }
+    return result;
+  });
 }
 
 async function fetchWikipediaSummary(query) {
-  try {
-    const sUrl =
-      "https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=2&utf8=1&format=json&origin=*&srsearch=" +
-      encodeURIComponent(query);
-    const sResp = await fetch(sUrl, {
-      headers: { "User-Agent": "Olirm-Voice-Assistant/1.0" },
-      signal: AbortSignal.timeout(3500),
-    });
-    if (!sResp.ok) return "";
-    const sData = await sResp.json();
-    const title = sData.query?.search?.[0]?.title;
-    if (!title) return "";
-    const eUrl =
-      "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1000&redirects=1&format=json&origin=*&titles=" +
-      encodeURIComponent(title);
-    const eResp = await fetch(eUrl, {
-      headers: { "User-Agent": "Olirm-Voice-Assistant/1.0" },
-      signal: AbortSignal.timeout(3500),
-    });
-    if (!eResp.ok) return "";
-    const eData = await eResp.json();
-    const pages = eData.query?.pages || {};
-    const firstPage = Object.values(pages)[0];
-    const extract = String(firstPage && firstPage.extract ? firstPage.extract : "").trim();
-    return extract ? title + ": " + extract.slice(0, 950) : "";
-  } catch {
-    return "";
-  }
+  const key = "wiki:" + String(query || "").trim().toLowerCase().slice(0, 80);
+  return getCachedToolValue(key, TOOL_CACHE_TTL_MS, async () => {
+    try {
+      const sUrl =
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=2&utf8=1&format=json&origin=*&srsearch=" +
+        encodeURIComponent(query);
+      const sResp = await safeFetch(sUrl, {
+        headers: { "User-Agent": "Olirm-Voice-Assistant/1.0" },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!sResp.ok) return "";
+      const sData = await sResp.json();
+      const title = sData.query?.search?.[0]?.title;
+      if (!title) return "";
+      const eUrl =
+        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1000&redirects=1&format=json&origin=*&titles=" +
+        encodeURIComponent(title);
+      const eResp = await safeFetch(eUrl, {
+        headers: { "User-Agent": "Olirm-Voice-Assistant/1.0" },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!eResp.ok) return "";
+      const eData = await eResp.json();
+      const pages = eData.query?.pages || {};
+      const firstPage = Object.values(pages)[0];
+      const extract = String(firstPage && firstPage.extract ? firstPage.extract : "").trim();
+      return extract ? title + ": " + extract.slice(0, 950) : "";
+    } catch {
+      return "";
+    }
+  });
 }
 
 async function fetchDuckDuckGoSummary(query) {
-  try {
-    const r = await fetch(
-      "https://api.duckduckgo.com/?q=" +
-        encodeURIComponent(query) +
-        "&format=json&no_html=1&skip_disambig=1",
-      { signal: AbortSignal.timeout(3500) }
-    );
-    if (!r.ok) return "";
-    const d = await r.json();
-    let snippet = String(
-      d.AbstractText || d.Answer || d.Definition || ""
-    )
-      .trim()
-      .slice(0, 700);
-    if (!snippet && Array.isArray(d.RelatedTopics)) {
-      snippet = d.RelatedTopics.slice(0, 2)
-        .map((t) => (t && typeof t === "object" ? t.Text || "" : ""))
-        .join(" ")
+  const key = "ddg:" + String(query || "").trim().toLowerCase().slice(0, 80);
+  return getCachedToolValue(key, TOOL_CACHE_TTL_MS, async () => {
+    try {
+      const r = await safeFetch(
+        "https://api.duckduckgo.com/?q=" +
+          encodeURIComponent(query) +
+          "&format=json&no_html=1&skip_disambig=1",
+        { signal: AbortSignal.timeout(3500) }
+      );
+      if (!r.ok) return "";
+      const d = await r.json();
+      let snippet = String(
+        d.AbstractText || d.Answer || d.Definition || ""
+      )
         .trim()
-        .slice(0, 550);
+        .slice(0, 700);
+      if (!snippet && Array.isArray(d.RelatedTopics)) {
+        snippet = d.RelatedTopics.slice(0, 2)
+          .map((t) => (t && typeof t === "object" ? t.Text || "" : ""))
+          .join(" ")
+          .trim()
+          .slice(0, 550);
+      }
+      return snippet;
+    } catch {
+      return "";
     }
-    return snippet;
-  } catch {
-    return "";
-  }
+  });
 }
 
 const FAST_NUCES_KB = {
@@ -4255,7 +6273,7 @@ async function synthesizeElevenLabsSpeech(env, text) {
   if (!cleanText) return null;
   const voiceId = String(env.ELEVENLABS_VOICE_ID || "21m00Tcm4TlvDq8ikWAM").trim();
   try {
-    const resp = await fetch(
+    const resp = await safeFetch(
       "https://api.elevenlabs.io/v1/text-to-speech/" + encodeURIComponent(voiceId),
       {
         method: "POST",
@@ -4293,7 +6311,7 @@ async function synthesizeFishAudioSpeech(env, text) {
   const payload = { text: cleanText, format: "mp3", latency: "balanced" };
   if (referenceId) payload.reference_id = referenceId;
   try {
-    const resp = await fetch("https://api.fish.audio/v1/tts", {
+    const resp = await safeFetch("https://api.fish.audio/v1/tts", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + apiKey,
@@ -4314,8 +6332,8 @@ async function synthesizeFishAudioSpeech(env, text) {
   }
 }
 
-async function handleCreateSession(request, env) {
-  const guestMode = isGuestRequest(request) && !extractBearerToken(request);
+async function handleCreateSession(request, env, ctx = null) {
+  const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
     return jsonResponse({ ok: false, error: "Please log in to use Olirm." }, 401);
@@ -4377,6 +6395,18 @@ async function handleCreateSession(request, env) {
   const apiKey = String(env.GEMINI_API_KEY || "").trim();
   if (!apiKey) {
     return jsonResponse({ ok: false, error: "Backend secret missing." }, 500);
+  }
+  const budgetSession = await enforceGeminiSpendAndQuota(env, request, {
+    operation: "live_session",
+    userId: auth ? auth.user.id : null,
+    ctx,
+  });
+  if (!budgetSession.allowed) {
+    return jsonResponse(
+      { ok: false, error: "AI service daily/monthly budget limit reached. Please try again later." },
+      429,
+      { "Retry-After": String(budgetSession.retryAfterSec || 3600) }
+    );
   }
 
   const { data: body, errorResponse } = await parseJsonOrError(request, { allowEmpty: true });
@@ -4502,7 +6532,7 @@ async function handleCreateSession(request, env) {
           setupObj.outputAudioTranscription = {};
         }
 
-        const resp = await fetch(
+        const resp = await safeFetch(
           "https://generativelanguage.googleapis.com/v1alpha/auth_tokens?key=" +
             encodeURIComponent(apiKey),
           {
@@ -4617,7 +6647,7 @@ async function handleFishTts(request, env) {
   }
 
   try {
-    const upstream = await fetch("https://api.fish.audio/v1/tts", {
+    const upstream = await safeFetch("https://api.fish.audio/v1/tts", {
       method: "POST",
       headers: {
         Authorization: "Bearer " + fishKey,
@@ -4659,7 +6689,7 @@ async function handleFishTts(request, env) {
 }
 
 async function handleToolCall(request, env) {
-  const guestMode = isGuestRequest(request) && !extractBearerToken(request);
+  const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
     return jsonResponse({ ok: false, error: "Please log in to use Olirm." }, 401);
@@ -4976,7 +7006,11 @@ async function pruneChatConversations(env, userId) {
 async function handleChatList(request, env, url) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:chatlist:u:" + auth.user.id, 60, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -5014,6 +7048,11 @@ async function handleChatList(request, env, url) {
   }
 
   const rows = Array.isArray(rowsRes.results) ? rowsRes.results.slice() : [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i] && rows[i].preview) {
+      rows[i] = { ...rows[i], preview: await decryptField(rows[i].preview, env) };
+    }
+  }
   rows.reverse();
 
   return jsonResponse({
@@ -5025,7 +7064,11 @@ async function handleChatList(request, env, url) {
 async function handleChatMessages(request, env, url) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:chatmsg:u:" + auth.user.id, 80, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -5053,17 +7096,27 @@ async function handleChatMessages(request, env, url) {
     .bind(convId, auth.user.id)
     .all();
 
+  const msgsRaw = Array.isArray(msgsRes.results) ? msgsRes.results : [];
+  const messages = [];
+  for (const m of msgsRaw) {
+    messages.push({ ...m, content: await decryptField(m && m.content, env) });
+  }
+
   return jsonResponse({
     ok: true,
     conversation: conv,
-    messages: Array.isArray(msgsRes.results) ? msgsRes.results : [],
+    messages,
   });
 }
 
 async function handleChatCreate(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:chatnew:u:" + auth.user.id, 40, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -5100,7 +7153,11 @@ async function handleChatCreate(request, env) {
 async function handleChatSaveTurn(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:chatsave:u:" + auth.user.id, 120, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -5168,18 +7225,20 @@ async function handleChatSaveTurn(request, env) {
 
   let saved = 0;
   if (userText) {
+    const storedUser = await encryptField(userText, env);
     await env.DB.prepare(
       "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)"
     )
-      .bind(crypto.randomUUID(), conversationId, auth.user.id, userText, now)
+      .bind(crypto.randomUUID(), conversationId, auth.user.id, storedUser, now)
       .run();
     saved += 1;
   }
   if (assistantText) {
+    const storedAssistant = await encryptField(assistantText, env);
     await env.DB.prepare(
       "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'assistant', ?, ?)"
     )
-      .bind(crypto.randomUUID(), conversationId, auth.user.id, assistantText, now + 1)
+      .bind(crypto.randomUUID(), conversationId, auth.user.id, storedAssistant, now + 1)
       .run();
     saved += 1;
   }
@@ -5192,7 +7251,11 @@ async function handleChatSaveTurn(request, env) {
 async function handleChatDelete(request, env) {
   const auth = await requireAuth(request, env);
   if (!auth) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   const rl = await enforceRateLimit(env, "rl:chatdel:u:" + auth.user.id, 60, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
@@ -5240,11 +7303,15 @@ function sanitizePaperAnswerText(raw, maxLen = 6000) {
   return cleaned;
 }
 
-async function handlePaperAiAsk(request, env) {
-  const guestMode = isGuestRequest(request) && !extractBearerToken(request);
+async function handlePaperAiAsk(request, env, ctx = null) {
+  const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
-    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+    return jsonResponseWithCookies(
+      { ok: false, error: "Unauthorized" },
+      401,
+      buildSessionCookieHeaders("", "", { clear: true })
+    );
   }
   if (guestMode) {
     const ipHash = await getClientIpHash(request);
@@ -5293,6 +7360,18 @@ async function handlePaperAiAsk(request, env) {
       );
     }
     await ensureSecuritySchema(env);
+  }
+  const budgetPaper = await enforceGeminiSpendAndQuota(env, request, {
+    operation: "paper_ai",
+    userId: auth ? auth.user.id : null,
+    ctx,
+  });
+  if (!budgetPaper.allowed) {
+    return jsonResponse(
+      { ok: false, error: "AI service daily/monthly budget limit reached. Please try again later." },
+      429,
+      { "Retry-After": String(budgetPaper.retryAfterSec || 3600) }
+    );
   }
 
   const { data: body, errorResponse } = await parseJsonOrError(request);
@@ -5428,15 +7507,17 @@ async function handlePaperAiAsk(request, env) {
     ? `[Folder: ${folderName}]\n${question}`
     : question;
 
+  const storedUserEnc = await encryptField(storedUserMsg, env);
+  const storedAnswerEnc = await encryptField(answer, env);
   await env.DB.prepare(
     "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)"
   )
-    .bind(crypto.randomUUID(), conversationId, auth.user.id, storedUserMsg, now)
+    .bind(crypto.randomUUID(), conversationId, auth.user.id, storedUserEnc, now)
     .run();
   await env.DB.prepare(
     "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'assistant', ?, ?)"
   )
-    .bind(crypto.randomUUID(), conversationId, auth.user.id, answer, now + 1)
+    .bind(crypto.randomUUID(), conversationId, auth.user.id, storedAnswerEnc, now + 1)
     .run();
   await pruneChatConversations(env, auth.user.id);
   saved = true;
@@ -5464,6 +7545,22 @@ export default {
       return finish(jsonResponse({ ok: false, error: "HTTPS is required." }, 403));
     }
 
+    // Edge WAF inspection before routing
+    const waf = inspectRequestWaf(request, url);
+    if (waf.blocked) {
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          eventType: "waf_blocked",
+          severity: "high",
+          details: waf.reason + " on " + url.pathname,
+        },
+        ctx
+      );
+      return finish(jsonResponse({ ok: false, error: "Request blocked by security policy." }, waf.status || 403));
+    }
+
     if (request.method === "OPTIONS") {
       const origin = String(request.headers.get("Origin") || "").trim();
       if (origin && !ALLOWED_ORIGINS.has(origin)) {
@@ -5478,19 +7575,39 @@ export default {
       );
     }
 
+    if (request.method === "POST" && url.pathname !== "/api/auth/apple/callback") {
+      const ct = String(request.headers.get("Content-Type") || "").toLowerCase();
+      if (ct.includes("multipart/form-data")) {
+        return finish(
+          jsonResponse({ ok: false, error: "File uploads are not accepted on this endpoint." }, 415)
+        );
+      }
+    }
+
     const csrfCheck = await verifyCsrfAndOrigin(request, url, env);
     if (!csrfCheck.ok) {
       await recordSecurityEvent(
         env,
         request,
         {
-          eventType: "csrf_blocked",
+          eventType: csrfCheck.status === 503 ? "csrf_misconfigured" : "csrf_blocked",
           severity: "high",
           details: csrfCheck.reason + " on " + url.pathname,
         },
         ctx
       );
-      return finish(jsonResponse({ ok: false, error: "CSRF validation failed." }, 403));
+      return finish(
+        jsonResponse(
+          {
+            ok: false,
+            error:
+              csrfCheck.status === 503
+                ? "Server security configuration incomplete."
+                : "CSRF validation failed.",
+          },
+          csrfCheck.status || 403
+        )
+      );
     }
 
     try {
@@ -5508,7 +7625,11 @@ export default {
       } else if (request.method === "POST" && url.pathname === "/api/auth/apple/callback") {
         resp = await handleAppleCallback(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/auth/signup") {
-        resp = await handleSignup(request, env);
+        resp = await handleSignup(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/verify-email") {
+        resp = await handleVerifyEmail(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/verify-email/resend") {
+        resp = await handleResendVerification(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/auth/login") {
         resp = await handleLogin(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/auth/google") {
@@ -5525,16 +7646,36 @@ export default {
         resp = await handleLogout(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/auth/logout-all") {
         resp = await handleLogoutAll(request, env);
+      } else if (request.method === "GET" && url.pathname === "/api/auth/sessions") {
+        resp = await handleListSessions(request, env);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/sessions/revoke") {
+        resp = await handleRevokeSession(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/auth/change-password") {
         resp = await handleChangePassword(request, env);
       } else if (request.method === "GET" && url.pathname === "/api/admin/security-events") {
         resp = await handleAdminSecurityEvents(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/admin/summary") {
         resp = await handleAdminSummary(request, env, ctx);
+      } else if (request.method === "GET" && url.pathname === "/api/admin/audit-verify") {
+        resp = await handleAdminAuditVerify(request, env, ctx);
+      } else if (request.method === "GET" && url.pathname === "/api/admin/2fa/status") {
+        resp = await handleAdmin2faStatus(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/setup") {
+        resp = await handleAdmin2faSetup(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/enable") {
+        resp = await handleAdmin2faEnable(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/verify") {
+        resp = await handleAdmin2faVerify(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/disable") {
+        resp = await handleAdmin2faDisable(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/resources/sign") {
+        resp = await handleSignResource(request, env);
+      } else if (request.method === "GET" && url.pathname === "/api/resources/signed") {
+        resp = await handleGetSignedResource(request, env, url);
       } else if (request.method === "GET" && url.pathname === "/api/memory") {
         resp = await handleMemoryList(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/memory/extract") {
-        resp = await handleMemoryExtract(request, env);
+        resp = await handleMemoryExtract(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/chats") {
         resp = await handleChatList(request, env, url);
       } else if (request.method === "GET" && url.pathname === "/api/chats/messages") {
@@ -5546,11 +7687,11 @@ export default {
       } else if (request.method === "POST" && url.pathname === "/api/chats/delete") {
         resp = await handleChatDelete(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/papers/ask") {
-        resp = await handlePaperAiAsk(request, env);
+        resp = await handlePaperAiAsk(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/user/preferences") {
         resp = await handleUpdatePreferences(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/session") {
-        resp = await handleCreateSession(request, env);
+        resp = await handleCreateSession(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/tts/fish") {
         resp = await handleFishTts(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/tool") {
@@ -5568,6 +7709,13 @@ export default {
         })
       );
       return finish(jsonResponse({ ok: false, error: "Internal server error" }, 500));
+    }
+  },
+  async scheduled(event, env, ctx) {
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(runMaintenanceAndMaterialize(env));
+    } else {
+      await runMaintenanceAndMaterialize(env);
     }
   },
 };
