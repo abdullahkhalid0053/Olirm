@@ -425,7 +425,7 @@
       if (!btn || !fill || !label) return;
 
       const HOLD_MS = 900;
-      const targetHref = btn.dataset.holdHref || "./voice-app.html";
+      const targetHref = btn.dataset.holdHref || "./app";
       const idleLabel = label.textContent || "Get Olirm";
       let rafId = null;
       let startTime = 0;

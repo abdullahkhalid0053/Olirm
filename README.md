@@ -3,7 +3,7 @@
 **Olirm** (pronounced *"Oh-lirm"*) is a real-time AI voice assistant, live translator, and FAST-NUCES past papers study tutor built for natural spoken conversations in **English** and **Roman Urdu / Urdu**.
 
 - **Website:** [https://olirm.pages.dev/](https://olirm.pages.dev/)
-- **Voice & Past Papers App:** [https://olirm.pages.dev/voice-app.html](https://olirm.pages.dev/voice-app.html)
+- **Voice & Past Papers App:** [https://olirm.pages.dev/app](https://olirm.pages.dev/app)
 
 ---
 

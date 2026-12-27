@@ -1,4 +1,4 @@
-const CACHE_NAME = "olirm-shell-v45";
+const CACHE_NAME = "olirm-shell-v46";
 const STATIC_ASSETS = [
   "./manifest.webmanifest",
   "./icon-192.png?v=9",
@@ -46,6 +46,7 @@ self.addEventListener("fetch", (event) => {
 
   const isNavOrCode =
     req.mode === "navigate" ||
+    url.pathname === "/app" ||
     url.pathname.endsWith("/") ||
     url.pathname.endsWith(".html") ||
     url.pathname.endsWith(".js");
@@ -53,6 +54,7 @@ self.addEventListener("fetch", (event) => {
   if (isNavOrCode) {
     const isHtmlNav =
       req.mode === "navigate" ||
+      url.pathname === "/app" ||
       url.pathname.endsWith("/") ||
       url.pathname.endsWith(".html");
     const netFetch = fetch(req).then((resp) => {
