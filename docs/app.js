@@ -1924,6 +1924,7 @@
         resFilesView.classList.add("hidden");
         resFolderView.classList.remove("hidden");
         resFolderView.textContent = "";
+        resFolderView.scrollTop = 0;
         if (resSearchInput) {
           resSearchInput.placeholder = "Filter bookmarked papers...";
           resSearchInput.setAttribute("aria-label", "Filter bookmarked papers");
@@ -1943,13 +1944,15 @@
           );
           return;
         }
+        const frag = document.createDocumentFragment();
         const hint = document.createElement("div");
         hint.className = "res-folder-hint";
         hint.textContent = "Double-click any bookmarked paper to ask Olirm AI about it.";
-        resFolderView.appendChild(hint);
+        frag.appendChild(hint);
         for (const item of saved) {
-          resFolderView.appendChild(buildPdfCard(item, item.folderLabel || ""));
+          frag.appendChild(buildPdfCard(item, item.folderLabel || ""));
         }
+        resFolderView.appendChild(frag);
         return;
       }
       if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
@@ -1969,12 +1972,14 @@
       const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
       if (q) {
         resFolderView.classList.remove("hidden"); resFilesView.classList.add("hidden"); resFolderView.textContent = "";
+        resFolderView.scrollTop = 0;
+        const frag = document.createDocumentFragment();
         let matches = 0;
         if (!activeCampusId) {
           for (const campusOption of campuses) {
             if (!String(campusOption.name || "").toLowerCase().includes(q)) continue;
             const count = countCampusPapers(campusOption.id);
-            appendResourceCard(resFolderView, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
+            appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
             matches += 1;
           }
         } else {
@@ -1984,51 +1989,59 @@
             const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
             for (const f of resourceFilesForCampus(folder)) {
               const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
-              if (folderMatch || hay.includes(q)) { resFolderView.appendChild(buildPdfCard(f, fname)); matches += 1; }
+              if (folderMatch || hay.includes(q)) { frag.appendChild(buildPdfCard(f, fname)); matches += 1; }
             }
           }
         }
         if (!matches) {
-          appendResourceEmpty(resFolderView, activeCampusId ? "No courses or PDFs match that filter in this campus." : "No campuses match that filter.");
+          appendResourceEmpty(frag, activeCampusId ? "No courses or PDFs match that filter in this campus." : "No campuses match that filter.");
         }
+        resFolderView.appendChild(frag);
         return;
       }
       if (activeResourceFolder) {
         resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
+        resFilesHost.scrollTop = 0;
         if (resBackBtn) resBackBtn.textContent = "\u2190 Courses";
         const files = resourceFilesForCampus(activeResourceFolder);
-        if (!files.length) appendResourceEmpty(resFilesHost, "No past papers are available in this course for this campus.");
-        for (const f of files) resFilesHost.appendChild(buildPdfCard(f, ""));
+        const frag = document.createDocumentFragment();
+        if (!files.length) appendResourceEmpty(frag, "No past papers are available in this course for this campus.");
+        for (const f of files) frag.appendChild(buildPdfCard(f, ""));
+        resFilesHost.appendChild(frag);
         return;
       }
       resFilesView.classList.add("hidden"); resFolderView.classList.remove("hidden"); resFolderView.textContent = "";
+      resFolderView.scrollTop = 0;
+      const frag = document.createDocumentFragment();
       if (!activeCampusId) {
         const hint = document.createElement("div"); hint.className = "res-folder-hint";
         hint.textContent = "Choose a campus to browse its course folders and past papers.";
-        resFolderView.appendChild(hint);
+        frag.appendChild(hint);
         for (const campusOption of campuses) {
           const count = countCampusPapers(campusOption.id);
-          appendResourceCard(resFolderView, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
+          appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
         }
-        if (!campuses.length) appendResourceEmpty(resFolderView, "No campus folders are available yet.");
+        if (!campuses.length) appendResourceEmpty(frag, "No campus folders are available yet.");
+        resFolderView.appendChild(frag);
         return;
       }
       const campusBack = document.createElement("button");
       campusBack.type = "button"; campusBack.className = "chat-back-btn res-campus-back-inline";
       campusBack.textContent = "\u2190 Back to campuses";
       campusBack.addEventListener("click", showResourceCampuses);
-      resFolderView.appendChild(campusBack);
+      frag.appendChild(campusBack);
       const hint = document.createElement("div"); hint.className = "res-folder-hint";
       hint.textContent = `Choose a course to see its past papers from ${campus ? campus.name : "this campus"}.`;
-      resFolderView.appendChild(hint);
+      frag.appendChild(hint);
       let courseCount = 0;
       for (const folder of resourcesManifest.folders) {
         const files = resourceFilesForCampus(folder);
         if (!files.length) continue;
         courseCount += 1;
-        appendResourceCard(resFolderView, String(folder.name || "Folder"), String(folder.subtitle || "Past Papers"), files.length, () => openResourceFolder(folder));
+        appendResourceCard(frag, String(folder.name || "Folder"), String(folder.subtitle || "Past Papers"), files.length, () => openResourceFolder(folder));
       }
-      if (!courseCount) appendResourceEmpty(resFolderView, `No past papers are currently available for ${campus ? campus.name : "this campus"}.`);
+      if (!courseCount) appendResourceEmpty(frag, `No past papers are currently available for ${campus ? campus.name : "this campus"}.`);
+      resFolderView.appendChild(frag);
     }
 
     async function loadResourcesManifest() {
@@ -2058,6 +2071,10 @@
       if (activeBtn) activeBtn.classList.add("active");
     }
 
+    function isDrawerOpen() {
+      return Boolean(accountPopover && !accountPopover.classList.contains("hidden"));
+    }
+
     function openRailPanel(panelName, focusSearch = false) {
       if (!accountPopover) return;
       if (activePanelName === panelName && !accountPopover.classList.contains("hidden") && !focusSearch) {
@@ -2065,6 +2082,7 @@
         return;
       }
       activePanelName = panelName;
+      accountPopover.classList.toggle("is-resources-panel", panelName === "resources");
       const titles = {
         chats: "CHAT HISTORY",
         resources: "PAST PAPERS & PDFS",
@@ -2116,6 +2134,7 @@
         : accountPopover.classList.contains("hidden");
       if (!open) {
         accountPopover.classList.add("hidden");
+        accountPopover.classList.remove("is-resources-panel");
         if (drawerBackdrop) drawerBackdrop.classList.add("hidden");
         activePanelName = "";
         setRailActive("");
@@ -2129,7 +2148,16 @@
     if (resTabSavedBtn) resTabSavedBtn.addEventListener("click", (e) => { e.stopPropagation(); setResourceViewTab("bookmarked"); });
     if (resBackBtn) resBackBtn.addEventListener("click", () => showResourceFolders());
     if (resCampusHomeBtn) resCampusHomeBtn.addEventListener("click", () => showResourceCampuses());
-    if (resSearchInput) resSearchInput.addEventListener("input", () => renderResources());
+    let resSearchTimer = null;
+    if (resSearchInput) {
+      resSearchInput.addEventListener("input", () => {
+        if (resSearchTimer) clearTimeout(resSearchTimer);
+        resSearchTimer = setTimeout(() => {
+          resSearchTimer = null;
+          renderResources();
+        }, 90);
+      });
+    }
     if (railDesignBtn) railDesignBtn.addEventListener("click", (e) => { e.stopPropagation(); openRailPanel("design", false); });
     if (railVoiceBtn) railVoiceBtn.addEventListener("click", (e) => { e.stopPropagation(); openRailPanel("voice", false); });
     if (railHistoryBtn) railHistoryBtn.addEventListener("click", (e) => { e.stopPropagation(); openRailPanel("chats", false); });
@@ -5063,7 +5091,7 @@
 
       function drawWave(now) {
         requestAnimationFrame(drawWave);
-        if (document.hidden || (appShell && appShell.classList.contains("hidden"))) return;
+        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive)) return;
         if (!callLive && now && now - lastWaveTs < 33) return;
         lastWaveTs = now || performance.now();
         const w = waveCanvas.width;
@@ -5661,17 +5689,24 @@
           playMascotSfx(activeTheme || "light", nextEmo);
         });
       }
+      let cachedWrapRect = null;
+      let cachedWrapRectAt = 0;
+      window.addEventListener("resize", () => { cachedWrapRect = null; }, { passive: true });
       window.addEventListener("pointermove", (e) => {
-        if (!wrap) return;
-        const rect = wrap.getBoundingClientRect();
-        pointerX = e.clientX - rect.left;
-        pointerY = e.clientY - rect.top;
-        tilt = Math.max(-0.16, Math.min(0.16, ((e.clientX - (rect.left + rect.width / 2)) / 360) * 0.18));
-      });
+        if (!wrap || e.pointerType === "touch" || isDrawerOpen() || document.hidden) return;
+        const now = performance.now();
+        if (!cachedWrapRect || now - cachedWrapRectAt > 500) {
+          cachedWrapRect = wrap.getBoundingClientRect();
+          cachedWrapRectAt = now;
+        }
+        pointerX = e.clientX - cachedWrapRect.left;
+        pointerY = e.clientY - cachedWrapRect.top;
+        tilt = Math.max(-0.16, Math.min(0.16, ((e.clientX - (cachedWrapRect.left + cachedWrapRect.width / 2)) / 360) * 0.18));
+      }, { passive: true });
 
       function renderFrame(now) {
         requestAnimationFrame(renderFrame);
-        if (document.hidden || (appShell && appShell.classList.contains("hidden"))) return;
+        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive)) return;
         const dt = lastFrameTs ? Math.min(0.05, Math.max(0.008, ((now || performance.now()) - lastFrameTs) / 1000)) : 0.016;
         lastFrameTs = now || performance.now();
         elapsed += dt;
@@ -6644,7 +6679,7 @@
       let lastAmbTs = 0;
       function renderAmbient(now) {
         requestAnimationFrame(renderAmbient);
-        if (document.hidden) return;
+        if (document.hidden || isDrawerOpen()) return;
         const authOn = authShell && !authShell.classList.contains("hidden");
         if (authOn) {
           ctx.clearRect(0, 0, w, h);

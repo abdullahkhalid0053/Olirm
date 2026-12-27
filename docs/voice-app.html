@@ -515,8 +515,10 @@
       flex: 1;
       overflow-y: auto;
       contain: layout style paint;
-      overscroll-behavior: contain;
+      touch-action: pan-y;
+      overscroll-behavior-y: contain;
       -webkit-overflow-scrolling: touch;
+      transform: translateZ(0);
     }
     .chat-row {
       width: 100%;
@@ -1988,8 +1990,10 @@
       scrollbar-width: thin;
       scrollbar-color: rgba(22, 20, 18, 0.22) transparent;
       contain: layout style paint;
-      overscroll-behavior: contain;
+      touch-action: pan-y;
+      overscroll-behavior-y: contain;
       -webkit-overflow-scrolling: touch;
+      transform: translateZ(0);
     }
     .drawer-card-scroll::-webkit-scrollbar {
       width: 6px;
@@ -2532,12 +2536,15 @@
     .res-file-card {
       cursor: pointer;
       user-select: none;
-      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
     }
-    .res-file-card:hover {
-      border-color: var(--accent);
-      transform: translateY(-1px);
-      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+    @media (hover: hover) and (pointer: fine) {
+      .res-file-card {
+        transition: transform 0.14s ease, border-color 0.14s ease;
+      }
+      .res-file-card:hover {
+        border-color: var(--accent);
+        transform: translateY(-1px);
+      }
     }
     .paper-ai-folder-bar {
       display: flex;
@@ -2776,8 +2783,10 @@
       flex-direction: column;
       gap: 10px;
       contain: layout style paint;
-      overscroll-behavior: contain;
+      touch-action: pan-y;
+      overscroll-behavior-y: contain;
       -webkit-overflow-scrolling: touch;
+      transform: translateZ(0);
     }
     .paper-msg {
       max-width: 92%;
@@ -3038,9 +3047,12 @@
       .caller-backdrop-word { font-size: clamp(3.6rem, 20vw, 6.4rem); }
       .top-mode-chip { display: none; }
     }
-    .res-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1; min-height: 0; padding-right: 2px; contain: layout style paint; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-    .res-folder-card { display: flex; align-items: center; gap: 11px; width: 100%; padding: 11px 12px; border-radius: 13px; border: 1px solid var(--border); background: var(--card); color: var(--text); text-align: left; cursor: pointer; transition: border-color 0.16s ease, transform 0.14s ease, background 0.16s ease; }
-    .res-folder-card:hover { border-color: var(--border-strong); background: var(--surface); transform: translateY(-1px); }
+    .res-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1; min-height: 0; padding-right: 2px; contain: layout style paint; touch-action: pan-y; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; transform: translateZ(0); will-change: scroll-position; }
+    .res-folder-card { display: flex; align-items: center; gap: 11px; width: 100%; padding: 11px 12px; border-radius: 13px; border: 1px solid var(--border); background: var(--card); color: var(--text); text-align: left; cursor: pointer; }
+    @media (hover: hover) and (pointer: fine) {
+      .res-folder-card { transition: border-color 0.14s ease, transform 0.14s ease, background 0.14s ease; }
+      .res-folder-card:hover { border-color: var(--border-strong); background: var(--surface); transform: translateY(-1px); }
+    }
     .res-folder-icon { width: 34px; height: 34px; border-radius: 10px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); color: var(--brand-blue); }
     .res-folder-meta { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
     .res-folder-name { font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -3160,8 +3172,6 @@
     }
 
     /* --- Cards, Showcase Footers, Chat Bubbles & Inputs (No nested backdrop-filter for 60fps scroll) --- */
-    .res-folder-card,
-    .res-file-card,
     .chat-row,
     .chat-bubble.assistant,
     .paper-msg.assistant,
@@ -3171,6 +3181,49 @@
       background: var(--jelly-glass);
       border: var(--jelly-rim);
       box-shadow: var(--jelly-shadow-sm);
+    }
+    /* Smooth 60fps Past Papers panel & lightweight single-layer cards */
+    .side-drawer.is-resources-panel {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(246, 250, 255, 0.94) 100%);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      contain: layout style;
+    }
+    .res-folder-card,
+    .res-file-card {
+      background: rgba(255, 255, 255, 0.92);
+      border: 1px solid rgba(22, 20, 18, 0.09);
+      box-shadow: 0 2px 6px rgba(14, 34, 72, 0.07);
+      content-visibility: auto;
+      contain: layout style paint;
+    }
+    .res-folder-card {
+      contain-intrinsic-size: auto 62px;
+    }
+    .res-file-card {
+      contain-intrinsic-size: auto 84px;
+    }
+    @media (hover: none), (pointer: coarse) {
+      .side-drawer {
+        background: rgba(255, 255, 255, 0.95);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+      .res-folder-card,
+      .res-file-card,
+      .chat-row,
+      .design-option.showcase-card,
+      .acc-chip.showcase-card {
+        transition: none !important;
+      }
+      .res-folder-card:hover,
+      .res-file-card:hover,
+      .chat-row:hover,
+      .design-option.showcase-card:hover,
+      .acc-chip.showcase-card:hover {
+        transform: none !important;
+        box-shadow: 0 2px 6px rgba(14, 34, 72, 0.07) !important;
+      }
     }
     .showcase-body {
       background: linear-gradient(180deg, rgba(255, 255, 255, 0.80) 0%, rgba(255, 255, 255, 0.56) 100%);
@@ -4460,6 +4513,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=40" defer></script>
+  <script src="./app.js?v=41" defer></script>
 </body>
 </html>
