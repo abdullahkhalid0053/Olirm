@@ -40,12 +40,25 @@
 
     const THEME_STORAGE_KEY = "nuvos_design_theme";
     const GUEST_MODE_STORAGE_KEY = "olirm_guest_mode";
+    const ONBOARDED_STORAGE_KEY = "olirm_onboarded";
     const GUEST_BOOKMARKS_STORAGE_KEY = "olirm_guest_bookmarks_v1";
     const GUEST_CHATS_STORAGE_KEY = "olirm_guest_chats_v1";
+    const DRAFTS_STORAGE_KEY = "olirm_drafts_v1";
+    const TOUR_DONE_STORAGE_KEY = "olirm_tour_done_v1";
     const MAX_GUEST_CHATS = 10;
     let guestMode = false;
     let currentUser = null;
     let resViewTab = "all";
+    let resTypeFilter = "all";
+    let resYearFilterValue = "";
+    let chatFilterValue = "all";
+    let chatBulkMode = false;
+    let bmBulkMode = false;
+    let selectedChatIds = new Set();
+    let selectedBookmarkKeys = new Set();
+    let lastLoadedChats = [];
+    let signupStep = 1;
+    let _applyingDeepLink = false;
     const THEME_META_COLORS = {
       light: "#78c4f4",
       cosmic: "#9f7aea",
@@ -679,15 +692,63 @@
       if (cls) el.classList.add(cls);
     }
 
+    function getUserLocale() {
+      try {
+        return (navigator.languages && navigator.languages[0]) || navigator.language || "en-PK";
+      } catch (_) {
+        return "en-PK";
+      }
+    }
+
+    function formatLocaleDateTime(ts) {
+      const n = Number(ts || 0);
+      if (!n) return "";
+      try {
+        return new Intl.DateTimeFormat(getUserLocale(), {
+          dateStyle: "medium",
+          timeStyle: "short",
+        }).format(new Date(n));
+      } catch (_) {
+        return new Date(n).toLocaleString();
+      }
+    }
+
+    function formatRelativeTime(ts) {
+      const n = Number(ts || 0);
+      if (!n) return "";
+      try {
+        const diffSec = Math.round((n - Date.now()) / 1000);
+        const abs = Math.abs(diffSec);
+        const rtf = new Intl.RelativeTimeFormat(getUserLocale(), { numeric: "auto" });
+        if (abs < 60) return rtf.format(diffSec, "second");
+        if (abs < 3600) return rtf.format(Math.round(diffSec / 60), "minute");
+        if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), "hour");
+        return rtf.format(Math.round(diffSec / 86400), "day");
+      } catch (_) {
+        return formatShortTime(n);
+      }
+    }
+
+    function formatCurrencyByCountry(amount, currencyCode) {
+      const locale = getUserLocale();
+      const inferred = currencyCode || (locale.toUpperCase().includes("PK") ? "PKR" : locale.toUpperCase().includes("GB") ? "GBP" : "USD");
+      try {
+        return new Intl.NumberFormat(locale, { style: "currency", currency: inferred }).format(Number(amount || 0));
+      } catch (_) {
+        return `${inferred} ${Number(amount || 0).toFixed(2)}`;
+      }
+    }
+
     function formatShortTime(ts) {
       const n = Number(ts || 0);
       if (!n) return "";
       try {
         const d = new Date(n);
+        const locale = getUserLocale();
         const sameDay = d.toDateString() === new Date().toDateString();
         return sameDay
-          ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-          : d.toLocaleDateString([], { month: "short", day: "numeric" });
+          ? new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(d)
+          : new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(d);
       } catch (_) {
         return "";
       }
@@ -741,7 +802,7 @@
 
     function formatChatTranscriptText(conversation, messages) {
       const title = String((conversation && conversation.title) || "Olirm Voice Conversation");
-      const savedAt = new Date().toLocaleString();
+      const savedAt = formatLocaleDateTime(Date.now());
       const lines = [
         "Olirm Voice Chat Transcript",
         "===========================",
@@ -755,7 +816,7 @@
       } else {
         messages.forEach((msg) => {
           const role = msg && msg.role === "user" ? "You" : "Olirm";
-          const ts = msg && msg.created_at ? new Date(Number(msg.created_at)).toLocaleString() : "";
+          const ts = msg && msg.created_at ? formatLocaleDateTime(Number(msg.created_at)) : "";
           const header = ts ? `[${ts}] ${role}:` : `${role}:`;
           lines.push(header);
           lines.push(String((msg && msg.content) || ""));
@@ -937,19 +998,60 @@
       return candidate;
     }
 
+    function matchesChatFilter(c) {
+      if (!c) return false;
+      if (chatFilterValue === "paper") return /^paper\s*ai\s*[:·-]/i.test(String(c.title || ""));
+      if (chatFilterValue === "voice") return !/^paper\s*ai\s*[:·-]/i.test(String(c.title || ""));
+      if (chatFilterValue === "7d") {
+        const ts = Number(c.updated_at || c.created_at || 0);
+        return ts >= Date.now() - 7 * 24 * 60 * 60 * 1000;
+      }
+      return true;
+    }
+
+    function updateChatBulkBar() {
+      const bar = document.getElementById("chatBulkBar");
+      const cnt = document.getElementById("chatBulkCount");
+      const toggleBtn = document.getElementById("chatBulkToggleBtn");
+      if (bar) bar.classList.toggle("hidden", !chatBulkMode);
+      if (toggleBtn) toggleBtn.classList.toggle("is-active", chatBulkMode);
+      if (cnt) cnt.textContent = `${selectedChatIds.size} selected`;
+    }
+
     function renderChatRows(items) {
       if (!chatListHost) return;
+      lastLoadedChats = Array.isArray(items) ? items.slice() : [];
+      const visible = lastLoadedChats.filter(matchesChatFilter);
       chatListHost.textContent = "";
-      if (!Array.isArray(items) || !items.length) {
-        renderChatEmpty("No conversations yet. Tap Start Call to create your first chat.");
+      updateChatBulkBar();
+      if (!visible.length) {
+        renderChatEmpty(
+          lastLoadedChats.length
+            ? "No conversations match that filter."
+            : "No conversations yet. Tap Start Call to create your first chat."
+        );
         return;
       }
       const usedTitles = new Set();
-      items.forEach((c) => {
+      visible.forEach((c) => {
         const convId = String(c.id || "");
         const shortTitle = buildShortUniqueChatTitle(c.title || "", convId, usedTitles);
         const wrap = document.createElement("div");
-        wrap.className = "chat-row-wrap";
+        wrap.className = "chat-row-wrap" + (chatBulkMode ? " is-bulk" : "");
+        if (chatBulkMode) {
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.className = "bulk-check";
+          chk.checked = selectedChatIds.has(convId);
+          chk.setAttribute("aria-label", `Select ${shortTitle}`);
+          chk.addEventListener("change", (ev) => {
+            ev.stopPropagation();
+            if (chk.checked) selectedChatIds.add(convId);
+            else selectedChatIds.delete(convId);
+            updateChatBulkBar();
+          });
+          wrap.appendChild(chk);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chat-row";
@@ -967,7 +1069,15 @@
         btn.appendChild(t);
         btn.appendChild(p);
         btn.appendChild(m);
-        btn.addEventListener("click", () => openChatThread(convId, shortTitle));
+        btn.addEventListener("click", () => {
+          if (chatBulkMode) {
+            if (selectedChatIds.has(convId)) selectedChatIds.delete(convId);
+            else selectedChatIds.add(convId);
+            renderChatRows(lastLoadedChats);
+            return;
+          }
+          openChatThread(convId, shortTitle);
+        });
 
         const actionsWrap = document.createElement("div");
         actionsWrap.className = "chat-row-actions";
@@ -997,7 +1107,7 @@
         actionsWrap.appendChild(saveBtn);
         actionsWrap.appendChild(delBtn);
         wrap.appendChild(btn);
-        wrap.appendChild(actionsWrap);
+        if (!chatBulkMode) wrap.appendChild(actionsWrap);
         chatListHost.appendChild(wrap);
       });
     }
@@ -1799,9 +1909,85 @@
       });
     }
 
-    function buildPdfCard(fileItem, folderLabel) {
+    function extractPaperYear(fileItem) {
+      const text = `${(fileItem && fileItem.title) || ""} ${(fileItem && fileItem.file) || ""}`;
+      const m = text.match(/\b(20[12]\d)\b/);
+      return m ? m[1] : "";
+    }
+
+    function matchesResourceFilters(fileItem) {
+      if (!fileItem) return false;
+      const hay = `${fileItem.title || ""} ${fileItem.file || ""}`.toLowerCase();
+      if (resTypeFilter !== "all") {
+        if (resTypeFilter === "mid" && !/\b(mid|sessional|midterm)\b/.test(hay)) return false;
+        if (resTypeFilter === "final" && !/\bfinal\b/.test(hay)) return false;
+        if (resTypeFilter === "quiz" && !/\bquiz\b/.test(hay)) return false;
+        if (resTypeFilter === "lab" && !/\blab\b/.test(hay)) return false;
+        if (resTypeFilter === "solution" && !/\b(sol|solution|solved|key)\b/.test(hay)) return false;
+      }
+      if (resYearFilterValue) {
+        if (extractPaperYear(fileItem) !== resYearFilterValue) return false;
+      }
+      return true;
+    }
+
+    function populateResourceYears() {
+      const sel = document.getElementById("resYearFilter");
+      if (!sel || !resourcesManifest || !Array.isArray(resourcesManifest.folders)) return;
+      const years = new Set();
+      resourcesManifest.folders.forEach((folder) => {
+        (folder.files || []).forEach((f) => {
+          const y = extractPaperYear(f);
+          if (y) years.add(y);
+        });
+      });
+      const sorted = Array.from(years).sort((a, b) => b.localeCompare(a));
+      const prev = sel.value || resYearFilterValue;
+      sel.textContent = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All Years";
+      sel.appendChild(allOpt);
+      sorted.forEach((y) => {
+        const opt = document.createElement("option");
+        opt.value = y;
+        opt.textContent = y;
+        sel.appendChild(opt);
+      });
+      if (prev && sorted.includes(prev)) sel.value = prev;
+    }
+
+    function updateBookmarkBulkBar() {
+      const bar = document.getElementById("bmBulkBar");
+      const cnt = document.getElementById("bmBulkCount");
+      const toggleBtn = document.getElementById("bmBulkToggleBtn");
+      if (toggleBtn) {
+        toggleBtn.classList.toggle("hidden", resViewTab !== "bookmarked");
+        toggleBtn.classList.toggle("is-active", bmBulkMode && resViewTab === "bookmarked");
+      }
+      if (bar) bar.classList.toggle("hidden", !(bmBulkMode && resViewTab === "bookmarked"));
+      if (cnt) cnt.textContent = `${selectedBookmarkKeys.size} selected`;
+    }
+
+    function buildPdfCard(fileItem, folderLabel, allowBulkCheck = false) {
       const card = document.createElement("div"); card.className = "res-file-card";
       card.title = "Double-click to ask Olirm AI about this paper";
+      const bookmarkKey = getPaperBookmarkKey(fileItem, folderLabel);
+      if (allowBulkCheck && bmBulkMode) {
+        card.classList.add("is-bulk");
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.className = "bulk-check";
+        chk.checked = selectedBookmarkKeys.has(bookmarkKey);
+        chk.setAttribute("aria-label", `Select ${fileItem.title || fileItem.file || "paper"}`);
+        chk.addEventListener("change", (ev) => {
+          ev.stopPropagation();
+          if (chk.checked) selectedBookmarkKeys.add(bookmarkKey);
+          else selectedBookmarkKeys.delete(bookmarkKey);
+          updateBookmarkBulkBar();
+        });
+        card.appendChild(chk);
+      }
       const title = document.createElement("div"); title.className = "res-file-title";
       title.textContent = String(fileItem.title || fileItem.file || "PDF"); card.appendChild(title);
       const meta = document.createElement("div"); meta.className = "res-file-meta";
@@ -1809,7 +1995,6 @@
       info.textContent = (folderLabel ? folderLabel + " · " : "") + formatPdfSize(fileItem.size_kb); meta.appendChild(info);
       const actions = document.createElement("div"); actions.className = "res-actions";
       const href = String(fileItem.path || "");
-      const bookmarkKey = getPaperBookmarkKey(fileItem, folderLabel);
       const bmBtn = document.createElement("button");
       bmBtn.type = "button";
       const alreadyBm = isPaperBookmarked(bookmarkKey);
@@ -1919,6 +2104,7 @@
     function renderResources() {
       if (!resFolderView || !resFilesHost) return;
       updateBookmarkCountUi();
+      updateBookmarkBulkBar();
       if (resViewTab === "bookmarked") {
         if (resCampusHead) resCampusHead.classList.add("hidden");
         resFilesView.classList.add("hidden");
@@ -1931,6 +2117,7 @@
         }
         const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
         const saved = loadBookmarkedPapers().filter((b) => {
+          if (!matchesResourceFilters(b)) return false;
           if (!q) return true;
           const hay = (String(b.title || "") + " " + String(b.file || "") + " " + String(b.folderLabel || "")).toLowerCase();
           return hay.includes(q);
@@ -1938,7 +2125,7 @@
         if (!saved.length) {
           appendResourceEmpty(
             resFolderView,
-            q
+            q || resTypeFilter !== "all" || resYearFilterValue
               ? "No bookmarked papers match that filter."
               : "No bookmarked papers yet. Tap ☆ on any past paper to save it locally here."
           );
@@ -1950,7 +2137,7 @@
         hint.textContent = "Double-click any bookmarked paper to ask Olirm AI about it.";
         frag.appendChild(hint);
         for (const item of saved) {
-          frag.appendChild(buildPdfCard(item, item.folderLabel || ""));
+          frag.appendChild(buildPdfCard(item, item.folderLabel || "", true));
         }
         resFolderView.appendChild(frag);
         return;
@@ -1970,14 +2157,15 @@
         resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
       }
       const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
-      if (q) {
+      const hasPaperFilter = resTypeFilter !== "all" || Boolean(resYearFilterValue);
+      if (q || (activeCampusId && hasPaperFilter)) {
         resFolderView.classList.remove("hidden"); resFilesView.classList.add("hidden"); resFolderView.textContent = "";
         resFolderView.scrollTop = 0;
         const frag = document.createDocumentFragment();
         let matches = 0;
         if (!activeCampusId) {
           for (const campusOption of campuses) {
-            if (!String(campusOption.name || "").toLowerCase().includes(q)) continue;
+            if (q && !String(campusOption.name || "").toLowerCase().includes(q)) continue;
             const count = countCampusPapers(campusOption.id);
             appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
             matches += 1;
@@ -1986,15 +2174,16 @@
           const searchFolders = activeResourceFolder ? [activeResourceFolder] : resourcesManifest.folders;
           for (const folder of searchFolders) {
             const fname = String(folder.name || "");
-            const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const folderMatch = !q || (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
             for (const f of resourceFilesForCampus(folder)) {
+              if (!matchesResourceFilters(f)) continue;
               const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
               if (folderMatch || hay.includes(q)) { frag.appendChild(buildPdfCard(f, fname)); matches += 1; }
             }
           }
         }
         if (!matches) {
-          appendResourceEmpty(frag, activeCampusId ? "No courses or PDFs match that filter in this campus." : "No campuses match that filter.");
+          appendResourceEmpty(frag, activeCampusId ? "No courses or PDFs match those filters in this campus." : "No campuses match that filter.");
         }
         resFolderView.appendChild(frag);
         return;
@@ -2051,8 +2240,9 @@
         const resp = await fetch("./resources/manifest.json", { cache: "no-store" });
         if (!resp.ok) throw new Error("manifest " + resp.status);
         resourcesManifest = await resp.json();
+        populateResourceYears();
       } catch (_) { resourcesManifest = null; }
-      finally { resourcesLoading = false; renderResources(); }
+      finally { resourcesLoading = false; renderResources(); if (typeof syncDeepLinkHash === "function") syncDeepLinkHash(); }
     }
 
     function setRailActive(panelName) {
@@ -2115,6 +2305,7 @@
       } else if (panelName === "account") {
         if (drawerAuthActions) drawerAuthActions.classList.toggle("hidden", guestMode || !AUTH_REQUIRED);
         if (drawerGuestActions) drawerGuestActions.classList.toggle("hidden", !guestMode);
+        if (!guestMode && typeof loadActiveDevices === "function") loadActiveDevices();
       } else if (panelName === "resources") {
         loadResourcesManifest();
       } else if (isChat) {
@@ -2125,6 +2316,7 @@
           setTimeout(() => { try { chatSearchInput.focus(); } catch (_) {} }, 60);
         }
       }
+      if (typeof syncDeepLinkHash === "function") syncDeepLinkHash();
     }
 
     function toggleAccountPopover(forceOpen) {
@@ -4307,6 +4499,7 @@
       if (signupPane) signupPane.classList.toggle("hidden", currentAuthPane !== "signup");
       if (resetRequestPane) resetRequestPane.classList.toggle("hidden", currentAuthPane !== "reset_request");
       if (resetConfirmPane) resetConfirmPane.classList.toggle("hidden", currentAuthPane !== "reset_confirm");
+      if (currentAuthPane === "signup" && typeof setSignupStep === "function") setSignupStep(1);
       showAuthBanner(authMessage, "");
       showAuthBanner(signupMessage, "");
       showAuthBanner(resetRequestMessage, "");
@@ -4397,6 +4590,7 @@
     function enterApp(user, serverPrefs) {
       const enteringFromHidden = Boolean(appShell && appShell.classList.contains("hidden"));
       setStoredGuestMode(false);
+      try { localStorage.setItem(ONBOARDED_STORAGE_KEY, "1"); } catch (_) {}
       currentUser = user || null;
       if (user) setStoredUser(user);
       if (serverPrefs) {
@@ -6932,7 +7126,7 @@
           doneText: "✓ Going home",
           cancelToast: "Hold to go home",
           onConfirm: () => {
-            window.location.href = (homeBtn && homeBtn.dataset.holdHref) || "./";
+            window.location.href = (homeBtn && homeBtn.dataset.holdHref) || "./?home=1";
           },
         }
       );
@@ -7038,6 +7232,585 @@
         navigator.serviceWorker.register("./sw.js").catch(() => {});
       });
     }
+
+    // ===== Active Logged-In Devices (#8) =====
+    async function loadActiveDevices() {
+      const host = document.getElementById("activeDevicesList");
+      if (!host || guestMode || !AUTH_REQUIRED || !authToken) return;
+      host.textContent = "";
+      const loading = document.createElement("div");
+      loading.className = "chat-empty";
+      loading.textContent = "Loading active sessions...";
+      host.appendChild(loading);
+      try {
+        const edgeBase = await ensureAuthEdgeBase();
+        if (!edgeBase) return;
+        const resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
+          credentials: "include",
+          headers: buildApiHeaders(false, authToken),
+          cache: "no-store",
+        }, 5000);
+        if (resp.status === 401) { handleExpiredSession(); return; }
+        if (!resp.ok) throw new Error("sessions " + resp.status);
+        const data = await resp.json();
+        const list = Array.isArray(data.sessions) ? data.sessions : [];
+        host.textContent = "";
+        if (!list.length) {
+          const empty = document.createElement("div");
+          empty.className = "chat-empty";
+          empty.textContent = "No active sessions found.";
+          host.appendChild(empty);
+          return;
+        }
+        list.forEach((s) => {
+          const card = document.createElement("div");
+          card.className = "device-card";
+          const meta = document.createElement("div");
+          meta.className = "device-meta";
+          const name = document.createElement("div");
+          name.className = "device-name";
+          name.textContent = String(s.device_label || "Browser Session");
+          const sub = document.createElement("div");
+          sub.className = "device-sub";
+          const parts = [];
+          if (s.country) parts.push(s.country);
+          const seen = formatRelativeTime(s.last_seen_at || s.created_at);
+          if (seen) parts.push("Active " + seen);
+          sub.textContent = parts.join(" · ") || "Active session";
+          meta.appendChild(name);
+          meta.appendChild(sub);
+          card.appendChild(meta);
+          if (s.is_current) {
+            const pill = document.createElement("span");
+            pill.className = "device-pill";
+            pill.textContent = "This device";
+            card.appendChild(pill);
+          } else {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "device-revoke-btn";
+            btn.textContent = "Revoke";
+            btn.addEventListener("click", async () => {
+              btn.disabled = true;
+              btn.textContent = "...";
+              try {
+                const r = await fetchWithTimeout(`${edgeBase}/api/auth/sessions/revoke`, {
+                  method: "POST",
+                  credentials: "include",
+                  headers: buildApiHeaders(true, authToken),
+                  body: JSON.stringify({ session_id: s.session_id }),
+                }, 5000);
+                if (r.ok) loadActiveDevices();
+                else { btn.disabled = false; btn.textContent = "Revoke"; }
+              } catch (_) {
+                btn.disabled = false;
+                btn.textContent = "Revoke";
+              }
+            });
+            card.appendChild(btn);
+          }
+          host.appendChild(card);
+        });
+      } catch (_) {
+        host.textContent = "";
+        const errEl = document.createElement("div");
+        errEl.className = "chat-empty";
+        errEl.textContent = "Could not load active devices right now.";
+        host.appendChild(errEl);
+      }
+    }
+    const refreshDevicesBtn = document.getElementById("refreshDevicesBtn");
+    if (refreshDevicesBtn) refreshDevicesBtn.addEventListener("click", () => loadActiveDevices());
+
+    // ===== 2-Step Sign-Up (#25) =====
+    function setSignupStep(step) {
+      signupStep = step === 2 ? 2 : 1;
+      const p1 = document.getElementById("signupStep1Pane");
+      const p2 = document.getElementById("signupStep2Pane");
+      const pill1 = document.getElementById("signupStep1Pill");
+      const pill2 = document.getElementById("signupStep2Pill");
+      if (p1) p1.classList.toggle("hidden", signupStep !== 1);
+      if (p2) p2.classList.toggle("hidden", signupStep !== 2);
+      if (pill1) {
+        pill1.classList.toggle("is-active", signupStep === 1);
+        pill1.classList.toggle("is-done", signupStep === 2);
+      }
+      if (pill2) pill2.classList.toggle("is-active", signupStep === 2);
+    }
+    const signupNextBtn = document.getElementById("signupNextBtn");
+    const signupBackBtn = document.getElementById("signupBackBtn");
+    if (signupNextBtn) {
+      signupNextBtn.addEventListener("click", () => {
+        showAuthBanner(signupMessage, "");
+        const fullName = (signupNameInput && signupNameInput.value || "").trim();
+        const loginId = (signupIdInput && signupIdInput.value || "").trim();
+        if (!fullName) {
+          showAuthBanner(signupMessage, "Please enter your full name.", "error");
+          if (signupNameInput) signupNameInput.focus();
+          return;
+        }
+        if (!loginId || loginId.length < 3) {
+          showAuthBanner(signupMessage, "Please enter a valid email or Login ID (at least 3 characters).", "error");
+          if (signupIdInput) signupIdInput.focus();
+          return;
+        }
+        setSignupStep(2);
+        if (signupPasswordInput) setTimeout(() => { try { signupPasswordInput.focus(); } catch (_) {} }, 30);
+      });
+    }
+    if (signupBackBtn) signupBackBtn.addEventListener("click", () => setSignupStep(1));
+
+    // ===== Autosave & Restore Drafts (#24, never stores passwords) =====
+    (function setupDraftAutosave() {
+      const draftIds = [
+        "paperAiInput",
+        "paperQuickAskInput",
+        "loginIdInput",
+        "signupNameInput",
+        "signupIdInput",
+        "resetLoginIdInput",
+      ];
+      function readDrafts() {
+        try {
+          const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+          const parsed = raw ? JSON.parse(raw) : {};
+          return parsed && typeof parsed === "object" ? parsed : {};
+        } catch (_) {
+          return {};
+        }
+      }
+      function writeDrafts(obj) {
+        try { localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(obj)); } catch (_) {}
+      }
+      const initial = readDrafts();
+      draftIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (typeof initial[id] === "string" && initial[id] && !el.value) {
+          el.value = initial[id];
+        }
+        let t = null;
+        el.addEventListener("input", () => {
+          if (t) clearTimeout(t);
+          t = setTimeout(() => {
+            const d = readDrafts();
+            if (el.value) d[id] = el.value.slice(0, 1200);
+            else delete d[id];
+            writeDrafts(d);
+          }, 180);
+        });
+      });
+      function clearDraftKey(id) {
+        const d = readDrafts();
+        if (id in d) { delete d[id]; writeDrafts(d); }
+      }
+      if (paperAiForm) paperAiForm.addEventListener("submit", () => clearDraftKey("paperAiInput"));
+      if (paperQuickAskForm) paperQuickAskForm.addEventListener("submit", () => clearDraftKey("paperQuickAskInput"));
+      if (loginForm) loginForm.addEventListener("submit", () => clearDraftKey("loginIdInput"));
+      if (signupForm) signupForm.addEventListener("submit", () => { clearDraftKey("signupNameInput"); clearDraftKey("signupIdInput"); });
+      if (resetRequestForm) resetRequestForm.addEventListener("submit", () => clearDraftKey("resetLoginIdInput"));
+      const clearDraftsBtn = document.getElementById("clearDraftsBtn");
+      if (clearDraftsBtn) {
+        clearDraftsBtn.addEventListener("click", () => {
+          try { localStorage.removeItem(DRAFTS_STORAGE_KEY); } catch (_) {}
+          draftIds.forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+          clearDraftsBtn.textContent = "Drafts Cleared ✓";
+          setTimeout(() => { clearDraftsBtn.textContent = "Clear Saved Drafts"; }, 1600);
+        });
+      }
+    })();
+
+    // ===== Search Filters & Bulk Actions (#26, #29) =====
+    const chatFilterBar = document.getElementById("chatFilterBar");
+    if (chatFilterBar) {
+      chatFilterBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-chat-filter]");
+        if (!btn) return;
+        chatFilterValue = btn.getAttribute("data-chat-filter") || "all";
+        chatFilterBar.querySelectorAll("[data-chat-filter]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        renderChatRows(lastLoadedChats);
+      });
+    }
+    const chatBulkToggleBtn = document.getElementById("chatBulkToggleBtn");
+    const chatBulkDoneBtn = document.getElementById("chatBulkDoneBtn");
+    const chatBulkAllBtn = document.getElementById("chatBulkAllBtn");
+    const chatBulkExportBtn = document.getElementById("chatBulkExportBtn");
+    const chatBulkDeleteBtn = document.getElementById("chatBulkDeleteBtn");
+    if (chatBulkToggleBtn) {
+      chatBulkToggleBtn.addEventListener("click", () => {
+        chatBulkMode = !chatBulkMode;
+        if (!chatBulkMode) selectedChatIds.clear();
+        renderChatRows(lastLoadedChats);
+      });
+    }
+    if (chatBulkDoneBtn) {
+      chatBulkDoneBtn.addEventListener("click", () => {
+        chatBulkMode = false;
+        selectedChatIds.clear();
+        renderChatRows(lastLoadedChats);
+      });
+    }
+    if (chatBulkAllBtn) {
+      chatBulkAllBtn.addEventListener("click", () => {
+        const vis = lastLoadedChats.filter(matchesChatFilter);
+        const allSelected = vis.length > 0 && vis.every((c) => selectedChatIds.has(String(c.id || "")));
+        if (allSelected) vis.forEach((c) => selectedChatIds.delete(String(c.id || "")));
+        else vis.forEach((c) => selectedChatIds.add(String(c.id || "")));
+        renderChatRows(lastLoadedChats);
+      });
+    }
+    if (chatBulkExportBtn) {
+      chatBulkExportBtn.addEventListener("click", () => {
+        const chosen = lastLoadedChats.filter((c) => selectedChatIds.has(String(c.id || "")));
+        if (!chosen.length) return;
+        const lines = ["Olirm Exported Chat Summary", "===========================", ""];
+        chosen.forEach((c) => {
+          lines.push(`Title: ${c.title || "Conversation"}`);
+          lines.push(`Updated: ${formatLocaleDateTime(c.updated_at || c.created_at)}`);
+          lines.push(`Messages: ${c.message_count || 0}`);
+          if (c.preview) lines.push(`Preview: ${c.preview}`);
+          lines.push("---");
+        });
+        triggerTextFileDownload(`olirm-chats-export-${new Date().toISOString().slice(0, 10)}.txt`, lines.join("\n"));
+      });
+    }
+    if (chatBulkDeleteBtn) {
+      chatBulkDeleteBtn.addEventListener("click", async () => {
+        const ids = Array.from(selectedChatIds);
+        if (!ids.length) return;
+        for (const id of ids) {
+          await deleteChatConversation(id);
+        }
+        selectedChatIds.clear();
+        chatBulkMode = false;
+        updateChatBulkBar();
+      });
+    }
+
+    const resFilterBar = document.getElementById("resFilterBar");
+    const resYearFilter = document.getElementById("resYearFilter");
+    if (resFilterBar) {
+      resFilterBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-res-type]");
+        if (!btn) return;
+        resTypeFilter = btn.getAttribute("data-res-type") || "all";
+        resFilterBar.querySelectorAll("[data-res-type]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        renderResources();
+      });
+    }
+    if (resYearFilter) {
+      resYearFilter.addEventListener("change", () => {
+        resYearFilterValue = resYearFilter.value || "";
+        renderResources();
+      });
+    }
+    const bmBulkToggleBtn = document.getElementById("bmBulkToggleBtn");
+    const bmBulkDoneBtn = document.getElementById("bmBulkDoneBtn");
+    const bmBulkAllBtn = document.getElementById("bmBulkAllBtn");
+    const bmBulkExportBtn = document.getElementById("bmBulkExportBtn");
+    const bmBulkDeleteBtn = document.getElementById("bmBulkDeleteBtn");
+    if (bmBulkToggleBtn) {
+      bmBulkToggleBtn.addEventListener("click", () => {
+        bmBulkMode = !bmBulkMode;
+        if (!bmBulkMode) selectedBookmarkKeys.clear();
+        renderResources();
+      });
+    }
+    if (bmBulkDoneBtn) {
+      bmBulkDoneBtn.addEventListener("click", () => {
+        bmBulkMode = false;
+        selectedBookmarkKeys.clear();
+        renderResources();
+      });
+    }
+    if (bmBulkAllBtn) {
+      bmBulkAllBtn.addEventListener("click", () => {
+        const items = loadBookmarkedPapers();
+        const allSelected = items.length > 0 && items.every((b) => selectedBookmarkKeys.has(b.key));
+        if (allSelected) selectedBookmarkKeys.clear();
+        else items.forEach((b) => selectedBookmarkKeys.add(b.key));
+        renderResources();
+      });
+    }
+    if (bmBulkExportBtn) {
+      bmBulkExportBtn.addEventListener("click", () => {
+        const chosen = loadBookmarkedPapers().filter((b) => selectedBookmarkKeys.has(b.key));
+        if (!chosen.length) return;
+        const lines = ["Olirm Bookmarked Past Papers", "============================", ""];
+        chosen.forEach((b) => {
+          lines.push(`${b.title || b.file} (${b.folderLabel || "Past Papers"})`);
+          if (b.path) lines.push(`https://olirm.pages.dev/${String(b.path).replace(/^\/+/, "")}`);
+          lines.push("");
+        });
+        triggerTextFileDownload(`olirm-bookmarks-${new Date().toISOString().slice(0, 10)}.txt`, lines.join("\n"));
+      });
+    }
+    if (bmBulkDeleteBtn) {
+      bmBulkDeleteBtn.addEventListener("click", () => {
+        if (!selectedBookmarkKeys.size) return;
+        const remaining = loadBookmarkedPapers().filter((b) => !selectedBookmarkKeys.has(b.key));
+        saveBookmarkedPapers(remaining);
+        selectedBookmarkKeys.clear();
+        bmBulkMode = false;
+        renderResources();
+      });
+    }
+
+    // ===== Deep Links (#27) =====
+    function syncDeepLinkHash() {
+      if (_applyingDeepLink) return;
+      if (!activePanelName || !isDrawerOpen()) return;
+      const params = new URLSearchParams();
+      params.set("screen", activePanelName);
+      if (activePanelName === "resources") {
+        if (resViewTab === "bookmarked") params.set("tab", "bookmarked");
+        if (activeCampusId) params.set("campus", activeCampusId);
+        if (activeResourceFolder && activeResourceFolder.name) params.set("course", activeResourceFolder.name);
+      } else if (activePanelName === "chats" && viewingConversationId) {
+        params.set("id", viewingConversationId);
+      }
+      try {
+        history.replaceState(null, "", `${location.pathname}${location.search}#${params.toString()}`);
+      } catch (_) {}
+    }
+
+    function applyDeepLinkFromHash() {
+      const raw = String(location.hash || "").replace(/^#/, "");
+      if (!raw || raw.includes("auth_token") || raw.includes("auth_error") || raw.includes("reset_token")) return;
+      const params = new URLSearchParams(raw);
+      const screen = params.get("screen") || "";
+      if (!["chats", "resources", "design", "voice", "mode", "account"].includes(screen)) return;
+      if (appShell && appShell.classList.contains("hidden")) return;
+      _applyingDeepLink = true;
+      try {
+        openRailPanel(screen, false);
+        if (screen === "resources") {
+          const tab = params.get("tab");
+          const campus = params.get("campus");
+          const course = params.get("course");
+          if (tab === "bookmarked") setResourceViewTab("bookmarked");
+          if (campus) activeCampusId = campus;
+          if (course && resourcesManifest && Array.isArray(resourcesManifest.folders)) {
+            const match = resourcesManifest.folders.find((f) => String(f.name || "") === course);
+            if (match) activeResourceFolder = match;
+          }
+          renderResources();
+        } else if (screen === "chats") {
+          const cid = params.get("id");
+          if (cid) openChatThread(cid, "Conversation");
+        }
+      } finally {
+        _applyingDeepLink = false;
+      }
+    }
+    const drawerCopyLinkBtn = document.getElementById("drawerCopyLinkBtn");
+    if (drawerCopyLinkBtn) {
+      drawerCopyLinkBtn.addEventListener("click", async () => {
+        syncDeepLinkHash();
+        const urlStr = location.href;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(urlStr);
+          }
+          drawerCopyLinkBtn.textContent = "Copied ✓";
+          setTimeout(() => { drawerCopyLinkBtn.textContent = "Copy Link"; }, 1400);
+        } catch (_) {
+          drawerCopyLinkBtn.textContent = "Link Ready";
+          setTimeout(() => { drawerCopyLinkBtn.textContent = "Copy Link"; }, 1400);
+        }
+      });
+    }
+    window.addEventListener("hashchange", () => applyDeepLinkFromHash());
+    setTimeout(() => applyDeepLinkFromHash(), 350);
+
+    // ===== Command Palette (Ctrl+K / Cmd+K) (#21) =====
+    const cmdPaletteBackdrop = document.getElementById("cmdPaletteBackdrop");
+    const cmdPaletteModal = document.getElementById("cmdPaletteModal");
+    const cmdPaletteInput = document.getElementById("cmdPaletteInput");
+    const cmdPaletteList = document.getElementById("cmdPaletteList");
+    const cmdPaletteCloseBtn = document.getElementById("cmdPaletteCloseBtn");
+    const topCmdPaletteBtn = document.getElementById("topCmdPaletteBtn");
+    let cmdPaletteItems = [];
+    let cmdPaletteIdx = 0;
+
+    function buildCommandItems() {
+      const items = [
+        { label: "Start Voice Call", group: "Action", run: () => { if (!callLive) startCall(); } },
+        { label: "Open Past Papers & PDFs", group: "Screen", run: () => openRailPanel("resources", false) },
+        { label: "Open Chat History", group: "Screen", run: () => openRailPanel("chats", true) },
+        { label: "Open Themes & Design", group: "Screen", run: () => openRailPanel("design", false) },
+        { label: "Open Voice & Settings", group: "Screen", run: () => openRailPanel("voice", false) },
+        { label: "Open Call Modes", group: "Screen", run: () => openRailPanel("mode", false) },
+        { label: "Open Account & Devices", group: "Screen", run: () => openRailPanel("account", false) },
+        { label: "Ask Olirm Paper AI", group: "Action", run: () => openPaperAiBox({ folderName: activeResourceFolder ? activeResourceFolder.name : "" }, false) },
+        { label: "Replay Quick Tour", group: "Help", run: () => startOnboardingTour(true) },
+        { label: "Mode: FAST Guide", group: "Mode", run: () => { selectedCallMode = "assistant"; selectedVoice = getVoiceForMode("assistant"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
+        { label: "Mode: Past Papers Tutor", group: "Mode", run: () => { selectedCallMode = "tutor"; selectedVoice = getVoiceForMode("tutor"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
+        { label: "Mode: Live Translator", group: "Mode", run: () => { selectedCallMode = "translator"; selectedVoice = getVoiceForMode("translator"); refreshPickerChips(); saveScopedPreferences(); syncUserPreferencesToServer(); } },
+      ];
+      ["light", "sunset", "mint", "aurora", "pink", "ocean"].forEach((th) => {
+        const names = { light: "Azure", sunset: "Solara", mint: "Matrix", aurora: "Prism", pink: "Pulse", ocean: "Tide" };
+        items.push({
+          label: `Theme: ${names[th]}`,
+          group: "Theme",
+          run: () => { applyDesignTheme(th, true, false); saveScopedPreferences(); syncUserPreferencesToServer(); },
+        });
+      });
+      if (resourcesManifest && Array.isArray(resourcesManifest.campuses)) {
+        resourcesManifest.campuses.forEach((camp) => {
+          items.push({
+            label: `Campus: ${camp.name}`,
+            group: "Papers",
+            run: () => { activeCampusId = camp.id; activeResourceFolder = null; setResourceViewTab("all"); openRailPanel("resources", false); },
+          });
+        });
+      }
+      return items;
+    }
+
+    function renderCommandPaletteList() {
+      if (!cmdPaletteList) return;
+      const q = (cmdPaletteInput && cmdPaletteInput.value || "").trim().toLowerCase();
+      cmdPaletteItems = buildCommandItems().filter((it) =>
+        !q || it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q)
+      );
+      if (cmdPaletteIdx >= cmdPaletteItems.length) cmdPaletteIdx = 0;
+      cmdPaletteList.textContent = "";
+      if (!cmdPaletteItems.length) {
+        const empty = document.createElement("div");
+        empty.className = "cmdk-empty";
+        empty.textContent = "No matching commands.";
+        cmdPaletteList.appendChild(empty);
+        return;
+      }
+      cmdPaletteItems.forEach((it, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cmdk-item" + (idx === cmdPaletteIdx ? " is-selected" : "");
+        btn.setAttribute("role", "option");
+        const lbl = document.createElement("span");
+        lbl.textContent = it.label;
+        const grp = document.createElement("span");
+        grp.className = "cmdk-item-group";
+        grp.textContent = it.group;
+        btn.appendChild(lbl);
+        btn.appendChild(grp);
+        btn.addEventListener("click", () => {
+          closeCommandPalette();
+          it.run();
+        });
+        cmdPaletteList.appendChild(btn);
+      });
+    }
+
+    function openCommandPalette() {
+      if (!cmdPaletteModal || (appShell && appShell.classList.contains("hidden"))) return;
+      cmdPaletteIdx = 0;
+      if (cmdPaletteInput) cmdPaletteInput.value = "";
+      if (cmdPaletteBackdrop) cmdPaletteBackdrop.classList.remove("hidden");
+      cmdPaletteModal.classList.remove("hidden");
+      renderCommandPaletteList();
+      setTimeout(() => { try { if (cmdPaletteInput) cmdPaletteInput.focus(); } catch (_) {} }, 30);
+    }
+
+    function closeCommandPalette() {
+      if (cmdPaletteBackdrop) cmdPaletteBackdrop.classList.add("hidden");
+      if (cmdPaletteModal) cmdPaletteModal.classList.add("hidden");
+    }
+
+    if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", () => openCommandPalette());
+    if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", () => closeCommandPalette());
+    if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", () => closeCommandPalette());
+    if (cmdPaletteInput) {
+      cmdPaletteInput.addEventListener("input", () => { cmdPaletteIdx = 0; renderCommandPaletteList(); });
+      cmdPaletteInput.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          cmdPaletteIdx = (cmdPaletteIdx + 1) % Math.max(1, cmdPaletteItems.length);
+          renderCommandPaletteList();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          cmdPaletteIdx = (cmdPaletteIdx - 1 + Math.max(1, cmdPaletteItems.length)) % Math.max(1, cmdPaletteItems.length);
+          renderCommandPaletteList();
+        } else if (e.key === "Enter" && cmdPaletteItems[cmdPaletteIdx]) {
+          e.preventDefault();
+          const chosen = cmdPaletteItems[cmdPaletteIdx];
+          closeCommandPalette();
+          chosen.run();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          closeCommandPalette();
+        }
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "k") {
+        if (appShell && !appShell.classList.contains("hidden")) {
+          e.preventDefault();
+          if (cmdPaletteModal && !cmdPaletteModal.classList.contains("hidden")) closeCommandPalette();
+          else openCommandPalette();
+        }
+      } else if (e.key === "Escape" && cmdPaletteModal && !cmdPaletteModal.classList.contains("hidden")) {
+        closeCommandPalette();
+      }
+    });
+
+    // ===== Onboarding Tour (#22) =====
+    const tourBackdrop = document.getElementById("tourBackdrop");
+    const tourCard = document.getElementById("tourCard");
+    const tourStepBadge = document.getElementById("tourStepBadge");
+    const tourTitle = document.getElementById("tourTitle");
+    const tourBody = document.getElementById("tourBody");
+    const tourSkipBtn = document.getElementById("tourSkipBtn");
+    const tourNextBtn = document.getElementById("tourNextBtn");
+    const TOUR_STEPS = [
+      { title: "Live Voice Help", body: "Tap Start Call anytime for natural voice tutoring in English or Roman Urdu. Interrupt Olirm whenever you want." },
+      { title: "Past Papers & Paper AI", body: "Open the folder icon on the sidebar to browse 2,918+ papers by campus, filter by exam type/year, bookmark, or double-click any paper to ask Olirm AI." },
+      { title: "Quick Jump with Ctrl+K", body: "Press Ctrl+K (Cmd+K on Mac) anytime to jump to any campus, theme, call mode, voice, or chat." },
+      { title: "Your Themes & Devices", body: "Pick from 6 interactive worlds, manage logged-in devices under Account, and copy deep links straight from any drawer header." },
+    ];
+    let tourStepIdx = 0;
+
+    function finishTour() {
+      try { localStorage.setItem(TOUR_DONE_STORAGE_KEY, "1"); } catch (_) {}
+      if (tourBackdrop) tourBackdrop.classList.add("hidden");
+      if (tourCard) tourCard.classList.add("hidden");
+    }
+    function renderTourStep() {
+      const s = TOUR_STEPS[tourStepIdx];
+      if (!s) { finishTour(); return; }
+      if (tourStepBadge) tourStepBadge.textContent = `Step ${tourStepIdx + 1} of ${TOUR_STEPS.length}`;
+      if (tourTitle) tourTitle.textContent = s.title;
+      if (tourBody) tourBody.textContent = s.body;
+      if (tourNextBtn) tourNextBtn.textContent = tourStepIdx === TOUR_STEPS.length - 1 ? "Got it!" : "Next →";
+    }
+    function startOnboardingTour(force = false) {
+      if (!tourCard || (appShell && appShell.classList.contains("hidden"))) return;
+      if (!force) {
+        try { if (localStorage.getItem(TOUR_DONE_STORAGE_KEY) === "1") return; } catch (_) {}
+      }
+      tourStepIdx = 0;
+      if (tourBackdrop) tourBackdrop.classList.remove("hidden");
+      tourCard.classList.remove("hidden");
+      renderTourStep();
+    }
+    if (tourSkipBtn) tourSkipBtn.addEventListener("click", () => finishTour());
+    if (tourBackdrop) tourBackdrop.addEventListener("click", () => finishTour());
+    if (tourNextBtn) {
+      tourNextBtn.addEventListener("click", () => {
+        if (tourStepIdx >= TOUR_STEPS.length - 1) finishTour();
+        else { tourStepIdx++; renderTourStep(); }
+      });
+    }
+    const replayTourBtn = document.getElementById("replayTourBtn");
+    const guestReplayTourBtn = document.getElementById("guestReplayTourBtn");
+    if (replayTourBtn) replayTourBtn.addEventListener("click", () => { toggleAccountPopover(false); startOnboardingTour(true); });
+    if (guestReplayTourBtn) guestReplayTourBtn.addEventListener("click", () => { toggleAccountPopover(false); startOnboardingTour(true); });
+    setTimeout(() => startOnboardingTour(false), 900);
 
     // Keyboard typewriter + backspace erase loop for login backdrop watermark (synced with 3D mascot)
     (function () {

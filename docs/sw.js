@@ -1,4 +1,4 @@
-const CACHE_NAME = "olirm-shell-v46";
+const CACHE_NAME = "olirm-shell-v48";
 const STATIC_ASSETS = [
   "./manifest.webmanifest",
   "./icon-192.png?v=9",
@@ -6,7 +6,8 @@ const STATIC_ASSETS = [
   "./favicon.png?v=9",
   "./favicon.svg?v=9",
   "./audio-worklet.js?v=6",
-  "./app.js?v=42",
+  "./home-gate.js?v=1",
+  "./app.js?v=44",
 ];
 
 self.addEventListener("install", (event) => {
@@ -62,7 +63,7 @@ self.addEventListener("fetch", (event) => {
         resp &&
         resp.ok &&
         resp.type === "basic" &&
-        (isHtmlNav || url.pathname.endsWith("audio-worklet.js") || url.pathname.endsWith("app.js"))
+        (isHtmlNav || url.pathname.endsWith("audio-worklet.js") || url.pathname.endsWith("app.js") || url.pathname.endsWith("home-gate.js"))
       ) {
         const clone = resp.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
