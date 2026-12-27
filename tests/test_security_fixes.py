@@ -514,6 +514,108 @@ class SecurityFixesTests(unittest.TestCase):
             self.assertEqual(texts[0], malicious_title)
             self.assertEqual(texts[1], malicious_body)
 
+    def test_local_bridge_defaults_to_loopback(self) -> None:
+        from config.settings import reload_settings
+
+        self.assertEqual(NuvosSettings().phone_bridge_host, "127.0.0.1")
+        with patch.dict(os.environ, {"PHONE_BRIDGE_HOST": ""}, clear=False):
+            cfg = reload_settings()
+            self.assertEqual(cfg.phone_bridge_host, "127.0.0.1")
+
+    def test_no_mobile_secret_in_localstorage(self) -> None:
+        for rel in ("docs/app.js", "server/mobile_call_ui.py"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn('localStorage.setItem("nuvos_mobile_secret"', txt)
+            self.assertNotIn('localStorage.getItem("nuvos_mobile_secret"', txt)
+
+    def test_no_shell_true_or_os_system_in_python_code(self) -> None:
+        import re
+
+        for folder in ("core", "server", "tools"):
+            for py_file in sorted((ROOT / folder).rglob("*.py")):
+                txt = py_file.read_text(encoding="utf-8", errors="ignore")
+                self.assertIsNone(re.search(r"shell\s*=\s*True", txt), f"shell=True found in {py_file}")
+                self.assertIsNone(re.search(r"\bos\.system\s*\(", txt), f"os.system found in {py_file}")
+                self.assertIsNone(re.search(r"\bos\.popen\s*\(", txt), f"os.popen found in {py_file}")
+
+    def test_d1_backup_and_restore_roundtrip_and_tamper_detection(self) -> None:
+        from contextlib import closing
+        import json
+        import sqlite3
+        from scripts.d1_backup_restore import (
+            backup_sqlite_db,
+            init_schema,
+            restore_sqlite_db,
+            verify_backup,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_db = tmp / "source.sqlite"
+            backup_dir = tmp / "backups"
+            restored_db = tmp / "restored.sqlite"
+            init_schema(src_db)
+            with closing(sqlite3.connect(str(src_db))) as conn:
+                conn.execute(
+                    "INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at, updated_at) "
+                    "VALUES ('u1', 'alice@test.example', 'alice@test.example', 'Alice', 'password', 'admin', 1, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, mfa_verified_at) "
+                    "VALUES ('th1', 'u1', 9999999999999, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) "
+                    "VALUES ('u1', 'enc:v1:abc.def', 1, '[]', 42, 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO ai_usage_budget (period_key, request_count, estimated_cost_microusd, warn_sent, updated_at) "
+                    "VALUES ('day:2026-12-27', 3, 9000, 0, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO security_events (id, user_id, login_id, event_type, severity, details, created_at, seq, prev_hash, entry_hash) "
+                    "VALUES ('ev1', 'u1', 'alice@test.example', 'login_success', 'info', 'ok', 1000, 1, 'GENESIS', 'hash1')"
+                )
+                conn.execute(
+                    "INSERT INTO chat_conversations (id, user_id, title, created_at, updated_at) "
+                    "VALUES ('c1', 'u1', 'Past Papers', 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) "
+                    "VALUES ('m1', 'c1', 'u1', 'user', 'Explain BFS', 1000)"
+                )
+                conn.commit()
+
+            manifest = backup_sqlite_db(src_db, backup_dir)
+            self.assertTrue(manifest.is_file())
+            summary = restore_sqlite_db(manifest, restored_db)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["table_counts"]["users"], 1)
+            self.assertEqual(summary["table_counts"]["admin_totp"], 1)
+            self.assertEqual(summary["table_counts"]["ai_usage_budget"], 1)
+            self.assertEqual(summary["table_counts"]["chat_messages"], 1)
+            with closing(sqlite3.connect(str(restored_db))) as conn:
+                row = conn.execute("SELECT login_id, role, email_verified FROM users WHERE id = 'u1'").fetchone()
+                self.assertEqual(row, ("alice@test.example", "admin", 1))
+                msg = conn.execute("SELECT content FROM chat_messages WHERE id = 'm1'").fetchone()
+                self.assertEqual(msg, ("Explain BFS",))
+
+            # Tamper with SQL dump and confirm verify_backup fails
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            sql_file = backup_dir / meta["sql_dump_file"]
+            sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_backup(manifest)
+
+    def test_secret_scanner_detects_synthetic_secret_and_redacts(self) -> None:
+        from scripts.scan_secrets import scan_text_redacted, scan_working_tree
+
+        fake_secret = "AIza" + ("0" * 35)
+        hits = scan_text_redacted(f"GEMINI_API_KEY={fake_secret}", "test-loc", "dummy.txt")
+        self.assertEqual(hits, [("test-loc", "dummy.txt", "google_api_key")])
+        self.assertNotIn(fake_secret, repr(hits))
+        self.assertEqual(scan_working_tree(ROOT), [], "Working tree must have zero secret findings")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

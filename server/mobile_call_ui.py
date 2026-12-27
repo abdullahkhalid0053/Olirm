@@ -4222,17 +4222,20 @@ _MOBILE_CALL_JS = r"""    if (window.top !== window.self) {
     }
     let selectedMode = INITIAL_CFG.mode || "owner_command";
 
-    const _urlSecret = INITIAL_CFG.authRequired ? "" : (new URLSearchParams(location.search).get("secret") || "");
-    if (_urlSecret) {
-      try { localStorage.setItem("nuvos_mobile_secret", _urlSecret); } catch (_) {}
+    // Never persist mobile companion secrets in localStorage; keep URL secret in memory only and strip from URL bar.
+    try { localStorage.removeItem("nuvos_mobile_secret"); } catch (_) {}
+    const _urlParams = new URLSearchParams(location.search);
+    const _urlSecret = INITIAL_CFG.authRequired ? "" : (_urlParams.get("secret") || "");
+    if (_urlParams.has("secret")) {
+      try {
+        _urlParams.delete("secret");
+        const _cleanSearch = _urlParams.toString();
+        history.replaceState(null, "", location.pathname + (_cleanSearch ? "?" + _cleanSearch : "") + location.hash);
+      } catch (_) {}
     }
     function getMobileSecret() {
       if (INITIAL_CFG.authRequired) return "";
-      try {
-        return _urlSecret || localStorage.getItem("nuvos_mobile_secret") || "";
-      } catch (_) {
-        return _urlSecret;
-      }
+      return _urlSecret;
     }
 
     const startBtn = document.getElementById("startBtn");

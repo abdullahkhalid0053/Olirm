@@ -2751,4 +2751,11 @@ app = create_app()
 
 if __name__ == "__main__":
     cfg = get_settings()
+    _host = (cfg.phone_bridge_host or "127.0.0.1").strip().lower()
+    if _host not in {"127.0.0.1", "::1", "localhost"} and not cfg.mobile_companion_secret:
+        logger.warning(
+            "Phone bridge bound to non-loopback host '%s' without MOBILE_COMPANION_SECRET; "
+            "remote clients will be denied (fail-closed) until MOBILE_COMPANION_SECRET is set.",
+            cfg.phone_bridge_host,
+        )
     uvicorn.run(app, host=cfg.phone_bridge_host, port=cfg.phone_bridge_port)

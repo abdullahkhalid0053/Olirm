@@ -7,7 +7,7 @@ const workerPath = path.resolve("cloudflare-worker/worker.js");
 const src = fs.readFileSync(workerPath, "utf8");
 
 // Load worker source in an isolated VM context (strip export default for eval inspection)
-const stripped = src.replace(/export\s+default\s*\{[\s\S]*\}\s*;?\s*$/, "");
+const stripped = src.replace(/export\s+default\s*(\{[\s\S]*\})\s*;?\s*$/, "globalThis.__workerDefault = $1;");
 const ctx = vm.createContext({
   URL,
   URLSearchParams,
@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -84,7 +84,19 @@ const {
   verifyAuditLogChain,
   withSingleflight,
   requireAdmin,
+  generateTotpSecret,
+  generateTotpCode,
+  verifyTotpCode,
+  handleAdmin2faStatus,
+  handleAdmin2faSetup,
+  handleAdmin2faEnable,
+  handleAdmin2faVerify,
+  handleAdmin2faDisable,
+  enforceGeminiSpendAndQuota,
+  handleAdminSummary,
+  getGeminiBudgetSnapshot,
 } = ctx.__exports;
+const workerDefault = ctx.__workerDefault;
 
 // M8: 30-day session cap and no sliding renewal in requireAuth
 assert.equal(SESSION_TTL_MS, 30 * 24 * 60 * 60 * 1000, "SESSION_TTL_MS must be 30 days");
@@ -972,4 +984,254 @@ const [sf1, sf2, sf3] = await Promise.all([
 assert.equal(calls, 1);
 assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax).");
+// ===== Admin TOTP 2FA (RFC 6238), Anti-Replay, Recovery Codes, and REQUIRE_ADMIN_2FA =====
+{
+  const totpSecret = generateTotpSecret();
+  assert.equal(totpSecret.length, 32, "TOTP secret should be 32 Base32 chars (160 bits)");
+  const fixedMs = 1700000000000;
+  const codeNow = await generateTotpCode(totpSecret, fixedMs);
+  assert.match(codeNow, /^\d{6}$/, "TOTP code must be 6 digits");
+  const ok1 = await verifyTotpCode(totpSecret, codeNow, fixedMs, 0);
+  assert.equal(ok1.ok, true, "Valid TOTP code must verify");
+  const replay = await verifyTotpCode(totpSecret, codeNow, fixedMs, ok1.step);
+  assert.equal(replay.ok, false, "Replayed TOTP step must be rejected");
+  const wrong = await verifyTotpCode(totpSecret, codeNow === "000000" ? "111111" : "000000", fixedMs, 0);
+  assert.equal(wrong.ok, false, "Wrong TOTP code must be rejected");
+
+  const tUsers = [
+    { id: "admin-2fa", login_id: "adm@olirm.test", email: "adm@olirm.test", full_name: "Adm", provider: "google", role: "admin", email_verified: 1 },
+  ];
+  const tSessions = [];
+  const tTotp = new Map();
+  const tEvents = [];
+  const tDb = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              if (sql.includes("INSERT INTO rate_limits")) return { hit_count: 1, window_start: params[1], blocked_until: null };
+              if (sql.includes("FROM sessions s INNER JOIN users u")) {
+                const s = tSessions.find((x) => x.token_hash === params[0] && x.expires_at > params[1]);
+                if (!s) return null;
+                const u = tUsers.find((x) => x.id === s.user_id);
+                return u ? { ...u, token_hash: s.token_hash, expires_at: s.expires_at, mfa_verified_at: s.mfa_verified_at || 0 } : null;
+              }
+              if (sql.includes("FROM admin_totp WHERE user_id = ?")) return tTotp.get(params[0]) || null;
+              if (sql.includes("SELECT seq, entry_hash FROM security_events")) return null;
+              return null;
+            },
+            async all() { return { results: [] }; },
+            async run() {
+              if (sql.includes("INSERT INTO sessions")) {
+                tSessions.push({ token_hash: params[0], user_id: params[1], created_at: params[2], expires_at: params[3], mfa_verified_at: 0 });
+              } else if (sql.includes("INSERT INTO admin_totp")) {
+                tTotp.set(params[0], { user_id: params[0], secret_enc: params[1], enabled: 0, recovery_codes_json: null, last_step: 0 });
+              } else if (sql.includes("UPDATE admin_totp SET enabled = 1")) {
+                const r = tTotp.get(params[3]);
+                if (r) { r.enabled = 1; r.recovery_codes_json = params[0]; r.last_step = params[1]; }
+              } else if (sql.includes("UPDATE admin_totp SET last_step = ?") && sql.includes("last_step < ?")) {
+                const r = tTotp.get(params[2]);
+                if (!r || r.last_step >= params[3]) return { meta: { changes: 0 } };
+                r.last_step = params[0];
+                return { meta: { changes: 1 } };
+              } else if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?")) {
+                const r = tTotp.get(params[2]);
+                if (r) r.recovery_codes_json = params[0];
+              } else if (sql.includes("DELETE FROM admin_totp WHERE user_id = ?")) {
+                tTotp.delete(params[0]);
+              } else if (sql.includes("UPDATE sessions SET mfa_verified_at = ?")) {
+                const s = tSessions.find((x) => x.token_hash === params[1]);
+                if (s) s.mfa_verified_at = params[0];
+              } else if (sql.includes("INSERT INTO security_events")) {
+                tEvents.push(params[3]);
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  const tEnv = { DB: tDb, CSRF_SECRET: "test-csrf-2fa", DATA_ENCRYPTION_KEY: "test-enc-2fa-key", REQUIRE_ADMIN_2FA: "1" };
+  const tokA = await createSession(tEnv, "admin-2fa");
+  const tokB = await createSession(tEnv, "admin-2fa");
+
+  // REQUIRE_ADMIN_2FA blocks unenrolled admin
+  const unenrolled = await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokA } }), tEnv);
+  assert.equal(unenrolled.errorResponse.status, 403);
+  assert.equal((await unenrolled.errorResponse.json()).mfa_setup_required, true);
+
+  // Setup stores encrypted secret (not plaintext)
+  const setupResp = await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: { Authorization: "Bearer " + tokA } }), tEnv);
+  const setupJson = await setupResp.json();
+  assert.equal(setupResp.status, 200);
+  assert.ok(setupJson.otpauth_uri.startsWith("otpauth://totp/"));
+  assert.ok(tTotp.get("admin-2fa").secret_enc.startsWith("enc:v1:"), "TOTP secret must be encrypted at rest");
+  assert.notEqual(tTotp.get("admin-2fa").secret_enc, setupJson.secret);
+
+  // Enable with valid TOTP code returns 8 one-time recovery codes
+  const enableCode = await generateTotpCode(setupJson.secret, Date.now());
+  const enableResp = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokA, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableCode }) }), tEnv);
+  const enableJson = await enableResp.json();
+  assert.equal(enableResp.status, 200);
+  assert.equal(enableJson.enabled, true);
+  assert.equal(enableJson.recovery_codes.length, 8);
+
+  // Status reflects enabled + verified on tokA
+  const statusA = await (await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: { Authorization: "Bearer " + tokA } }), tEnv)).json();
+  assert.equal(statusA.enabled, true);
+  assert.equal(statusA.mfa_verified, true);
+  assert.equal(statusA.recovery_codes_remaining, 8);
+
+  // tokB is NOT MFA-verified yet -> requireAdmin denies with mfa_required: true
+  const deniedB = await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv);
+  assert.equal(deniedB.errorResponse.status, 403);
+  assert.equal((await deniedB.errorResponse.json()).mfa_required, true);
+
+  // Verify tokB with a one-time recovery code -> works once, fails second time
+  const rc1 = enableJson.recovery_codes[0];
+  const verB = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
+  assert.equal(verB.status, 200);
+  assert.equal((await verB.json()).used_recovery_code, true);
+  assert.ok((await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv)).auth);
+  const rcReplay = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
+  assert.equal(rcReplay.status, 401, "Used recovery code must be rejected on replay");
+
+  // Disable requires verified session + valid recovery/TOTP code
+  const disResp = await handleAdmin2faDisable(new Request("https://olirm.pages.dev/api/admin/2fa/disable", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableJson.recovery_codes[1] }) }), tEnv);
+  assert.equal(disResp.status, 200);
+  assert.equal(tTotp.has("admin-2fa"), false);
+}
+
+// ===== Gemini Global Quotas & Daily/Monthly Spending Caps =====
+{
+  const budgetMap = new Map();
+  const budgetEvents = [];
+  const budgetDb = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              if (sql.includes("INSERT INTO ai_usage_budget")) {
+                const key = params[0];
+                const addCost = params[1];
+                const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, warn_sent: 0 };
+                const next = { request_count: prev.request_count + 1, estimated_cost_microusd: prev.estimated_cost_microusd + addCost, warn_sent: prev.warn_sent };
+                budgetMap.set(key, next);
+                return { ...next };
+              }
+              if (sql.includes("FROM ai_usage_budget WHERE period_key = ?")) return budgetMap.get(params[0]) || null;
+              return null;
+            },
+            async all() { return { results: [] }; },
+            async run() {
+              if (sql.includes("UPDATE ai_usage_budget SET request_count = MAX(0")) {
+                const r = budgetMap.get(params[1]);
+                if (r) { r.request_count = Math.max(0, r.request_count - 1); r.estimated_cost_microusd = Math.max(0, r.estimated_cost_microusd - params[0]); }
+              } else if (sql.includes("UPDATE ai_usage_budget SET warn_sent = 1")) {
+                const r = budgetMap.get(params[0]);
+                if (r) r.warn_sent = 1;
+              } else if (sql.includes("INSERT INTO security_events")) {
+                budgetEvents.push(params[3]);
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  // daily cap = $0.02 (20,000 microUSD); live_session costs $0.015 (15,000 microUSD)
+  const bEnv = { DB: budgetDb, GEMINI_DAILY_SPEND_CAP_USD: "0.02", GEMINI_MONTHLY_SPEND_CAP_USD: "0.05", GEMINI_DAILY_GLOBAL_REQUEST_LIMIT: "100" };
+  const b1 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
+  assert.equal(b1.allowed, true);
+  const b2 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
+  assert.equal(b2.allowed, false, "Second live session ($0.03 > $0.02 cap) must be blocked");
+  const snap = await getGeminiBudgetSnapshot(bEnv);
+  assert.equal(snap.daily_requests, 1, "Blocked call must roll back counter");
+  assert.equal(snap.daily_cap_usd, 0.02);
+}
+
+// ===== Multipart Upload Rejection (415) & Tight CORS on fetch() Router =====
+{
+  const routerEnv = { DB: idorDb, CSRF_SECRET: "router-csrf-secret" };
+  const evilOpt = await workerDefault.fetch(new Request("https://olirm.pages.dev/api/auth/me", { method: "OPTIONS", headers: { Origin: "https://evil.example" } }), routerEnv, {});
+  assert.equal(evilOpt.status, 403, "Disallowed CORS Origin OPTIONS must return 403");
+  assert.equal(evilOpt.headers.get("Access-Control-Allow-Origin"), null);
+
+  const mpResp = await workerDefault.fetch(new Request("https://olirm.pages.dev/api/papers/ask", { method: "POST", headers: { Origin: "https://olirm.pages.dev", "Content-Type": "multipart/form-data; boundary=----abc" }, body: "x" }), routerEnv, {});
+  assert.equal(mpResp.status, 415, "multipart/form-data upload to API endpoint must be rejected with 415");
+
+  const healthResp = await workerDefault.fetch(new Request("https://olirm.pages.dev/health", { headers: { Origin: "https://evil.example" } }), routerEnv, {});
+  assert.equal(healthResp.headers.get("Access-Control-Allow-Origin"), null, "Evil origin must never receive ACAO header");
+  assert.equal(healthResp.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains; preload");
+  assert.equal(healthResp.headers.get("X-Frame-Options"), "DENY");
+  assert.ok((healthResp.headers.get("Content-Security-Policy") || "").includes("frame-ancestors 'none'"));
+}
+
+// ===== Security Alert Webhook (High/Warning fires, Info skipped, Private/HTTP blocked) =====
+{
+  const webhookCalls = [];
+  const origFetch = ctx.fetch;
+  ctx.fetch = async (url, init) => {
+    webhookCalls.push({ url: String(url), method: init && init.method });
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const whEnv = { SECURITY_ALERT_WEBHOOK_URL: "https://alerts.example.com/hook" };
+    await recordSecurityEvent(whEnv, null, { eventType: "ok_info", severity: "info", details: "skip" });
+    assert.equal(webhookCalls.length, 0, "Info events must not trigger alert webhook");
+    await recordSecurityEvent(whEnv, null, { eventType: "bad_event", severity: "high", details: "fire" });
+    assert.equal(webhookCalls.length, 1, "High severity event must trigger alert webhook");
+    const badWhEnv = { SECURITY_ALERT_WEBHOOK_URL: "http://127.0.0.1/internal" };
+    await recordSecurityEvent(badWhEnv, null, { eventType: "ssrf_test", severity: "high", details: "blocked" });
+    assert.equal(webhookCalls.length, 1, "HTTP/loopback alert webhook must be blocked by SSRF guard");
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+// ===== docs/_worker.js Edge Headers, HTTP->HTTPS Redirect, Strict CSP, Clickjacking & WAF =====
+{
+  const pagesSrc = fs.readFileSync(path.resolve("docs/_worker.js"), "utf8");
+  const pagesEval = pagesSrc
+    .replace(/export\s+const\s+/g, "const ")
+    .replace(/export\s+function\s+/g, "function ")
+    .replace(/export\s+default\s*(\{[\s\S]*\})\s*;?\s*$/, "globalThis.__pagesWorker = $1;");
+  const pCtx = vm.createContext({ URL, Headers, Response, Request, JSON, String, Object, RegExp, console, fetch: async () => new Response("ok") });
+  vm.runInContext(pagesEval + "\nglobalThis.__p = { checkEdgeWaf, getPagesCsp, getPagesPermissionsPolicy, PAGES_SECURITY_HEADERS };", pCtx, { filename: "_worker.js" });
+  const pagesW = pCtx.__pagesWorker;
+  const mockAssets = { fetch: async () => new Response("<html>ok</html>", { status: 200, headers: { "Content-Type": "text/html" } }) };
+
+  const redir = await pagesW.fetch(new Request("http://olirm.pages.dev/app"), { ASSETS: mockAssets }, {});
+  assert.equal(redir.status, 301, "HTTP request must redirect 301 to HTTPS");
+  assert.equal(redir.headers.get("Location"), "https://olirm.pages.dev/app");
+
+  for (const route of ["/", "/app", "/privacy.html"]) {
+    const r = await pagesW.fetch(new Request("https://olirm.pages.dev" + route), { ASSETS: mockAssets }, {});
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("X-Frame-Options"), "DENY");
+    assert.equal(r.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains; preload");
+    const csp = r.headers.get("Content-Security-Policy") || "";
+    assert.ok(csp.includes("frame-ancestors 'none'"), `Route ${route} CSP must include frame-ancestors 'none'`);
+    assert.ok(csp.includes("upgrade-insecure-requests"), `Route ${route} CSP must include upgrade-insecure-requests`);
+    assert.ok(Boolean(r.headers.get("Permissions-Policy")), `Route ${route} must include Permissions-Policy`);
+  }
+  const envBlocked = await pagesW.fetch(new Request("https://olirm.pages.dev/.env"), { ASSETS: mockAssets }, {});
+  assert.equal(envBlocked.status, 403);
+}
+
+// ===== Static Frontend Checks: Zero innerHTML & Zero Token/Secret Persistence in localStorage =====
+{
+  for (const f of ["docs/app.js", "docs/olirm-ui.js", "docs/voice-app.html", "docs/index.html"]) {
+    const txt = fs.readFileSync(path.resolve(f), "utf8");
+    assert.ok(!/\.(innerHTML|outerHTML)\s*[+=]|insertAdjacentHTML/.test(txt), `${f} must not use innerHTML/outerHTML/insertAdjacentHTML`);
+  }
+  const appJs = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(!/localStorage\.setItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not persist nuvos_mobile_secret in localStorage");
+  assert.ok(!/localStorage\.getItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not read nuvos_mobile_secret from localStorage");
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML).");

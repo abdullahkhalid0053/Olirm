@@ -143,7 +143,7 @@ class NuvosSettings:
     twilio_auth_token: str = ""
     twilio_from_number: str = ""
     twilio_public_url: str = ""
-    phone_bridge_host: str = "0.0.0.0"
+    phone_bridge_host: str = "127.0.0.1"
     phone_bridge_port: int = 8080
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = ""
@@ -291,7 +291,7 @@ def reload_settings() -> NuvosSettings:
         twilio_auth_token=(os.getenv("TWILIO_AUTH_TOKEN") or "").strip(),
         twilio_from_number=(os.getenv("TWILIO_FROM_NUMBER") or "").strip(),
         twilio_public_url=(os.getenv("TWILIO_PUBLIC_URL") or "").strip().rstrip("/"),
-        phone_bridge_host=(os.getenv("PHONE_BRIDGE_HOST") or "0.0.0.0").strip(),
+        phone_bridge_host=(os.getenv("PHONE_BRIDGE_HOST") or "127.0.0.1").strip(),
         phone_bridge_port=_as_int(os.getenv("PHONE_BRIDGE_PORT"), 8080),
         ntfy_server=(os.getenv("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/"),
         ntfy_topic=(os.getenv("NTFY_TOPIC") or "").strip(),
