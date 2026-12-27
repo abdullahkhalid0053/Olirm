@@ -213,6 +213,35 @@ const verifiedUser = await upsertOAuthUser(
 assert.equal(verifiedUser.id, "existing-user-1", "Verified OAuth email should link existing account");
 assert.equal(updateCount, 1);
 
+// Ensure upsertOAuthUser initializes D1 security schema before querying/inserting email_verified columns
+// and upgrades email_verified for returning verified OAuth users
+const upsertBody = src.slice(src.indexOf("async function upsertOAuthUser"), src.indexOf("function handleAuthProviders"));
+assert.ok(upsertBody.includes("await ensureSecuritySchema(env);"), "upsertOAuthUser must call ensureSecuritySchema before users/email_verification_tokens queries");
+let upgradedReturning = false;
+const returningDb = {
+  prepare(sql) {
+    return {
+      bind(...params) {
+        return {
+          async first() {
+            if (sql.includes("WHERE provider = ? AND provider_sub = ?")) {
+              return { id: "ret-1", login_id: "ret@example.com", email: "ret@example.com", full_name: "Ret", provider: "google", provider_sub: "g-ret", role: "user", email_verified: 0 };
+            }
+            return null;
+          },
+          async run() {
+            if (sql.startsWith("UPDATE users SET email_verified = 1")) upgradedReturning = true;
+            return { meta: { changes: 1 } };
+          },
+        };
+      },
+    };
+  },
+};
+const retUser = await upsertOAuthUser({ DB: returningDb }, { provider: "google", sub: "g-ret", email: "ret@example.com", fullName: "Ret", emailVerified: true });
+assert.equal(upgradedReturning, true, "Returning verified OAuth user must upgrade email_verified to 1");
+assert.equal(retUser.email_verified, true, "Returned user shape must reflect email_verified=true");
+
 // H1: OAuth linking clears prior password credentials and revokes sessions/reset tokens
 assert.ok(
   src.includes("password_hash = NULL, password_salt = NULL"),

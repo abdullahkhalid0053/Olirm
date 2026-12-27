@@ -2328,6 +2328,7 @@ async function verifyOidcJwt(idToken, { jwksUrl, validIssuers, expectedAud, extr
 }
 
 async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerified = false }) {
+  await ensureSecuritySchema(env);
   const now = Date.now();
   const cleanEmail = emailVerified ? normalizeLoginId(email) : "";
   const fallbackId = normalizeLoginId(
@@ -2337,10 +2338,23 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
   const displayName = String(fullName || "").trim().slice(0, 80);
 
   let user = await env.DB.prepare(
-    "SELECT id, login_id, email, full_name, provider, provider_sub FROM users WHERE provider = ? AND provider_sub = ?"
+    "SELECT id, login_id, email, full_name, provider, provider_sub, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE provider = ? AND provider_sub = ?"
   )
     .bind(provider, String(sub))
     .first();
+
+  if (user && emailVerified && Number(user.email_verified) !== 1) {
+    try {
+      await env.DB.prepare(
+        "UPDATE users SET email_verified = 1, email_verification_required = 0, updated_at = ? WHERE id = ?"
+      )
+        .bind(now, user.id)
+        .run();
+      user.email_verified = 1;
+    } catch {
+      // Non-fatal schema upgrade retry
+    }
+  }
 
   if (!user && emailVerified && cleanEmail) {
     user = await env.DB.prepare(
@@ -2678,7 +2692,13 @@ async function handleGoogleCallback(request, env, url, ctx = null) {
       302,
       buildSessionCookieHeaders(sessionToken, csrfToken, { sameSite: resolveCookieSameSite(request, returnTo) })
     );
-  } catch {
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "google_callback_error",
+        error: String((err && err.message) || err).slice(0, 180),
+      })
+    );
     return redirectWithHash(returnTo, {
       auth_error: "Google Sign-In failed. Please try again.",
     });
@@ -2817,7 +2837,13 @@ async function handleAppleCallback(request, env, ctx = null) {
       303,
       buildSessionCookieHeaders(sessionToken, csrfToken, { sameSite: resolveCookieSameSite(request, returnTo) })
     );
-  } catch {
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "apple_callback_error",
+        error: String((err && err.message) || err).slice(0, 180),
+      })
+    );
     return redirectWithHash(returnTo, {
       auth_error: "Apple Sign-In failed. Please try again.",
     }, 303);
