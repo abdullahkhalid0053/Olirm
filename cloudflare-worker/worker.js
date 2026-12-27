@@ -246,10 +246,15 @@ async function safeFetch(rawUrl, init = {}, options = {}) {
     throw new Error("Blocked outbound request: " + check.reason);
   }
   const nextInit = { ...(init || {}) };
-  if (!nextInit.redirect) {
-    nextInit.redirect = "error";
+  // Cloudflare Workers reject redirect: "error"; use "manual" and block 3xx explicitly.
+  if (!nextInit.redirect || nextInit.redirect === "error") {
+    nextInit.redirect = "manual";
   }
-  return fetch(check.url.toString(), nextInit);
+  const resp = await fetch(check.url.toString(), nextInit);
+  if (nextInit.redirect === "manual" && resp && resp.status >= 300 && resp.status < 400) {
+    throw new Error("Blocked outbound redirect (" + resp.status + ")");
+  }
+  return resp;
 }
 
 function withSingleflight(inflightMap, key, factory) {

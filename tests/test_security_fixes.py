@@ -616,6 +616,67 @@ class SecurityFixesTests(unittest.TestCase):
         self.assertNotIn(fake_secret, repr(hits))
         self.assertEqual(scan_working_tree(ROOT), [], "Working tree must have zero secret findings")
 
+    def test_encrypted_backup_restore_and_retention_pruning(self) -> None:
+        from contextlib import closing
+        import json
+        import os
+        import sqlite3
+        from scripts.d1_backup_restore import (
+            backup_encrypted_sql_file,
+            init_schema,
+            protect_key_dpapi,
+            prune_old_backups,
+            restore_encrypted_backup,
+            unprotect_key_dpapi,
+        )
+
+        key = os.urandom(32)
+        wrong_key = os.urandom(32)
+        if sys.platform == "win32":
+            self.assertEqual(unprotect_key_dpapi(protect_key_dpapi(key)), key)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_db = tmp / "src.sqlite"
+            export_sql = tmp / "export.sql"
+            bak_dir = tmp / "enc_backups"
+            restored_db = tmp / "restored.sqlite"
+            init_schema(src_db)
+            with closing(sqlite3.connect(str(src_db))) as conn:
+                conn.execute(
+                    "INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at, updated_at) "
+                    "VALUES ('u1', 'enc@test.example', 'enc@test.example', 'Enc User', 'password', 'user', 1, 1000, 1000)"
+                )
+                conn.commit()
+                export_sql.write_text("\n".join(conn.iterdump()) + "\n", encoding="utf-8")
+
+            m1 = backup_encrypted_sql_file(export_sql, bak_dir, key, label="testdb", retain_count=10, retain_days=30)
+            m2 = backup_encrypted_sql_file(export_sql, bak_dir, key, label="testdb", retain_count=10, retain_days=30)
+            m3 = backup_encrypted_sql_file(export_sql, bak_dir, key, label="testdb", retain_count=10, retain_days=30)
+
+            meta = json.loads(m3.read_text(encoding="utf-8"))
+            enc_file = bak_dir / meta["encrypted_file"]
+            self.assertNotIn(b"enc@test.example", enc_file.read_bytes(), "Encrypted backup must not leak plaintext")
+
+            summary = restore_encrypted_backup(m3, restored_db, key)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["table_counts"]["users"], 1)
+            with self.assertRaises(ValueError):
+                restore_encrypted_backup(m3, restored_db, wrong_key)
+
+            # Retention keeps newest 2 sets
+            removed = prune_old_backups(bak_dir, retain_count=2, retain_days=30)
+            self.assertTrue(any(m1.name == r for r in removed))
+            self.assertEqual(len(list(bak_dir.glob("*.manifest.json"))), 2)
+            self.assertTrue(m2.is_file() and m3.is_file())
+
+            # Tamper ciphertext and verify rejection
+            enc_bytes = bytearray(enc_file.read_bytes())
+            enc_bytes[-1] ^= 0xFF
+            enc_file.write_bytes(bytes(enc_bytes))
+            with self.assertRaises(ValueError):
+                restore_encrypted_backup(m3, restored_db, key)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

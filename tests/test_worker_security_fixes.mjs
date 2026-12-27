@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -74,6 +74,7 @@ const {
   handleMemoryList,
   inspectRequestWaf,
   validateOutboundUrl,
+  safeFetch,
   encryptField,
   decryptField,
   createSignedResourceUrl,
@@ -1234,4 +1235,34 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!/localStorage\.getItem\s*\(\s*["']nuvos_mobile_secret["']/.test(appJs), "docs/app.js must not read nuvos_mobile_secret from localStorage");
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML).");
+// ===== safeFetch: Cloudflare Workers redirect: "manual" + explicit 3xx block =====
+{
+  const seen = [];
+  const origFetch = ctx.fetch;
+  try {
+    ctx.fetch = async (url, init) => {
+      seen.push({ url: String(url), redirect: init && init.redirect });
+      return new Response("ok", { status: 200 });
+    };
+    const okResp = await safeFetch("https://api.open-meteo.com/v1/forecast?latitude=31.5&longitude=74.3");
+    assert.equal(okResp.status, 200);
+    assert.equal(seen[0].redirect, "manual", "safeFetch must use redirect: manual for Cloudflare Workers compatibility");
+
+    ctx.fetch = async (url, init) => {
+      seen.push({ url: String(url), redirect: init && init.redirect });
+      return new Response(null, { status: 302, headers: { Location: "https://127.0.0.1/secret" } });
+    };
+    let threw = false;
+    try {
+      await safeFetch("https://api.open-meteo.com/v1/forecast?latitude=31.5&longitude=74.3");
+    } catch (e) {
+      threw = /Blocked outbound redirect \(302\)/.test(String(e && e.message));
+    }
+    assert.equal(threw, true, "safeFetch must reject 3xx redirects to prevent SSRF bypass");
+    assert.equal(seen[1].redirect, "manual");
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual).");
