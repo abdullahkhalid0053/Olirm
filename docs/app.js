@@ -663,6 +663,10 @@
       if (typeof signupPasswordInput !== "undefined" && signupPasswordInput) signupPasswordInput.value = "";
       if (typeof signupConfirmInput !== "undefined" && signupConfirmInput) signupConfirmInput.value = "";
       if (typeof verifyEmailPwInput !== "undefined" && verifyEmailPwInput) verifyEmailPwInput.value = "";
+      ["paperAiInput", "paperQuickAskInput", "loginIdInput", "signupNameInput", "signupIdInput", "resetLoginIdInput"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
       if (typeof resetPaperAiState === "function") resetPaperAiState();
       showChatListMode();
     }
@@ -5698,8 +5702,6 @@
       }
     });
 
-    runAuthGate();
-
     // Mascot tap reactions are handled inside the 3D orb renderer (never starts a call on click).
 
     // Reactive Live Audio Waveform Renderer
@@ -8574,7 +8576,7 @@
 
     function applyDeepLinkFromHash() {
       const raw = String(location.hash || "").replace(/^#/, "");
-      if (!raw || raw.includes("auth_token") || raw.includes("auth_error") || raw.includes("reset_token")) return;
+      if (!raw || raw.includes("auth_token") || raw.includes("auth_error") || raw.includes("reset_token") || raw.includes("verify_token")) return;
       const params = new URLSearchParams(raw);
       const screen = params.get("screen") || "";
       if (!["chats", "resources", "design", "voice", "mode", "account"].includes(screen)) return;
@@ -8619,6 +8621,7 @@
       });
     }
     window.addEventListener("hashchange", () => applyDeepLinkFromHash());
+    runAuthGate();
     applyDeepLinkFromHash();
 
     // ===== Hierarchical Search Menu (silent Ctrl+K / Cmd+K shortcut) =====

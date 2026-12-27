@@ -1478,7 +1478,27 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(resetBody.includes("olirm_prefs_"), "resetClientAccountState must remove scoped olirm_prefs_ key");
   assert.ok(resetBody.includes("olirm_prefs_u_"), "resetClientAccountState must remove olirm_prefs_u_ key");
   assert.ok(resetBody.includes("loginPasswordInput"), "resetClientAccountState must clear password inputs");
+  assert.ok(resetBody.includes("loginIdInput"), "resetClientAccountState must clear loginIdInput");
+  assert.ok(resetBody.includes("paperAiInput"), "resetClientAccountState must clear paperAiInput");
   assert.ok(!appSrc.includes("setTimeout(() => applyDeepLinkFromHash(), 350)"), "app.js must not delay deep-link restore by 350ms");
+  assert.ok(appSrc.includes('raw.includes("verify_token")'), "applyDeepLinkFromHash must skip verify_token links");
+
+  // TDZ regression check: runAuthGate() must run after all top-level bindings it reaches are initialized
+  const appLines = appSrc.split(/\r?\n/);
+  const runAuthCallLine = appLines.findIndex((l) => /^    runAuthGate\(\);\s*$/.test(l));
+  const deepLinkCallLine = appLines.findIndex((l) => /^    applyDeepLinkFromHash\(\);\s*$/.test(l));
+  assert.ok(runAuthCallLine > 0 && deepLinkCallLine > runAuthCallLine, "runAuthGate() must execute before applyDeepLinkFromHash()");
+  for (const sym of ["const admin2faSection", "const chatBulkToggleBtn", "const resYearFilter", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
+    const symLine = appLines.findIndex((l) => l.includes(sym));
+    assert.ok(symLine > 0 && symLine < runAuthCallLine, `${sym} must be initialized before runAuthGate() runs (TDZ guard)`);
+  }
+  const beforeRunAuth = appLines.slice(0, runAuthCallLine + 1).join("\n");
+  for (let i = runAuthCallLine + 1; i < appLines.length; i++) {
+    const m = appLines[i].match(/^\s{2,4}(?:const|let)\s+([A-Za-z0-9_$]+)\s*=/);
+    if (m) {
+      assert.ok(!new RegExp(`\\b${m[1]}\\b`).test(beforeRunAuth), `top-level binding ${m[1]} (line ${i + 1}) must not be referenced before runAuthGate() (line ${runAuthCallLine + 1})`);
+    }
+  }
   const runAuthIdx = appSrc.indexOf("function runAuthGate()");
   const pageshowIdx = appSrc.indexOf('window.addEventListener("pageshow"', runAuthIdx);
   assert.ok(runAuthIdx > 0 && pageshowIdx > runAuthIdx);
