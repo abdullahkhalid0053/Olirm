@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, enforceGlobalGeminiQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -84,6 +84,18 @@ const {
   verifyAuditLogChain,
   withSingleflight,
   requireAdmin,
+  generateTotpSecret,
+  generateTotpCode,
+  verifyTotpCode,
+  handleAdmin2faStatus,
+  handleAdmin2faSetup,
+  handleAdmin2faEnable,
+  handleAdmin2faVerify,
+  handleAdmin2faRegenerateCodes,
+  handleAdmin2faDisable,
+  enforceGlobalGeminiQuota,
+  handleAdminSummary,
+  getGeminiBudgetSnapshot,
 } = ctx.__exports;
 
 // M8: 30-day session cap and no sliding renewal in requireAuth
@@ -972,4 +984,342 @@ const [sf1, sf2, sf3] = await Promise.all([
 assert.equal(calls, 1);
 assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax).");
+// ===== Task 3: Admin TOTP 2FA, recovery codes, safe non-lockout enrollment =====
+const testSecret = generateTotpSecret();
+assert.match(testSecret, /^[A-Z2-7]{32}$/, "TOTP secret must be 32-char Base32");
+const fixedMs = 1766860020000;
+const curStep = Math.floor(fixedMs / 1000 / 30);
+const codeNow = await generateTotpCode(testSecret, fixedMs);
+assert.match(codeNow, /^\d{6}$/, "TOTP code must be 6 digits");
+assert.equal((await verifyTotpCode(testSecret, codeNow, fixedMs, 0)).ok, true);
+assert.equal((await verifyTotpCode(testSecret, await generateTotpCode(testSecret, fixedMs - 30000), fixedMs, 0)).ok, true, "±1 step skew must pass");
+assert.equal((await verifyTotpCode(testSecret, await generateTotpCode(testSecret, fixedMs - 90000), fixedMs, 0)).ok, false, "3 steps skew must fail");
+assert.equal((await verifyTotpCode(testSecret, codeNow, fixedMs, curStep)).ok, false, "Same-step TOTP replay must be rejected");
+
+const mfaState = {
+  users: [
+    { id: "mfa-admin", login_id: "owner@test.example", email: "owner@test.example", full_name: "Owner", provider: "google", role: "admin", email_verified: 1 },
+    { id: "mfa-user", login_id: "student@test.example", email: "student@test.example", full_name: "Student", provider: "password", role: "user", email_verified: 1 },
+  ],
+  sessions: [],
+  totp: new Map(),
+  rateLimits: new Map(),
+  events: [],
+};
+const mfaDb = {
+  prepare(sql) {
+    return {
+      async first() {
+        return null;
+      },
+      async all() {
+        return { results: [] };
+      },
+      async run() {
+        return { meta: { changes: 0 } };
+      },
+      bind(...params) {
+        return {
+          async first() {
+            if (sql.includes("INSERT INTO rate_limits")) {
+              return { hit_count: 1, window_start: params[1], blocked_until: null };
+            }
+            if (sql.includes("FROM sessions s INNER JOIN users u")) {
+              const s = mfaState.sessions.find((x) => x.token_hash === params[0] && x.expires_at > params[1]);
+              if (!s) return null;
+              const u = mfaState.users.find((x) => x.id === s.user_id);
+              return u ? { ...u, token_hash: s.token_hash, expires_at: s.expires_at, mfa_verified_at: s.mfa_verified_at || 0 } : null;
+            }
+            if (sql.includes("FROM admin_totp WHERE user_id = ?")) {
+              const row = mfaState.totp.get(params[0]);
+              return row ? { ...row } : null;
+            }
+            return null;
+          },
+          async all() {
+            return { results: [] };
+          },
+          async run() {
+            if (sql.startsWith("INSERT INTO sessions")) {
+              mfaState.sessions.push({ token_hash: params[0], user_id: params[1], created_at: params[2], expires_at: params[3], mfa_verified_at: 0 });
+              return { meta: { changes: 1 } };
+            }
+            if (sql.startsWith("INSERT INTO admin_totp")) {
+              const [uid, pendingEnc, createdAt, updatedAt] = params;
+              const cur = mfaState.totp.get(uid);
+              if (!cur) {
+                mfaState.totp.set(uid, { user_id: uid, secret_enc: "", pending_secret_enc: pendingEnc, enabled: 0, recovery_codes_json: null, last_step: 0, created_at: createdAt, updated_at: updatedAt });
+              } else {
+                // ON CONFLICT updates ONLY pending_secret_enc, preserving active secret_enc & enabled
+                cur.pending_secret_enc = pendingEnc;
+                cur.updated_at = updatedAt;
+              }
+              return { meta: { changes: 1 } };
+            }
+            if (sql.includes("UPDATE admin_totp SET secret_enc = pending_secret_enc")) {
+              const [rcJson, step, updatedAt, uid] = params;
+              const cur = mfaState.totp.get(uid);
+              if (!cur) return { meta: { changes: 0 } };
+              cur.secret_enc = cur.pending_secret_enc;
+              cur.pending_secret_enc = null;
+              cur.enabled = 1;
+              cur.recovery_codes_json = rcJson;
+              cur.last_step = step;
+              cur.updated_at = updatedAt;
+              return { meta: { changes: 1 } };
+            }
+            if (sql.includes("UPDATE admin_totp SET last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?")) {
+              const [step, updatedAt, uid, cmpStep] = params;
+              const cur = mfaState.totp.get(uid);
+              if (!cur || Number(cur.last_step || 0) >= Number(cmpStep)) return { meta: { changes: 0 } };
+              cur.last_step = step;
+              cur.updated_at = updatedAt;
+              return { meta: { changes: 1 } };
+            }
+            if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?, last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?")) {
+              const [rcJson, step, updatedAt, uid, cmpStep] = params;
+              const cur = mfaState.totp.get(uid);
+              if (!cur || Number(cur.last_step || 0) >= Number(cmpStep)) return { meta: { changes: 0 } };
+              cur.recovery_codes_json = rcJson;
+              cur.last_step = step;
+              cur.updated_at = updatedAt;
+              return { meta: { changes: 1 } };
+            }
+            if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?, updated_at = ? WHERE user_id = ? AND recovery_codes_json = ?")) {
+              const [nextJson, updatedAt, uid, expectedJson] = params;
+              const cur = mfaState.totp.get(uid);
+              if (!cur || String(cur.recovery_codes_json || "") !== String(expectedJson)) return { meta: { changes: 0 } };
+              cur.recovery_codes_json = nextJson;
+              cur.updated_at = updatedAt;
+              return { meta: { changes: 1 } };
+            }
+            if (sql.startsWith("DELETE FROM admin_totp WHERE user_id = ?")) {
+              const existed = mfaState.totp.delete(params[0]);
+              return { meta: { changes: existed ? 1 : 0 } };
+            }
+            if (sql.startsWith("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")) {
+              const s = mfaState.sessions.find((x) => x.token_hash === params[1]);
+              if (s) s.mfa_verified_at = params[0];
+              return { meta: { changes: s ? 1 : 0 } };
+            }
+            if (sql.startsWith("UPDATE sessions SET mfa_verified_at = NULL WHERE user_id = ?")) {
+              for (const s of mfaState.sessions) if (s.user_id === params[0]) s.mfa_verified_at = null;
+              return { meta: { changes: 1 } };
+            }
+            if (sql.startsWith("INSERT INTO security_events")) {
+              mfaState.events.push({ event_type: params[3], severity: params[4] });
+            }
+            return { meta: { changes: 1 } };
+          },
+        };
+      },
+    };
+  },
+};
+
+const mfaEnv = { DB: mfaDb, DATA_ENCRYPTION_KEY: "test-dek-for-totp-encryption-xyz", CSRF_SECRET: "test-csrf-for-mfa", REQUIRE_ADMIN_2FA: "true" };
+const mfaEnvNoSecret = { DB: mfaDb };
+const adminTok1 = await createSession(mfaEnv, "mfa-admin");
+const userTok = await createSession(mfaEnv, "mfa-user");
+const adminHdr1 = { Authorization: "Bearer " + adminTok1, "Content-Type": "application/json" };
+const userHdr = { Authorization: "Bearer " + userTok, "Content-Type": "application/json" };
+
+// Non-admin blocked from 2FA endpoints
+assert.equal((await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: userHdr }), mfaEnv)).status, 403);
+// REQUIRE_ADMIN_2FA blocks admin summary until enrolled, but STILL allows setup/status
+const needSetupResp = await handleAdminSummary(new Request("https://olirm.pages.dev/api/admin/summary", { headers: adminHdr1 }), mfaEnv);
+assert.equal(needSetupResp.status, 403);
+assert.equal((await needSetupResp.json()).mfa_setup_required, true);
+assert.equal((await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: adminHdr1 }), mfaEnv)).status, 200);
+// Fail closed without encryption secret (never stores plaintext TOTP secret)
+assert.equal((await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: adminHdr1, body: "{}" }), mfaEnvNoSecret)).status, 503);
+
+// Safe enrollment: setup writes pending_secret_enc only; invalid code leaves enabled=0
+const setupJson = await (await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: adminHdr1, body: "{}" }), mfaEnv)).json();
+assert.equal(setupJson.ok, true);
+assert.equal(setupJson.pending, true);
+assert.ok(mfaState.totp.get("mfa-admin").pending_secret_enc.startsWith("enc:v1:"), "Pending TOTP secret must be AES-GCM encrypted");
+assert.equal(mfaState.totp.get("mfa-admin").enabled, 0, "2FA must stay disabled until code is confirmed");
+const badEnable = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: adminHdr1, body: JSON.stringify({ code: "000000" }) }), mfaEnv);
+assert.equal(badEnable.status, 401);
+assert.equal(mfaState.totp.get("mfa-admin").enabled, 0, "Failed confirm must not enable 2FA");
+
+// Valid confirm enables 2FA, returns 8 recovery codes, stores ONLY hashes, and marks current session verified (zero lockout!)
+const enrollCode = await generateTotpCode(setupJson.secret, Date.now());
+const enableJson = await (await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: adminHdr1, body: JSON.stringify({ code: enrollCode }) }), mfaEnv)).json();
+assert.equal(enableJson.ok, true);
+assert.equal(enableJson.enabled, true);
+assert.equal(enableJson.mfa_verified, true);
+assert.equal(enableJson.recovery_codes.length, 8);
+assert.ok(!mfaState.totp.get("mfa-admin").recovery_codes_json.includes(enableJson.recovery_codes[0]), "Recovery codes must be hashed in D1");
+assert.equal((await handleAdminSummary(new Request("https://olirm.pages.dev/api/admin/summary", { headers: adminHdr1 }), mfaEnv)).status, 200, "Enrolling session must remain verified (no lockout)");
+
+// Second session MUST verify 2FA before accessing /api/admin/summary or rotating 2FA
+const adminTok2 = await createSession(mfaEnv, "mfa-admin");
+const adminHdr2 = { Authorization: "Bearer " + adminTok2, "Content-Type": "application/json" };
+const unverifiedAdminResp = await handleAdminSummary(new Request("https://olirm.pages.dev/api/admin/summary", { headers: adminHdr2 }), mfaEnv);
+assert.equal(unverifiedAdminResp.status, 403);
+assert.equal((await unverifiedAdminResp.json()).mfa_required, true);
+assert.equal((await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: adminHdr2, body: "{}" }), mfaEnv)).status, 403, "Unverified session must not rotate 2FA");
+
+// Abandoned rotation from verified session preserves active secret_enc & enabled=1
+const origActiveEnc = mfaState.totp.get("mfa-admin").secret_enc;
+assert.equal((await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: adminHdr1, body: "{}" }), mfaEnv)).status, 200);
+assert.equal(mfaState.totp.get("mfa-admin").secret_enc, origActiveEnc, "Abandoned rotation must preserve active secret");
+assert.equal(mfaState.totp.get("mfa-admin").enabled, 1, "Abandoned rotation must keep 2FA enabled");
+
+// Parallel recovery-code replay: ONLY 1 of 5 parallel attempts may succeed!
+const singleRc = enableJson.recovery_codes[0];
+const rcParallel = await Promise.all(
+  Array.from({ length: 5 }, () =>
+    handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: adminHdr2, body: JSON.stringify({ code: singleRc }) }), mfaEnv)
+  )
+);
+assert.equal(rcParallel.filter((r) => r.status === 200).length, 1, "Exactly 1 parallel recovery-code verify must succeed");
+assert.equal(rcParallel.filter((r) => r.status === 401).length, 4, "All concurrent replays of recovery code must fail");
+assert.equal((await handleAdminSummary(new Request("https://olirm.pages.dev/api/admin/summary", { headers: adminHdr2 }), mfaEnv)).status, 200);
+
+// Disable 2FA with recovery code clears row and resets mfa_verified_at
+const disResp = await handleAdmin2faDisable(new Request("https://olirm.pages.dev/api/admin/2fa/disable", { method: "POST", headers: adminHdr2, body: JSON.stringify({ code: enableJson.recovery_codes[1] }) }), mfaEnv);
+assert.equal(disResp.status, 200);
+assert.equal(mfaState.totp.has("mfa-admin"), false);
+
+// ===== Task 4: Global + Per-IP Gemini quota anti-bypass (parallel + multi-account + spend caps) =====
+function makeQuotaDb() {
+  const rl = new Map();
+  const budget = new Map();
+  return {
+    rl,
+    budget,
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              await Promise.resolve();
+              if (sql.includes("INSERT INTO rate_limits")) {
+                const [key, now, maxHits, winMs] = params;
+                const cur = rl.get(key);
+                let next;
+                if (!cur || now - cur.window_start >= winMs) {
+                  next = { hit_count: 1, window_start: now, blocked_until: 1 > maxHits ? now + winMs : null, updated_at: now };
+                } else if (cur.blocked_until && now < cur.blocked_until) {
+                  next = { ...cur, updated_at: now };
+                } else {
+                  const hit = cur.hit_count + 1;
+                  next = { hit_count: hit, window_start: cur.window_start, blocked_until: hit > maxHits ? cur.window_start + winMs : null, updated_at: now };
+                }
+                rl.set(key, next);
+                return next;
+              }
+              if (sql.includes("INSERT INTO ai_usage_budget")) {
+                const [periodKey, opCost, maxReq, maxMicro, nonce, now] = params;
+                const cur = budget.get(periodKey);
+                let next;
+                if (!cur) {
+                  const ok = 1 <= maxReq && opCost <= maxMicro;
+                  next = { period_key: periodKey, request_count: ok ? 1 : 0, estimated_cost_microusd: ok ? opCost : 0, last_accepted_nonce: ok ? nonce : "", warn_sent: 0, updated_at: now };
+                } else {
+                  const ok = cur.request_count + 1 <= maxReq && cur.estimated_cost_microusd + opCost <= maxMicro;
+                  next = {
+                    ...cur,
+                    request_count: ok ? cur.request_count + 1 : cur.request_count,
+                    estimated_cost_microusd: ok ? cur.estimated_cost_microusd + opCost : cur.estimated_cost_microusd,
+                    last_accepted_nonce: ok ? nonce : cur.last_accepted_nonce,
+                    updated_at: now,
+                  };
+                }
+                budget.set(periodKey, next);
+                return { ...next };
+              }
+              if (sql.includes("FROM ai_usage_budget WHERE period_key = ?")) {
+                const row = budget.get(params[0]);
+                return row ? { ...row } : null;
+              }
+              return null;
+            },
+            async all() { return { results: [] }; },
+            async run() {
+              if (sql.includes("UPDATE ai_usage_budget SET request_count = MAX(0")) {
+                const [opCost, key] = params;
+                const cur = budget.get(key);
+                if (cur) {
+                  cur.request_count = Math.max(0, cur.request_count - 1);
+                  cur.estimated_cost_microusd = Math.max(0, cur.estimated_cost_microusd - opCost);
+                }
+              } else if (sql.includes("UPDATE ai_usage_budget SET warn_sent = 1")) {
+                const cur = budget.get(params[0]);
+                if (cur) cur.warn_sent = 1;
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+// 4a) 30 parallel requests against GEMINI_DAILY_GLOBAL_LIMIT=5 -> exact 5 allowed, 25 denied
+const qDb1 = makeQuotaDb();
+const qEnv1 = { DB: qDb1, GEMINI_DAILY_GLOBAL_LIMIT: "5", GEMINI_DAILY_PER_IP_LIMIT: "100", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+const qPar = await Promise.all(
+  Array.from({ length: 30 }, (_, i) =>
+    enforceGlobalGeminiQuota(qEnv1, new Request("https://olirm.pages.dev/api/papers/ask", { headers: { "CF-Connecting-IP": `198.51.100.${i + 1}` } }), { operation: "paper_ai", userId: `u-${i}` })
+  )
+);
+assert.equal(qPar.filter((r) => r.allowed).length, 5, "Exactly 5 of 30 parallel requests must pass global daily Gemini limit");
+assert.equal(qPar.filter((r) => !r.allowed).length, 25);
+
+// 4b) Multi-account SAME IP: 10 distinct users from 1 IP against GEMINI_DAILY_PER_IP_LIMIT=4 -> exact 4 allowed
+const qDb2 = makeQuotaDb();
+const qEnv2 = { DB: qDb2, GEMINI_DAILY_GLOBAL_LIMIT: "500", GEMINI_DAILY_PER_IP_LIMIT: "4", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+const qSameIp = await Promise.all(
+  Array.from({ length: 10 }, (_, i) =>
+    enforceGlobalGeminiQuota(qEnv2, new Request("https://olirm.pages.dev/api/session", { headers: { "CF-Connecting-IP": "203.0.113.77" } }), { operation: "live_session", userId: `acct-${i}` })
+  )
+);
+assert.equal(qSameIp.filter((r) => r.allowed).length, 4, "Same-IP multi-account burst must cap at GEMINI_DAILY_PER_IP_LIMIT");
+
+// 4c) Multi-account ROTATING IPs: 10 distinct users from 10 IPs against GEMINI_DAILY_GLOBAL_LIMIT=6 -> exact 6 allowed
+const qDb3 = makeQuotaDb();
+const qEnv3 = { DB: qDb3, GEMINI_DAILY_GLOBAL_LIMIT: "6", GEMINI_DAILY_PER_IP_LIMIT: "50", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+const qRotIp = await Promise.all(
+  Array.from({ length: 10 }, (_, i) =>
+    enforceGlobalGeminiQuota(qEnv3, new Request("https://olirm.pages.dev/api/session", { headers: { "CF-Connecting-IP": `192.0.2.${i + 1}` } }), { operation: "live_session", userId: `rot-${i}` })
+  )
+);
+assert.equal(qRotIp.filter((r) => r.allowed).length, 6, "Rotating-IP multi-account burst must cap at GEMINI_DAILY_GLOBAL_LIMIT");
+
+// 4d) Daily & monthly USD spend cap enforcement
+const qDb4 = makeQuotaDb();
+const qEnv4 = { DB: qDb4, GEMINI_DAILY_GLOBAL_LIMIT: "500", GEMINI_DAILY_PER_IP_LIMIT: "500", GEMINI_DAILY_SPEND_CAP_USD: "0.03", GEMINI_MONTHLY_SPEND_CAP_USD: "1" };
+const s1 = await enforceGlobalGeminiQuota(qEnv4, null, { operation: "live_session" }); // $0.015
+const s2 = await enforceGlobalGeminiQuota(qEnv4, null, { operation: "live_session" }); // $0.030
+const s3 = await enforceGlobalGeminiQuota(qEnv4, null, { operation: "live_session" }); // $0.045 -> blocked!
+assert.equal(s1.allowed, true);
+assert.equal(s2.allowed, true);
+assert.equal(s3.allowed, false, "Daily USD spend cap must block excess live_session requests");
+
+// 4e) Fail-closed on D1 errors across quota/2FA/session/paperask buckets
+assert.equal((await enforceGlobalGeminiQuota(brokenEnv, null, { operation: "paper_ai" })).allowed, false);
+assert.equal((await enforceRateLimit(brokenEnv, "rl:quota:session:d:u1", 60, 86400000)).allowed, false);
+assert.equal((await enforceRateLimit(brokenEnv, "rl:session:u:u1", 25, 600000)).allowed, false);
+assert.equal((await enforceRateLimit(brokenEnv, "rl:paperask:u:u1", 40, 600000)).allowed, false);
+assert.equal((await enforceRateLimit(brokenEnv, "rl:2fa:u:u1", 8, 900000)).allowed, false);
+
+// 4f) Static coverage checks for all 5 Gemini paths, D1 guest limits, and legacyHashToken compat
+assert.ok(src.includes('operation: "live_session"'), "handleCreateSession must enforce global Gemini quota");
+assert.ok(src.includes('operation: "paper_ai"'), "handlePaperAiAsk must enforce global Gemini quota");
+assert.ok(src.includes('operation: "memory_extract"'), "handleMemoryExtract must enforce global Gemini quota");
+assert.ok(src.includes('operation: "live_lookup"'), "handleToolCall lookup_live_info must enforce global Gemini quota");
+assert.ok(src.includes('operation: "chat_translate"'), "translateChatTurnToEnglish must enforce global Gemini quota");
+assert.ok(src.includes("rl:gemini:guest:session:10m:"), "Guest voice sessions must use D1 enforceRateLimit");
+assert.ok(src.includes("rl:gemini:guest:paperask:10m:"), "Guest Paper AI must use D1 enforceRateLimit");
+assert.ok(src.includes("rl:gemini:guest:tool:10m:"), "Guest tool calls must use D1 enforceRateLimit");
+assert.ok(appJsSrc.includes('hashAuthOk === "1" || Boolean(legacyHashToken)'), "docs/app.js must hydrate legacy OAuth #auth_token redirect via cookie /api/auth/me");
+assert.ok(appJsSrc.includes("/api/admin/2fa/status"), "docs/app.js must wire Admin 2FA controls");
+const snap = await getGeminiBudgetSnapshot(qEnv4);
+assert.equal(snap.daily_requests, 2);
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA, GlobalGeminiQuota).");

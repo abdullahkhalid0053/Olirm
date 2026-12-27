@@ -4967,6 +4967,44 @@
               <div class="chat-empty">Loading active sessions...</div>
             </div>
           </div>
+          <div class="acc-sec hidden" id="admin2faSection" style="margin-top:8px;">
+            <div class="devices-head">
+              <div class="acc-label" style="margin:0;">Admin Security (2FA)</div>
+              <button type="button" class="drawer-link-btn" id="admin2faRefreshBtn">Refresh</button>
+            </div>
+            <p class="acc-msg" id="admin2faStatusText" style="margin:4px 0 6px;">Checking 2FA status...</p>
+            <button class="acc-action-btn hidden" id="admin2faStartSetupBtn" type="button">Set Up Authenticator App (2FA)</button>
+            <div class="hidden" id="admin2faSetupBox" style="margin-top:8px;">
+              <p class="acc-msg" style="margin:0 0 6px;">Add this setup key to Google Authenticator, Authy, or 1Password, then enter the 6-digit code to enable 2FA. Existing access stays unchanged until you confirm.</p>
+              <div class="acc-label" style="margin-top:4px;">Setup Key</div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <code id="admin2faSecretCode" style="flex:1;word-break:break-all;font-size:12px;padding:6px 8px;border-radius:8px;background:rgba(15,23,42,0.08);"></code>
+                <button type="button" class="drawer-link-btn" id="admin2faCopySecretBtn">Copy</button>
+              </div>
+              <div class="acc-label" style="margin-top:6px;">otpauth:// URI</div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <code id="admin2faOtpauthUri" style="flex:1;word-break:break-all;font-size:11px;padding:6px 8px;border-radius:8px;background:rgba(15,23,42,0.08);max-height:56px;overflow:auto;"></code>
+                <button type="button" class="drawer-link-btn" id="admin2faCopyUriBtn">Copy</button>
+              </div>
+              <input class="acc-input" id="admin2faEnableCodeInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="Enter 6-digit code to confirm" style="margin-top:8px;" />
+              <button class="acc-action-btn" id="admin2faConfirmEnableBtn" type="button" style="margin-top:6px;">Confirm &amp; Enable 2FA</button>
+            </div>
+            <div class="hidden" id="admin2faRecoveryBox" style="margin-top:8px;">
+              <p class="acc-msg" style="margin:0 0 6px;">Save these one-time recovery codes somewhere safe now. Each code works once and will not be shown again.</p>
+              <pre id="admin2faRecoveryList" style="margin:0;padding:8px;border-radius:8px;background:rgba(15,23,42,0.08);font-size:12px;line-height:1.5;white-space:pre-wrap;"></pre>
+              <button type="button" class="acc-logout-btn" id="admin2faCopyRecoveryBtn" style="margin-top:6px;">Copy All Recovery Codes</button>
+            </div>
+            <div class="hidden" id="admin2faVerifyBox" style="margin-top:8px;">
+              <input class="acc-input" id="admin2faVerifyCodeInput" type="text" autocomplete="one-time-code" maxlength="20" placeholder="6-digit code or recovery code" />
+              <button class="acc-action-btn" id="admin2faVerifyBtn" type="button" style="margin-top:6px;">Verify Admin Session</button>
+            </div>
+            <div class="hidden" id="admin2faManageBox" style="margin-top:8px;">
+              <input class="acc-input" id="admin2faActionCodeInput" type="text" autocomplete="one-time-code" maxlength="20" placeholder="Current 6-digit code (or recovery code to disable)" />
+              <button class="acc-logout-btn" id="admin2faRegenBtn" type="button" style="margin-top:6px;">Regenerate Recovery Codes</button>
+              <button class="acc-danger-btn" id="admin2faDisableBtn" type="button" style="margin-top:6px;">Disable 2FA</button>
+            </div>
+            <div class="acc-msg hidden" id="admin2faMsg" style="margin-top:6px;"></div>
+          </div>
           <details class="adv-details" id="accountAdvancedDetails">
             <summary class="adv-summary">Advanced options</summary>
             <div class="adv-body">
@@ -5133,6 +5171,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=44" defer></script>
+  <script src="./app.js?v=45" defer></script>
 </body>
 </html>

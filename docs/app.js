@@ -2305,6 +2305,7 @@
         if (drawerAuthActions) drawerAuthActions.classList.toggle("hidden", guestMode || !AUTH_REQUIRED);
         if (drawerGuestActions) drawerGuestActions.classList.toggle("hidden", !guestMode);
         if (!guestMode && typeof loadActiveDevices === "function") loadActiveDevices();
+        if (!guestMode && typeof loadAdmin2faStatus === "function") loadAdmin2faStatus();
       } else if (panelName === "resources") {
         loadResourcesManifest();
       } else if (isChat) {
@@ -5283,7 +5284,7 @@
         error: hashError,
         resetToken: hashReset,
         verifyToken: hashVerify,
-        hadFreshAuth: hashAuthOk === "1",
+        hadFreshAuth: hashAuthOk === "1" || Boolean(legacyHashToken),
         hashPrefs,
       };
     }
@@ -7598,6 +7599,301 @@
     }
     const refreshDevicesBtn = document.getElementById("refreshDevicesBtn");
     if (refreshDevicesBtn) refreshDevicesBtn.addEventListener("click", () => loadActiveDevices());
+
+    // ===== Admin TOTP 2FA Controls =====
+    function setAdmin2faMsg(text, kind = "info") {
+      const el = document.getElementById("admin2faMsg");
+      if (!el) return;
+      if (!text) {
+        el.textContent = "";
+        el.classList.add("hidden");
+        return;
+      }
+      el.textContent = String(text);
+      el.classList.remove("hidden");
+      el.classList.toggle("error", kind === "error");
+      el.classList.toggle("ok", kind === "ok");
+    }
+
+    function showAdmin2faRecoveryCodes(codes) {
+      const box = document.getElementById("admin2faRecoveryBox");
+      const listEl = document.getElementById("admin2faRecoveryList");
+      if (!box || !listEl) return;
+      if (!Array.isArray(codes) || !codes.length) {
+        box.classList.add("hidden");
+        return;
+      }
+      listEl.textContent = codes.join("\n");
+      box.classList.remove("hidden");
+    }
+
+    async function copyTextQuietly(val, okMsg) {
+      try {
+        await navigator.clipboard.writeText(String(val || ""));
+        setAdmin2faMsg(okMsg || "Copied.", "ok");
+      } catch (_) {
+        setAdmin2faMsg("Copy failed — select and copy manually.", "error");
+      }
+    }
+
+    async function loadAdmin2faStatus() {
+      const section = document.getElementById("admin2faSection");
+      const statusText = document.getElementById("admin2faStatusText");
+      const startBtn = document.getElementById("admin2faStartSetupBtn");
+      const setupBox = document.getElementById("admin2faSetupBox");
+      const verifyBox = document.getElementById("admin2faVerifyBox");
+      const manageBox = document.getElementById("admin2faManageBox");
+      if (!section) return;
+      const isAdmin = !guestMode && Boolean(currentUser && currentUser.is_admin === true);
+      if (!isAdmin || !AUTH_REQUIRED || !isAuthenticated) {
+        section.classList.add("hidden");
+        return;
+      }
+      section.classList.remove("hidden");
+      if (statusText) statusText.textContent = "Checking 2FA status...";
+      try {
+        const edgeBase = await ensureAuthEdgeBase();
+        if (!edgeBase) return;
+        const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+          credentials: "include",
+          headers: buildApiHeaders(false),
+          cache: "no-store",
+        }, 5000);
+        if (resp.status === 403 || resp.status === 404) {
+          section.classList.add("hidden");
+          return;
+        }
+        if (resp.status === 401) { handleExpiredSession(); return; }
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          if (statusText) statusText.textContent = data.error || "Unable to load 2FA status.";
+          return;
+        }
+        const enabled = Boolean(data.enabled);
+        const verified = Boolean(data.mfa_verified);
+        const remaining = Number(data.recovery_codes_remaining || 0);
+        if (!enabled) {
+          if (statusText) {
+            statusText.textContent = data.mfa_required_by_policy
+              ? "2FA is required by policy. Complete setup below."
+              : "2FA is not enabled yet. Set it up safely below.";
+          }
+          if (startBtn) startBtn.classList.remove("hidden");
+          if (verifyBox) verifyBox.classList.add("hidden");
+          if (manageBox) manageBox.classList.add("hidden");
+        } else if (!verified) {
+          if (statusText) statusText.textContent = `2FA enabled (${remaining} recovery codes left). Verify this session to access admin controls.`;
+          if (startBtn) startBtn.classList.add("hidden");
+          if (setupBox) setupBox.classList.add("hidden");
+          if (verifyBox) verifyBox.classList.remove("hidden");
+          if (manageBox) manageBox.classList.add("hidden");
+        } else {
+          if (statusText) statusText.textContent = `2FA enabled and verified for this session (${remaining} recovery codes remaining).`;
+          if (startBtn) {
+            startBtn.textContent = "Rotate Authenticator Secret";
+            startBtn.classList.remove("hidden");
+          }
+          if (verifyBox) verifyBox.classList.add("hidden");
+          if (manageBox) manageBox.classList.remove("hidden");
+        }
+      } catch (_) {
+        if (statusText) statusText.textContent = "Could not load 2FA status right now.";
+      }
+    }
+
+    const admin2faRefreshBtn = document.getElementById("admin2faRefreshBtn");
+    if (admin2faRefreshBtn) admin2faRefreshBtn.addEventListener("click", () => { setAdmin2faMsg(""); loadAdmin2faStatus(); });
+
+    const admin2faStartSetupBtn = document.getElementById("admin2faStartSetupBtn");
+    if (admin2faStartSetupBtn) {
+      admin2faStartSetupBtn.addEventListener("click", async () => {
+        setAdmin2faMsg("");
+        admin2faStartSetupBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/setup`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({}),
+          }, 5000);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            setAdmin2faMsg(data.error || "Unable to start 2FA setup.", "error");
+            return;
+          }
+          const secretEl = document.getElementById("admin2faSecretCode");
+          const uriEl = document.getElementById("admin2faOtpauthUri");
+          const setupBox = document.getElementById("admin2faSetupBox");
+          const codeInput = document.getElementById("admin2faEnableCodeInput");
+          if (secretEl) secretEl.textContent = String(data.secret || "");
+          if (uriEl) uriEl.textContent = String(data.otpauth_uri || "");
+          if (codeInput) codeInput.value = "";
+          if (setupBox) setupBox.classList.remove("hidden");
+          setAdmin2faMsg("Setup key ready. Confirm with a 6-digit code to activate 2FA.", "info");
+        } catch (_) {
+          setAdmin2faMsg("Network error starting 2FA setup.", "error");
+        } finally {
+          admin2faStartSetupBtn.disabled = false;
+        }
+      });
+    }
+
+    const admin2faCopySecretBtn = document.getElementById("admin2faCopySecretBtn");
+    if (admin2faCopySecretBtn) {
+      admin2faCopySecretBtn.addEventListener("click", () => {
+        const el = document.getElementById("admin2faSecretCode");
+        if (el) copyTextQuietly(el.textContent, "Setup key copied.");
+      });
+    }
+    const admin2faCopyUriBtn = document.getElementById("admin2faCopyUriBtn");
+    if (admin2faCopyUriBtn) {
+      admin2faCopyUriBtn.addEventListener("click", () => {
+        const el = document.getElementById("admin2faOtpauthUri");
+        if (el) copyTextQuietly(el.textContent, "otpauth URI copied.");
+      });
+    }
+    const admin2faCopyRecoveryBtn = document.getElementById("admin2faCopyRecoveryBtn");
+    if (admin2faCopyRecoveryBtn) {
+      admin2faCopyRecoveryBtn.addEventListener("click", () => {
+        const el = document.getElementById("admin2faRecoveryList");
+        if (el) copyTextQuietly(el.textContent, "All recovery codes copied.");
+      });
+    }
+
+    const admin2faConfirmEnableBtn = document.getElementById("admin2faConfirmEnableBtn");
+    if (admin2faConfirmEnableBtn) {
+      admin2faConfirmEnableBtn.addEventListener("click", async () => {
+        const codeInput = document.getElementById("admin2faEnableCodeInput");
+        const code = String((codeInput && codeInput.value) || "").trim();
+        if (!code) { setAdmin2faMsg("Enter the 6-digit code from your authenticator app.", "error"); return; }
+        admin2faConfirmEnableBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/enable`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 5000);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            setAdmin2faMsg(data.error || "Invalid verification code.", "error");
+            return;
+          }
+          if (codeInput) codeInput.value = "";
+          const setupBox = document.getElementById("admin2faSetupBox");
+          if (setupBox) setupBox.classList.add("hidden");
+          showAdmin2faRecoveryCodes(data.recovery_codes);
+          setAdmin2faMsg("Admin 2FA enabled! Save your recovery codes below.", "ok");
+          loadAdmin2faStatus();
+        } catch (_) {
+          setAdmin2faMsg("Network error confirming 2FA code.", "error");
+        } finally {
+          admin2faConfirmEnableBtn.disabled = false;
+        }
+      });
+    }
+
+    const admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
+    if (admin2faVerifyBtn) {
+      admin2faVerifyBtn.addEventListener("click", async () => {
+        const codeInput = document.getElementById("admin2faVerifyCodeInput");
+        const code = String((codeInput && codeInput.value) || "").trim();
+        if (!code) { setAdmin2faMsg("Enter a 6-digit code or recovery code.", "error"); return; }
+        admin2faVerifyBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/verify`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 5000);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            setAdmin2faMsg(data.error || "Invalid 2FA or recovery code.", "error");
+            return;
+          }
+          if (codeInput) codeInput.value = "";
+          setAdmin2faMsg(
+            data.used_recovery_code
+              ? `Verified with recovery code (${data.recovery_codes_remaining} remaining).`
+              : "Admin session verified.",
+            "ok"
+          );
+          loadAdmin2faStatus();
+        } catch (_) {
+          setAdmin2faMsg("Network error verifying 2FA.", "error");
+        } finally {
+          admin2faVerifyBtn.disabled = false;
+        }
+      });
+    }
+
+    const admin2faRegenBtn = document.getElementById("admin2faRegenBtn");
+    if (admin2faRegenBtn) {
+      admin2faRegenBtn.addEventListener("click", async () => {
+        const codeInput = document.getElementById("admin2faActionCodeInput");
+        const code = String((codeInput && codeInput.value) || "").trim();
+        if (!code) { setAdmin2faMsg("Enter a current 6-digit code to regenerate recovery codes.", "error"); return; }
+        admin2faRegenBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/recovery-codes/regenerate`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 5000);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            setAdmin2faMsg(data.error || "Unable to regenerate recovery codes.", "error");
+            return;
+          }
+          if (codeInput) codeInput.value = "";
+          showAdmin2faRecoveryCodes(data.recovery_codes);
+          setAdmin2faMsg("New recovery codes generated. Old codes are invalid.", "ok");
+          loadAdmin2faStatus();
+        } catch (_) {
+          setAdmin2faMsg("Network error regenerating recovery codes.", "error");
+        } finally {
+          admin2faRegenBtn.disabled = false;
+        }
+      });
+    }
+
+    const admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
+    if (admin2faDisableBtn) {
+      admin2faDisableBtn.addEventListener("click", async () => {
+        const codeInput = document.getElementById("admin2faActionCodeInput");
+        const code = String((codeInput && codeInput.value) || "").trim();
+        if (!code) { setAdmin2faMsg("Enter a current 6-digit code or recovery code to disable 2FA.", "error"); return; }
+        admin2faDisableBtn.disabled = true;
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          const resp = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/disable`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 5000);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            setAdmin2faMsg(data.error || "Unable to disable 2FA.", "error");
+            return;
+          }
+          if (codeInput) codeInput.value = "";
+          showAdmin2faRecoveryCodes([]);
+          setAdmin2faMsg("Admin 2FA disabled.", "info");
+          loadAdmin2faStatus();
+        } catch (_) {
+          setAdmin2faMsg("Network error disabling 2FA.", "error");
+        } finally {
+          admin2faDisableBtn.disabled = false;
+        }
+      });
+    }
 
     // ===== 2-Step Sign-Up (#25) =====
     function setSignupStep(step) {

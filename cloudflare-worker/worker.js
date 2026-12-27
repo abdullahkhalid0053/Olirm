@@ -828,7 +828,7 @@ async function enforceRateLimit(env, bucketKey, maxHits, windowMs) {
     }
     return { allowed: false, retryAfterSec: 15 };
   } catch {
-    const failClosed = /^(?:rl:login:|rl:signup:|rl:oauth:|rl:gauth:|rl:aauth:|rl:pwreset_|rl:verify:|rl:chpw:|rl:admin:|rl:gemini:)/.test(
+    const failClosed = /^(?:rl:login:|rl:signup:|rl:oauth:|rl:gauth:|rl:aauth:|rl:pwreset_|rl:verify:|rl:chpw:|rl:admin:|rl:admin2fa:|rl:2fa:|rl:gemini:|rl:quota:|rl:session:|rl:paperask:)/.test(
       String(bucketKey || "")
     );
     return failClosed ? { allowed: false, retryAfterSec: 15 } : { allowed: true };
@@ -1022,6 +1022,7 @@ function publicUserShape(row, env = null) {
     role: row.role === "admin" ? "admin" : "user",
   };
   base.can_use_owner_voice = env ? isOwnerVoiceAllowed(base, env) : false;
+  base.is_admin = env ? isAdminUser(base, env) : false;
   return base;
 }
 
@@ -1151,6 +1152,42 @@ async function ensureSecuritySchema(env) {
       ).run();
     } catch {
       // Index may already exist
+    }
+    try {
+      await env.DB.prepare("ALTER TABLE sessions ADD COLUMN mfa_verified_at INTEGER").run();
+    } catch {
+      // Column already exists
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS admin_totp (" +
+        "user_id TEXT PRIMARY KEY, " +
+        "secret_enc TEXT NOT NULL DEFAULT '', " +
+        "pending_secret_enc TEXT, " +
+        "enabled INTEGER NOT NULL DEFAULT 0, " +
+        "recovery_codes_json TEXT, " +
+        "last_step INTEGER NOT NULL DEFAULT 0, " +
+        "created_at INTEGER NOT NULL, " +
+        "updated_at INTEGER NOT NULL, " +
+        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
+    ).run();
+    try {
+      await env.DB.prepare("ALTER TABLE admin_totp ADD COLUMN pending_secret_enc TEXT").run();
+    } catch {
+      // Column already exists
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS ai_usage_budget (" +
+        "period_key TEXT PRIMARY KEY, " +
+        "request_count INTEGER NOT NULL DEFAULT 0, " +
+        "estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, " +
+        "last_accepted_nonce TEXT NOT NULL DEFAULT '', " +
+        "warn_sent INTEGER NOT NULL DEFAULT 0, " +
+        "updated_at INTEGER NOT NULL)"
+    ).run();
+    try {
+      await env.DB.prepare("ALTER TABLE ai_usage_budget ADD COLUMN last_accepted_nonce TEXT NOT NULL DEFAULT ''").run();
+    } catch {
+      // Column already exists
     }
     securitySchemaReady = true;
   } catch {
@@ -1357,7 +1394,384 @@ function isAdminUser(user, env) {
   return Boolean(email && email.includes("@") && allowSet.has(email));
 }
 
-async function requireAdmin(request, env, ctx = null) {
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes) {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function base32Decode(str) {
+  const clean = String(str || "").toUpperCase().replace(/[\s\-=]+/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (let i = 0; i < clean.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx === -1) throw new Error("Invalid Base32 character");
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function generateTotpSecret() {
+  const raw = crypto.getRandomValues(new Uint8Array(20));
+  return base32Encode(raw);
+}
+
+async function generateTotpCode(secretBase32, timeMs = Date.now(), stepSec = 30, digits = 6) {
+  const keyBytes = base32Decode(secretBase32);
+  const counter = Math.floor(Math.max(0, Number(timeMs)) / 1000 / stepSec);
+  const msg = new Uint8Array(8);
+  let c = counter;
+  for (let i = 7; i >= 0; i--) {
+    msg[i] = c & 0xff;
+    c = Math.floor(c / 256);
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-1" },
+    false,
+    ["sign"]
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const offset = sig[sig.length - 1] & 0x0f;
+  const bin =
+    ((sig[offset] & 0x7f) << 24) |
+    ((sig[offset + 1] & 0xff) << 16) |
+    ((sig[offset + 2] & 0xff) << 8) |
+    (sig[offset + 3] & 0xff);
+  const mod = Math.pow(10, digits);
+  return String(bin % mod).padStart(digits, "0");
+}
+
+async function verifyTotpCode(secretBase32, code, nowMs = Date.now(), lastStep = 0, windowSteps = 1) {
+  const cleanCode = String(code || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanCode)) return { ok: false, step: 0 };
+  const enc = new TextEncoder();
+  const providedBytes = enc.encode(cleanCode);
+  const currentStep = Math.floor(Math.max(0, Number(nowMs)) / 1000 / 30);
+  const prevStep = Number(lastStep || 0);
+  let matchedStep = 0;
+  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
+    const step = currentStep + delta;
+    if (step <= 0) continue;
+    const expected = await generateTotpCode(secretBase32, step * 30 * 1000, 30, 6);
+    if (timingSafeEqual(enc.encode(expected), providedBytes)) {
+      if (step > prevStep && matchedStep === 0) {
+        matchedStep = step;
+      }
+    }
+  }
+  return matchedStep > 0 ? { ok: true, step: matchedStep } : { ok: false, step: 0 };
+}
+
+function getTotpEncryptionEnv(env) {
+  const material = String(
+    (env && (env.DATA_ENCRYPTION_KEY || env.CSRF_SECRET || env.PASSWORD_PEPPER)) || ""
+  ).trim();
+  if (!material) {
+    throw new Error("TOTP encryption secret is not configured.");
+  }
+  return { DATA_ENCRYPTION_KEY: material };
+}
+
+async function encryptTotpSecret(secret, env) {
+  const encEnv = getTotpEncryptionEnv(env);
+  const cipher = await encryptField(String(secret || ""), encEnv);
+  if (!cipher || !cipher.startsWith(DATA_ENC_PREFIX)) {
+    throw new Error("Failed to encrypt TOTP secret.");
+  }
+  return cipher;
+}
+
+async function decryptTotpSecret(stored, env) {
+  const raw = String(stored || "");
+  if (!raw || !raw.startsWith(DATA_ENC_PREFIX)) return "";
+  let encEnv;
+  try {
+    encEnv = getTotpEncryptionEnv(env);
+  } catch {
+    return "";
+  }
+  const plain = await decryptField(raw, encEnv);
+  return plain === "[Encrypted content]" ? "" : plain;
+}
+
+function generateRecoveryCodes(count = 8) {
+  const codes = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = crypto.getRandomValues(new Uint8Array(5));
+    const hex = Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
+      .join("");
+    codes.push(hex.slice(0, 5) + "-" + hex.slice(5, 10));
+  }
+  return codes;
+}
+
+async function hashRecoveryCode(userId, code) {
+  const norm = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return sha256Hex("olirm-rc-v1:" + String(userId || "") + ":" + norm);
+}
+
+const DEFAULT_GEMINI_DAILY_GLOBAL_LIMIT = 500;
+const DEFAULT_GEMINI_DAILY_SPEND_CAP_USD = 5;
+const DEFAULT_GEMINI_MONTHLY_SPEND_CAP_USD = 50;
+const DEFAULT_GEMINI_DAILY_PER_IP_LIMIT = 120;
+const GEMINI_OPERATION_COST_MICROUSD = {
+  live_session: 15000,
+  paper_ai: 3000,
+  live_lookup: 3000,
+  memory_extract: 1500,
+  chat_translate: 1000,
+};
+
+function getGeminiBudgetConfig(env) {
+  const numOr = (raw, fallback) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const dailyReqLimit = Math.floor(
+    numOr(
+      env && (env.GEMINI_DAILY_GLOBAL_LIMIT || env.GEMINI_DAILY_GLOBAL_REQUEST_LIMIT),
+      DEFAULT_GEMINI_DAILY_GLOBAL_LIMIT
+    )
+  );
+  const dailyPerIpLimit = Math.floor(
+    numOr(env && env.GEMINI_DAILY_PER_IP_LIMIT, DEFAULT_GEMINI_DAILY_PER_IP_LIMIT)
+  );
+  const dailyCapUsd = numOr(env && env.GEMINI_DAILY_SPEND_CAP_USD, DEFAULT_GEMINI_DAILY_SPEND_CAP_USD);
+  const monthlyCapUsd = numOr(env && env.GEMINI_MONTHLY_SPEND_CAP_USD, DEFAULT_GEMINI_MONTHLY_SPEND_CAP_USD);
+  return {
+    dailyReqLimit,
+    dailyPerIpLimit,
+    dailyCapUsd,
+    monthlyCapUsd,
+    dailyCapMicroUsd: Math.round(dailyCapUsd * 1_000_000),
+    monthlyCapMicroUsd: Math.round(monthlyCapUsd * 1_000_000),
+  };
+}
+
+async function reserveAiBudgetSlot(env, periodKey, opCost, maxRequests, maxMicroUsd, now) {
+  const nonce = crypto.randomUUID();
+  const row = await env.DB.prepare(
+    "INSERT INTO ai_usage_budget (period_key, request_count, estimated_cost_microusd, last_accepted_nonce, warn_sent, updated_at) " +
+      "VALUES (?1, CASE WHEN 1 <= ?3 AND ?2 <= ?4 THEN 1 ELSE 0 END, CASE WHEN 1 <= ?3 AND ?2 <= ?4 THEN ?2 ELSE 0 END, CASE WHEN 1 <= ?3 AND ?2 <= ?4 THEN ?5 ELSE '' END, 0, ?6) " +
+      "ON CONFLICT(period_key) DO UPDATE SET " +
+        "request_count = CASE WHEN ai_usage_budget.request_count + 1 <= ?3 AND ai_usage_budget.estimated_cost_microusd + ?2 <= ?4 THEN ai_usage_budget.request_count + 1 ELSE ai_usage_budget.request_count END, " +
+        "estimated_cost_microusd = CASE WHEN ai_usage_budget.request_count + 1 <= ?3 AND ai_usage_budget.estimated_cost_microusd + ?2 <= ?4 THEN ai_usage_budget.estimated_cost_microusd + ?2 ELSE ai_usage_budget.estimated_cost_microusd END, " +
+        "last_accepted_nonce = CASE WHEN ai_usage_budget.request_count + 1 <= ?3 AND ai_usage_budget.estimated_cost_microusd + ?2 <= ?4 THEN ?5 ELSE ai_usage_budget.last_accepted_nonce END, " +
+        "updated_at = ?6 " +
+      "RETURNING request_count, estimated_cost_microusd, last_accepted_nonce, warn_sent"
+  )
+    .bind(periodKey, opCost, maxRequests, maxMicroUsd, nonce, now)
+    .first();
+  if (!row) {
+    return { accepted: false, error: true, row: null };
+  }
+  return {
+    accepted: String(row.last_accepted_nonce || "") === nonce,
+    error: false,
+    row,
+  };
+}
+
+async function enforceGlobalGeminiQuota(env, request, { operation = "paper_ai", userId = null, ctx = null } = {}) {
+  const cfg = getGeminiBudgetConfig(env);
+  if (!env || !env.DB) {
+    return { allowed: false, status: 503, retryAfterSec: 60, reason: "AI quota service temporarily unavailable." };
+  }
+  await ensureSecuritySchema(env);
+
+  if (request) {
+    const ipHash = await getClientIpHash(request);
+    const rlIpDaily = await enforceRateLimit(
+      env,
+      "rl:gemini:ip:d:" + ipHash,
+      cfg.dailyPerIpLimit,
+      DAILY_QUOTA_WINDOW_MS
+    );
+    if (!rlIpDaily.allowed) {
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId,
+          eventType: "gemini_ip_quota_exceeded",
+          severity: "warning",
+          details: "Per-IP daily Gemini quota exceeded (op=" + operation + ")",
+        },
+        ctx
+      );
+      return {
+        allowed: false,
+        status: 429,
+        retryAfterSec: rlIpDaily.retryAfterSec || 3600,
+        reason: "Daily AI quota reached for this network. Please try again tomorrow.",
+      };
+    }
+  }
+
+  const now = Date.now();
+  const iso = new Date(now).toISOString();
+  const dayKey = "day:" + iso.slice(0, 10);
+  const monthKey = "month:" + iso.slice(0, 7);
+  const opCost = GEMINI_OPERATION_COST_MICROUSD[operation] || 3000;
+  const maxMonthReq = Math.max(cfg.dailyReqLimit * 31, 1000000);
+
+  let daySlot;
+  let monthSlot;
+  try {
+    daySlot = await reserveAiBudgetSlot(env, dayKey, opCost, cfg.dailyReqLimit, cfg.dailyCapMicroUsd, now);
+    if (daySlot.error) {
+      return { allowed: false, status: 503, retryAfterSec: 60, reason: "AI quota service temporarily unavailable." };
+    }
+    if (!daySlot.accepted) {
+      const nextCount = Number((daySlot.row && daySlot.row.request_count) || 0) + 1;
+      const reason =
+        nextCount > cfg.dailyReqLimit
+          ? "Global daily Gemini request limit reached."
+          : "Global daily Gemini spending cap reached.";
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId,
+          eventType: "gemini_budget_exceeded",
+          severity: "high",
+          details: reason + " (op=" + operation + ")",
+        },
+        ctx
+      );
+      return { allowed: false, status: 429, retryAfterSec: 3600, reason };
+    }
+    monthSlot = await reserveAiBudgetSlot(env, monthKey, opCost, maxMonthReq, cfg.monthlyCapMicroUsd, now);
+    if (monthSlot.error) {
+      try {
+        await env.DB.prepare(
+          "UPDATE ai_usage_budget SET request_count = MAX(0, request_count - 1), estimated_cost_microusd = MAX(0, estimated_cost_microusd - ?) WHERE period_key = ?"
+        )
+          .bind(opCost, dayKey)
+          .run();
+      } catch {}
+      return { allowed: false, status: 503, retryAfterSec: 60, reason: "AI quota service temporarily unavailable." };
+    }
+    if (!monthSlot.accepted) {
+      try {
+        await env.DB.prepare(
+          "UPDATE ai_usage_budget SET request_count = MAX(0, request_count - 1), estimated_cost_microusd = MAX(0, estimated_cost_microusd - ?) WHERE period_key = ?"
+        )
+          .bind(opCost, dayKey)
+          .run();
+      } catch {}
+      const reason = "Global monthly Gemini spending cap reached.";
+      await recordSecurityEvent(
+        env,
+        request,
+        {
+          userId,
+          eventType: "gemini_budget_exceeded",
+          severity: "high",
+          details: reason + " (op=" + operation + ")",
+        },
+        ctx
+      );
+      return { allowed: false, status: 429, retryAfterSec: 3600, reason };
+    }
+  } catch {
+    return { allowed: false, status: 503, retryAfterSec: 60, reason: "AI quota service temporarily unavailable." };
+  }
+
+  const dayCount = Number((daySlot.row && daySlot.row.request_count) || 0);
+  const dayMicro = Number((daySlot.row && daySlot.row.estimated_cost_microusd) || 0);
+  const monthMicro = Number((monthSlot.row && monthSlot.row.estimated_cost_microusd) || 0);
+  const nearDaily =
+    dayCount >= Math.ceil(cfg.dailyReqLimit * 0.8) ||
+    dayMicro >= Math.round(cfg.dailyCapMicroUsd * 0.8);
+  const nearMonthly = monthMicro >= Math.round(cfg.monthlyCapMicroUsd * 0.8);
+  if (
+    (nearDaily && Number((daySlot.row && daySlot.row.warn_sent) || 0) === 0) ||
+    (nearMonthly && Number((monthSlot.row && monthSlot.row.warn_sent) || 0) === 0)
+  ) {
+    const warnKey = nearDaily ? dayKey : monthKey;
+    try {
+      await env.DB.prepare("UPDATE ai_usage_budget SET warn_sent = 1 WHERE period_key = ?")
+        .bind(warnKey)
+        .run();
+    } catch {}
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId,
+        eventType: "gemini_budget_warning",
+        severity: "warning",
+        details: "Gemini usage crossed 80% of " + (nearDaily ? "daily" : "monthly") + " quota/cap",
+      },
+      ctx
+    );
+  }
+  return {
+    allowed: true,
+    dayCount,
+    dayCostUsd: Number((dayMicro / 1_000_000).toFixed(4)),
+    monthCostUsd: Number((monthMicro / 1_000_000).toFixed(4)),
+  };
+}
+
+async function getGeminiBudgetSnapshot(env) {
+  const cfg = getGeminiBudgetConfig(env);
+  const now = new Date();
+  const dayKey = "day:" + now.toISOString().slice(0, 10);
+  const monthKey = "month:" + now.toISOString().slice(0, 7);
+  let dayRow = null;
+  let monthRow = null;
+  try {
+    dayRow = await env.DB.prepare(
+      "SELECT request_count, estimated_cost_microusd FROM ai_usage_budget WHERE period_key = ?"
+    )
+      .bind(dayKey)
+      .first();
+    monthRow = await env.DB.prepare(
+      "SELECT request_count, estimated_cost_microusd FROM ai_usage_budget WHERE period_key = ?"
+    )
+      .bind(monthKey)
+      .first();
+  } catch {
+    // Non-fatal snapshot failure
+  }
+  return {
+    daily_requests: Number((dayRow && dayRow.request_count) || 0),
+    daily_request_limit: cfg.dailyReqLimit,
+    daily_per_ip_limit: cfg.dailyPerIpLimit,
+    daily_spend_usd: Number((Number((dayRow && dayRow.estimated_cost_microusd) || 0) / 1_000_000).toFixed(4)),
+    daily_cap_usd: cfg.dailyCapUsd,
+    monthly_spend_usd: Number((Number((monthRow && monthRow.estimated_cost_microusd) || 0) / 1_000_000).toFixed(4)),
+    monthly_cap_usd: cfg.monthlyCapUsd,
+  };
+}
+
+async function requireAdmin(request, env, ctx = null, options = {}) {
   const auth = await requireAuth(request, env);
   if (!auth) {
     return {
@@ -1464,7 +1878,441 @@ async function requireAdmin(request, env, ctx = null) {
     }
   }
 
+  if (!options || !options.allowWithoutMfa) {
+    let totpRow = null;
+    try {
+      totpRow = await env.DB.prepare(
+        "SELECT secret_enc, enabled, last_step FROM admin_totp WHERE user_id = ?"
+      )
+        .bind(auth.user.id)
+        .first();
+    } catch {
+      totpRow = null;
+    }
+    if (totpRow && Number(totpRow.enabled) === 1) {
+      if (!auth.mfaVerifiedAt || auth.mfaVerifiedAt <= 0) {
+        const headerCode = String(request.headers.get("X-Olirm-Admin-TOTP") || "").trim();
+        let verifiedByHeader = false;
+        if (headerCode && totpRow.secret_enc) {
+          const secret = await decryptTotpSecret(totpRow.secret_enc, env);
+          if (secret) {
+            const check = await verifyTotpCode(secret, headerCode, Date.now(), Number(totpRow.last_step || 0));
+            if (check.ok) {
+              const upd = await env.DB.prepare(
+                "UPDATE admin_totp SET last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?"
+              )
+                .bind(check.step, Date.now(), auth.user.id, check.step)
+                .run();
+              if (upd && upd.meta && Number(upd.meta.changes) > 0) {
+                try {
+                  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+                    .bind(Date.now(), auth.tokenHash)
+                    .run();
+                } catch {}
+                verifiedByHeader = true;
+              }
+            }
+          }
+        }
+        if (!verifiedByHeader) {
+          await recordSecurityEvent(
+            env,
+            request,
+            {
+              userId: auth.user.id,
+              loginId: auth.user.login_id,
+              eventType: "admin_2fa_required_denied",
+              severity: "high",
+              details: "Admin endpoint accessed without verified 2FA session",
+            },
+            ctx
+          );
+          return {
+            errorResponse: jsonResponse(
+              { ok: false, mfa_required: true, error: "Admin 2FA verification required." },
+              403
+            ),
+          };
+        }
+      }
+    } else {
+      const requireFlag = String((env && env.REQUIRE_ADMIN_2FA) || "").trim().toLowerCase();
+      if (requireFlag === "1" || requireFlag === "true") {
+        await recordSecurityEvent(
+          env,
+          request,
+          {
+            userId: auth.user.id,
+            loginId: auth.user.login_id,
+            eventType: "admin_2fa_setup_required",
+            severity: "warning",
+            details: "Admin endpoint blocked until admin enrolls in 2FA",
+          },
+          ctx
+        );
+        return {
+          errorResponse: jsonResponse(
+            {
+              ok: false,
+              mfa_setup_required: true,
+              error: "Admin 2FA enrollment is required before accessing admin endpoints.",
+            },
+            403
+          ),
+        };
+      }
+    }
+  }
+
   return { auth };
+}
+
+function parseRecoveryHashList(rawJson) {
+  try {
+    const parsed = JSON.parse(rawJson || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function handleAdmin2faStatus(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  await ensureSecuritySchema(env);
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      "SELECT enabled, pending_secret_enc, recovery_codes_json FROM admin_totp WHERE user_id = ?"
+    )
+      .bind(res.auth.user.id)
+      .first();
+  } catch {
+    row = null;
+  }
+  const requireFlag = String((env && env.REQUIRE_ADMIN_2FA) || "").trim().toLowerCase();
+  const rcList = row ? parseRecoveryHashList(row.recovery_codes_json) : [];
+  return jsonResponse({
+    ok: true,
+    enrolled: Boolean(row && Number(row.enabled) === 1),
+    enabled: Boolean(row && Number(row.enabled) === 1),
+    pending_setup: Boolean(row && row.pending_secret_enc),
+    mfa_verified: Boolean(res.auth.mfaVerifiedAt && res.auth.mfaVerifiedAt > 0),
+    mfa_required_by_policy: requireFlag === "1" || requireFlag === "true",
+    recovery_codes_remaining: rcList.length,
+  });
+}
+
+async function handleAdmin2faSetup(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const rl = await enforceRateLimit(env, "rl:admin2fa:setup:" + res.auth.user.id, 10, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  await ensureSecuritySchema(env);
+  let existing = null;
+  try {
+    existing = await env.DB.prepare("SELECT enabled FROM admin_totp WHERE user_id = ?")
+      .bind(res.auth.user.id)
+      .first();
+  } catch {}
+  if (existing && Number(existing.enabled) === 1 && (!res.auth.mfaVerifiedAt || res.auth.mfaVerifiedAt <= 0)) {
+    return jsonResponse(
+      { ok: false, mfa_required: true, error: "Verify your current 2FA code before rotating 2FA." },
+      403
+    );
+  }
+  const secret = generateTotpSecret();
+  let secretEnc;
+  try {
+    secretEnc = await encryptTotpSecret(secret, env);
+  } catch {
+    return jsonResponse({ ok: false, error: "Server 2FA encryption secret is not configured." }, 503);
+  }
+  const now = Date.now();
+  // Store ONLY in pending_secret_enc so active 2FA stays intact if setup is abandoned or fails.
+  await env.DB.prepare(
+    "INSERT INTO admin_totp (user_id, secret_enc, pending_secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) " +
+      "VALUES (?, '', ?, 0, NULL, 0, ?, ?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET pending_secret_enc = excluded.pending_secret_enc, updated_at = excluded.updated_at"
+  )
+    .bind(res.auth.user.id, secretEnc, now, now)
+    .run();
+  const label = encodeURIComponent("Olirm:" + (res.auth.user.email || res.auth.user.login_id));
+  const otpauthUri =
+    "otpauth://totp/" + label + "?secret=" + encodeURIComponent(secret) + "&issuer=Olirm&algorithm=SHA1&digits=6&period=30";
+  return jsonResponse({ ok: true, secret, otpauth_uri: otpauthUri, pending: true });
+}
+
+async function handleAdmin2faEnable(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const ipHash = await getClientIpHash(request);
+  const [rlU, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 8, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:2fa:ip:" + ipHash, 20, 15 * 60 * 1000),
+  ]);
+  if (!rlU.allowed) return rateLimitResponse(rlU.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const code = String(body.code || "").trim();
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, pending_secret_enc, enabled, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || !row.pending_secret_enc) {
+    return jsonResponse({ ok: false, error: "Start 2FA setup first before confirming a code." }, 400);
+  }
+  const secret = await decryptTotpSecret(row.pending_secret_enc, env);
+  if (!secret) {
+    return jsonResponse({ ok: false, error: "Unable to decrypt pending 2FA setup. Please start setup again." }, 500);
+  }
+  const check = await verifyTotpCode(secret, code, Date.now(), 0);
+  if (!check.ok) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: res.auth.user.id,
+        loginId: res.auth.user.login_id,
+        eventType: "admin_2fa_enable_failed",
+        severity: "warning",
+        details: "Invalid TOTP code during admin 2FA enrollment",
+      },
+      ctx
+    );
+    return jsonResponse({ ok: false, error: "Invalid verification code. 2FA was not changed." }, 401);
+  }
+  const recoveryCodes = generateRecoveryCodes(8);
+  const hashedCodes = await Promise.all(recoveryCodes.map((c) => hashRecoveryCode(res.auth.user.id, c)));
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE admin_totp SET secret_enc = pending_secret_enc, pending_secret_enc = NULL, enabled = 1, recovery_codes_json = ?, last_step = ?, updated_at = ? WHERE user_id = ?"
+  )
+    .bind(JSON.stringify(hashedCodes), check.step, now, res.auth.user.id)
+    .run();
+  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+    .bind(now, res.auth.tokenHash)
+    .run();
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_enabled",
+      severity: "info",
+      details: "Admin enabled TOTP 2FA with 8 recovery codes",
+    },
+    ctx
+  );
+  return jsonResponse({
+    ok: true,
+    enabled: true,
+    mfa_verified: true,
+    recovery_codes: recoveryCodes,
+    recovery_codes_remaining: recoveryCodes.length,
+  });
+}
+
+async function verifyAdminTotpOrRecovery(env, userId, row, code) {
+  const raw = String(code || "").trim();
+  if (!raw || !row) return { ok: false, usedRecovery: false, remaining: 0 };
+  if (/^\d{6}$/.test(raw.replace(/\s+/g, ""))) {
+    const secret = await decryptTotpSecret(row.secret_enc, env);
+    if (!secret) return { ok: false, usedRecovery: false, remaining: parseRecoveryHashList(row.recovery_codes_json).length };
+    const check = await verifyTotpCode(secret, raw, Date.now(), Number(row.last_step || 0));
+    if (!check.ok) return { ok: false, usedRecovery: false, remaining: parseRecoveryHashList(row.recovery_codes_json).length };
+    const upd = await env.DB.prepare(
+      "UPDATE admin_totp SET last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?"
+    )
+      .bind(check.step, Date.now(), userId, check.step)
+      .run();
+    if (!upd || !upd.meta || Number(upd.meta.changes) < 1) {
+      return { ok: false, usedRecovery: false, remaining: parseRecoveryHashList(row.recovery_codes_json).length };
+    }
+    return { ok: true, usedRecovery: false, remaining: parseRecoveryHashList(row.recovery_codes_json).length };
+  }
+  const rawJson = String(row.recovery_codes_json || "[]");
+  const list = parseRecoveryHashList(rawJson);
+  if (!list.length) return { ok: false, usedRecovery: false, remaining: 0 };
+  const candidateHash = await hashRecoveryCode(userId, raw);
+  const enc = new TextEncoder();
+  const candBytes = enc.encode(candidateHash);
+  let matchIdx = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (timingSafeEqual(enc.encode(String(list[i] || "")), candBytes)) {
+      matchIdx = i;
+    }
+  }
+  if (matchIdx === -1) return { ok: false, usedRecovery: false, remaining: list.length };
+  const nextList = list.filter((_, idx) => idx !== matchIdx);
+  // Optimistic concurrency guard prevents parallel reuse of the same recovery code.
+  const upd = await env.DB.prepare(
+    "UPDATE admin_totp SET recovery_codes_json = ?, updated_at = ? WHERE user_id = ? AND recovery_codes_json = ?"
+  )
+    .bind(JSON.stringify(nextList), Date.now(), userId, rawJson)
+    .run();
+  if (!upd || !upd.meta || Number(upd.meta.changes) < 1) {
+    return { ok: false, usedRecovery: false, remaining: list.length };
+  }
+  return { ok: true, usedRecovery: true, remaining: nextList.length };
+}
+
+async function handleAdmin2faVerify(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx, { allowWithoutMfa: true });
+  if (res.errorResponse) return res.errorResponse;
+  const ipHash = await getClientIpHash(request);
+  const [rlU, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 8, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:2fa:ip:" + ipHash, 20, 15 * 60 * 1000),
+  ]);
+  if (!rlU.allowed) return rateLimitResponse(rlU.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, recovery_codes_json, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || Number(row.enabled) !== 1) {
+    return jsonResponse({ ok: false, error: "Admin 2FA is not enabled." }, 400);
+  }
+  const result = await verifyAdminTotpOrRecovery(env, res.auth.user.id, row, body.code);
+  if (!result.ok) {
+    await recordSecurityEvent(
+      env,
+      request,
+      {
+        userId: res.auth.user.id,
+        loginId: res.auth.user.login_id,
+        eventType: "admin_2fa_failed",
+        severity: "warning",
+        details: "Invalid TOTP or recovery code",
+      },
+      ctx
+    );
+    return jsonResponse({ ok: false, error: "Invalid 2FA or recovery code." }, 401);
+  }
+  await env.DB.prepare("UPDATE sessions SET mfa_verified_at = ? WHERE token_hash = ?")
+    .bind(Date.now(), res.auth.tokenHash)
+    .run();
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_verified",
+      severity: "info",
+      details: result.usedRecovery ? "Admin verified via one-time recovery code" : "Admin verified via TOTP",
+    },
+    ctx
+  );
+  return jsonResponse({
+    ok: true,
+    mfa_verified: true,
+    used_recovery_code: result.usedRecovery,
+    recovery_codes_remaining: result.remaining,
+  });
+}
+
+async function handleAdmin2faRegenerateCodes(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx);
+  if (res.errorResponse) return res.errorResponse;
+  const rl = await enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 5, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const cleanCode = String(body.code || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return jsonResponse({ ok: false, error: "Enter a current 6-digit authenticator code to regenerate recovery codes." }, 400);
+  }
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || Number(row.enabled) !== 1) {
+    return jsonResponse({ ok: false, error: "Admin 2FA is not enabled." }, 400);
+  }
+  const secret = await decryptTotpSecret(row.secret_enc, env);
+  if (!secret) {
+    return jsonResponse({ ok: false, error: "Unable to verify current 2FA secret." }, 500);
+  }
+  const check = await verifyTotpCode(secret, cleanCode, Date.now(), Number(row.last_step || 0));
+  if (!check.ok) {
+    return jsonResponse({ ok: false, error: "Invalid authenticator code." }, 401);
+  }
+  const recoveryCodes = generateRecoveryCodes(8);
+  const hashedCodes = await Promise.all(recoveryCodes.map((c) => hashRecoveryCode(res.auth.user.id, c)));
+  const upd = await env.DB.prepare(
+    "UPDATE admin_totp SET recovery_codes_json = ?, last_step = ?, updated_at = ? WHERE user_id = ? AND last_step < ?"
+  )
+    .bind(JSON.stringify(hashedCodes), check.step, Date.now(), res.auth.user.id, check.step)
+    .run();
+  if (!upd || !upd.meta || Number(upd.meta.changes) < 1) {
+    return jsonResponse({ ok: false, error: "Code already used. Please wait for the next 6-digit code." }, 401);
+  }
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_recovery_regenerated",
+      severity: "warning",
+      details: "Admin regenerated 8 recovery codes",
+    },
+    ctx
+  );
+  return jsonResponse({
+    ok: true,
+    recovery_codes: recoveryCodes,
+    recovery_codes_remaining: recoveryCodes.length,
+  });
+}
+
+async function handleAdmin2faDisable(request, env, ctx = null) {
+  const res = await requireAdmin(request, env, ctx);
+  if (res.errorResponse) return res.errorResponse;
+  const rl = await enforceRateLimit(env, "rl:2fa:u:" + res.auth.user.id, 5, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+  const row = await env.DB.prepare(
+    "SELECT secret_enc, enabled, recovery_codes_json, last_step FROM admin_totp WHERE user_id = ?"
+  )
+    .bind(res.auth.user.id)
+    .first();
+  if (!row || Number(row.enabled) !== 1) {
+    return jsonResponse({ ok: false, error: "Admin 2FA is not enabled." }, 400);
+  }
+  const result = await verifyAdminTotpOrRecovery(env, res.auth.user.id, row, body.code);
+  if (!result.ok) {
+    return jsonResponse({ ok: false, error: "Invalid 2FA or recovery code." }, 401);
+  }
+  await env.DB.prepare("DELETE FROM admin_totp WHERE user_id = ?").bind(res.auth.user.id).run();
+  try {
+    await env.DB.prepare("UPDATE sessions SET mfa_verified_at = NULL WHERE user_id = ?")
+      .bind(res.auth.user.id)
+      .run();
+  } catch {}
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: res.auth.user.id,
+      loginId: res.auth.user.login_id,
+      eventType: "admin_2fa_disabled",
+      severity: "warning",
+      details: "Admin disabled TOTP 2FA",
+    },
+    ctx
+  );
+  return jsonResponse({ ok: true, enabled: false });
 }
 
 async function createSession(env, userId, request = null) {
@@ -1548,7 +2396,7 @@ async function requireAuth(request, env) {
   let row = null;
   try {
     row = await env.DB.prepare(
-      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at, COALESCE(s.mfa_verified_at, 0) AS mfa_verified_at " +
         "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
         "WHERE s.token_hash = ? AND s.expires_at > ?"
     )
@@ -1557,20 +2405,30 @@ async function requireAuth(request, env) {
   } catch {
     try {
       row = await env.DB.prepare(
-        "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+        "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at " +
           "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
           "WHERE s.token_hash = ? AND s.expires_at > ?"
       )
         .bind(tokenHash, now)
         .first();
     } catch {
-      row = await env.DB.prepare(
-        "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, s.token_hash AS token_hash, s.expires_at AS expires_at " +
-          "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
-          "WHERE s.token_hash = ? AND s.expires_at > ?"
-      )
-        .bind(tokenHash, now)
-        .first();
+      try {
+        row = await env.DB.prepare(
+          "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+            "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
+            "WHERE s.token_hash = ? AND s.expires_at > ?"
+        )
+          .bind(tokenHash, now)
+          .first();
+      } catch {
+        row = await env.DB.prepare(
+          "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, s.token_hash AS token_hash, s.expires_at AS expires_at " +
+            "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
+            "WHERE s.token_hash = ? AND s.expires_at > ?"
+        )
+          .bind(tokenHash, now)
+          .first();
+      }
     }
   }
   if (!row) return null;
@@ -1585,6 +2443,7 @@ async function requireAuth(request, env) {
   return {
     user: publicUserShape(row, env),
     tokenHash: row.token_hash,
+    mfaVerifiedAt: Number(row.mfa_verified_at || 0),
   };
 }
 
@@ -3420,6 +4279,7 @@ async function handleAdminSummary(request, env, ctx = null) {
   const rl = await enforceRateLimit(env, "rl:admin:" + res.auth.user.id, 30, 10 * 60 * 1000);
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
   await ensureSecuritySchema(env);
+  const geminiBudget = await getGeminiBudgetSnapshot(env);
   const now = Date.now();
   try {
     const mvRes = await env.DB.prepare("SELECT metric_key, metric_value, updated_at FROM admin_stats_mv").all();
@@ -3437,13 +4297,14 @@ async function handleAdminSummary(request, env, ctx = null) {
         conversations_count: map.conversations_count || 0,
         memories_count: map.memories_count || 0,
         archived_events_count: map.archived_events_count || 0,
+        gemini_budget: geminiBudget,
       });
     }
   } catch {
     // Refresh below
   }
   const refreshed = await refreshAdminStatsMv(env);
-  return jsonResponse({ ok: true, source: "refreshed", ...(refreshed || {}) });
+  return jsonResponse({ ok: true, source: "refreshed", ...(refreshed || {}), gemini_budget: geminiBudget });
 }
 
 const GEMINI_PREBUILT_VOICES = new Set(["Achernar", "Vindemiatrix", "Zephyr", "Aoede", "Leda", "Puck"]);
@@ -3957,9 +4818,16 @@ function extractDeterministicPersonalFacts(userText) {
   return out;
 }
 
-async function callGeminiBackend(env, { systemPrompt, userPrompt, temperature = 0.15, maxTokens = 512, responseMimeType = "" }) {
+async function callGeminiBackend(env, { systemPrompt, userPrompt, temperature = 0.15, maxTokens = 512, responseMimeType = "", operation = "paper_ai", _geminiQuotaReserved = false }) {
   const geminiKey = String(env.GEMINI_API_KEY || "").trim();
   if (!geminiKey) return "";
+  if (!_geminiQuotaReserved && env && env.DB) {
+    const budget = await enforceGlobalGeminiQuota(env, null, { operation });
+    if (!budget.allowed) {
+      console.warn("Gemini call blocked by global quota:", operation, budget.reason);
+      return "";
+    }
+  }
   for (const model of [
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
@@ -4134,11 +5002,11 @@ async function callOpenRouterModel(env, modelSlug, { systemPrompt, userPrompt, t
   }
 }
 
-async function runCloudChatCompletion(env, { systemPrompt, userPrompt, temperature = 0.15, maxTokens = 512, responseMimeType = "" }) {
+async function runCloudChatCompletion(env, { systemPrompt, userPrompt, temperature = 0.15, maxTokens = 512, responseMimeType = "", operation = "paper_ai", _geminiQuotaReserved = false }) {
   const nvidiaKey = String(env.NVIDIA_API_KEY || "").trim();
 
   if (responseMimeType === "application/json") {
-    const gemJson = await callGeminiBackend(env, { systemPrompt, userPrompt, temperature, maxTokens, responseMimeType });
+    const gemJson = await callGeminiBackend(env, { systemPrompt, userPrompt, temperature, maxTokens, responseMimeType, operation, _geminiQuotaReserved });
     if (gemJson) return gemJson;
   }
 
@@ -4189,11 +5057,11 @@ async function runCloudChatCompletion(env, { systemPrompt, userPrompt, temperatu
   });
   if (orOut) return orOut;
 
-  return await callGeminiBackend(env, { systemPrompt, userPrompt, temperature, maxTokens, responseMimeType });
+  return await callGeminiBackend(env, { systemPrompt, userPrompt, temperature, maxTokens, responseMimeType, operation, _geminiQuotaReserved });
 }
 
-async function runMultiModelConsensus(env, { systemPrompt, userPrompt, evidencePrompt = "", temperature = 0.12, maxTokens = 450 }) {
-  const opts = { systemPrompt, userPrompt, temperature, maxTokens };
+async function runMultiModelConsensus(env, { systemPrompt, userPrompt, evidencePrompt = "", temperature = 0.12, maxTokens = 450, operation = "live_lookup", _geminiQuotaReserved = false }) {
+  const opts = { systemPrompt, userPrompt, temperature, maxTokens, operation, _geminiQuotaReserved };
   const tasks = [];
 
   if (String(env.GEMINI_API_KEY || "").trim()) {
@@ -4229,7 +5097,7 @@ async function runMultiModelConsensus(env, { systemPrompt, userPrompt, evidenceP
   }
 
   if (!candidates.length) {
-    return await runCloudChatCompletion(env, { systemPrompt, userPrompt, temperature, maxTokens });
+    return await runCloudChatCompletion(env, { systemPrompt, userPrompt, temperature, maxTokens, operation, _geminiQuotaReserved });
   }
   if (candidates.length === 1) {
     return candidates[0];
@@ -4249,11 +5117,13 @@ async function runMultiModelConsensus(env, { systemPrompt, userPrompt, evidenceP
     userPrompt: mergePrompt,
     temperature: 0.1,
     maxTokens,
+    operation,
+    _geminiQuotaReserved,
   });
   return synthesized || candidates[0];
 }
 
-async function handleMemoryExtract(request, env) {
+async function handleMemoryExtract(request, env, ctx = null) {
   const auth = await requireAuth(request, env);
   if (!auth) {
     return jsonResponseWithCookies(
@@ -4308,12 +5178,27 @@ async function handleMemoryExtract(request, env) {
     ? "User: " + userText + "\nAssistant: " + assistantText
     : "User: " + userText;
 
+  const globalMemBudget = await enforceGlobalGeminiQuota(env, request, {
+    operation: "memory_extract",
+    userId: auth.user.id,
+    ctx,
+  });
+  if (!globalMemBudget.allowed) {
+    return jsonResponse(
+      { ok: false, error: globalMemBudget.reason || "Daily AI quota reached. Please try again tomorrow." },
+      globalMemBudget.status || 429,
+      { "Retry-After": String(globalMemBudget.retryAfterSec || 3600) }
+    );
+  }
+
   const raw = await runCloudChatCompletion(env, {
     systemPrompt: extractorPrompt,
     userPrompt: exchange,
     temperature: 0.0,
     maxTokens: 512,
     responseMimeType: "application/json",
+    operation: "memory_extract",
+    _geminiQuotaReserved: true,
   });
 
   const llmItems = parseJsonArrayFromLlm(raw);
@@ -5533,7 +6418,7 @@ function lookupFastNucesGuide({ topic = "", campus = "", course = "" } = {}) {
   };
 }
 
-async function lookupLiveInfo(query, env, userLocation, memories = []) {
+async function lookupLiveInfo(query, env, userLocation, memories = [], options = {}) {
   const q = String(query || "").trim();
   if (!q) return { ok: false, error: "Query is required." };
 
@@ -5575,6 +6460,8 @@ async function lookupLiveInfo(query, env, userLocation, memories = []) {
     evidencePrompt: combinedPrompt,
     temperature: 0.12,
     maxTokens: 450,
+    operation: "live_lookup",
+    _geminiQuotaReserved: Boolean(options && options._geminiQuotaReserved),
   });
 
   if (answer) return { ok: true, answer };
@@ -5659,7 +6546,7 @@ async function synthesizeFishAudioSpeech(env, text) {
   }
 }
 
-async function handleCreateSession(request, env) {
+async function handleCreateSession(request, env, ctx = null) {
   const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
@@ -5667,11 +6554,20 @@ async function handleCreateSession(request, env) {
   }
   const ipHash = await getClientIpHash(request);
   if (guestMode) {
-    const rlBurst = enforceGuestIpRateLimit(
-      "guest:session:10m:" + ipHash,
-      GUEST_SESSION_BURST_PER_IP,
-      GUEST_BURST_WINDOW_MS
-    );
+    const [rlBurst, rlDailyGuest] = await Promise.all([
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:session:10m:" + ipHash,
+        GUEST_SESSION_BURST_PER_IP,
+        GUEST_BURST_WINDOW_MS
+      ),
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:session:d:" + ipHash,
+        GUEST_DAILY_SESSION_QUOTA_PER_IP,
+        DAILY_QUOTA_WINDOW_MS
+      ),
+    ]);
     if (!rlBurst.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, error: "Guest voice limit reached. Sign in for higher limits or try again shortly." },
@@ -5679,11 +6575,6 @@ async function handleCreateSession(request, env) {
         { "Retry-After": String(rlBurst.retryAfterSec) }
       );
     }
-    const rlDailyGuest = enforceGuestIpRateLimit(
-      "guest:session:d:" + ipHash,
-      GUEST_DAILY_SESSION_QUOTA_PER_IP,
-      DAILY_QUOTA_WINDOW_MS
-    );
     if (!rlDailyGuest.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, error: "Daily guest voice limit reached. Sign in for free to keep talking!" },
@@ -5710,13 +6601,26 @@ async function handleCreateSession(request, env) {
         eventType: "quota_exceeded",
         severity: "warning",
         details: "Daily voice session quota exceeded",
-      });
+      }, ctx);
       return jsonResponse(
         { ok: false, error: "Daily voice session quota reached. Please try again tomorrow." },
         429,
         { "Retry-After": String(rlDaily.retryAfterSec) }
       );
     }
+  }
+
+  const globalSessionBudget = await enforceGlobalGeminiQuota(env, request, {
+    operation: "live_session",
+    userId: guestMode ? null : auth.user.id,
+    ctx,
+  });
+  if (!globalSessionBudget.allowed) {
+    return jsonResponse(
+      { ok: false, error: globalSessionBudget.reason || "Daily voice session quota reached. Please try again tomorrow." },
+      globalSessionBudget.status || 429,
+      { "Retry-After": String(globalSessionBudget.retryAfterSec || 3600) }
+    );
   }
 
   const apiKey = String(env.GEMINI_API_KEY || "").trim();
@@ -6003,7 +6907,7 @@ async function handleFishTts(request, env) {
   }
 }
 
-async function handleToolCall(request, env) {
+async function handleToolCall(request, env, ctx = null) {
   const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
@@ -6011,11 +6915,20 @@ async function handleToolCall(request, env) {
   }
   if (guestMode) {
     const ipHash = await getClientIpHash(request);
-    const rlBurst = enforceGuestIpRateLimit(
-      "guest:tool:10m:" + ipHash,
-      GUEST_TOOL_BURST_PER_IP,
-      GUEST_BURST_WINDOW_MS
-    );
+    const [rlBurst, rlDailyGuest] = await Promise.all([
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:tool:10m:" + ipHash,
+        GUEST_TOOL_BURST_PER_IP,
+        GUEST_BURST_WINDOW_MS
+      ),
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:tool:d:" + ipHash,
+        GUEST_DAILY_TOOL_QUOTA_PER_IP,
+        DAILY_QUOTA_WINDOW_MS
+      ),
+    ]);
     if (!rlBurst.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, error: "Guest tool limit reached. Sign in for higher limits or try again shortly." },
@@ -6023,11 +6936,6 @@ async function handleToolCall(request, env) {
         { "Retry-After": String(rlBurst.retryAfterSec) }
       );
     }
-    const rlDailyGuest = enforceGuestIpRateLimit(
-      "guest:tool:d:" + ipHash,
-      GUEST_DAILY_TOOL_QUOTA_PER_IP,
-      DAILY_QUOTA_WINDOW_MS
-    );
     if (!rlDailyGuest.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, error: "Daily guest tool limit reached. Sign in for free to continue!" },
@@ -6107,12 +7015,26 @@ async function handleToolCall(request, env) {
   }
 
   if (tool === "lookup_live_info") {
+    const globalLookupBudget = await enforceGlobalGeminiQuota(env, request, {
+      operation: "live_lookup",
+      userId: guestMode ? null : auth.user.id,
+      ctx,
+    });
+    if (!globalLookupBudget.allowed) {
+      return jsonResponse(
+        { ok: false, error: globalLookupBudget.reason || "Daily AI lookup quota reached. Please try again tomorrow." },
+        globalLookupBudget.status || 429,
+        { "Retry-After": String(globalLookupBudget.retryAfterSec || 3600) }
+      );
+    }
     if (Number.isFinite(loc.lat) && Number.isFinite(loc.lon) && !loc.city) {
       const geo = await reverseGeocode(loc.lat, loc.lon);
       Object.assign(loc, geo);
     }
     const memories = guestMode ? [] : await loadUserMemories(env, auth.user.id, 15);
-    const res = await lookupLiveInfo(String(args.query || "").slice(0, 400), env, loc, memories);
+    const res = await lookupLiveInfo(String(args.query || "").slice(0, 400), env, loc, memories, {
+      _geminiQuotaReserved: true,
+    });
     return jsonResponse(res, 200);
   }
 
@@ -6227,13 +7149,36 @@ function parseJsonObjectFromLlm(raw) {
   }
 }
 
-async function translateChatTurnToEnglish(env, userText, assistantText) {
+async function translateChatTurnToEnglish(env, userText, assistantText, request = null, userId = null, ctx = null) {
   const uIn = String(userText || "");
   const aIn = String(assistantText || "");
   const needUser = Boolean(uIn && uIn !== CHAT_REDACTED_TEXT);
   const needAssistant = Boolean(aIn && aIn !== CHAT_REDACTED_TEXT);
   if (!needUser && !needAssistant) {
     return { userText: uIn, assistantText: aIn };
+  }
+  let geminiReserved = false;
+  if (String((env && env.GEMINI_API_KEY) || "").trim()) {
+    if (userId) {
+      const rlTranslateUser = await enforceRateLimit(
+        env,
+        "rl:gemini:translate:u:" + userId,
+        120,
+        DAILY_QUOTA_WINDOW_MS
+      );
+      if (!rlTranslateUser.allowed) {
+        return { userText: uIn, assistantText: aIn };
+      }
+    }
+    const budget = await enforceGlobalGeminiQuota(env, request, {
+      operation: "chat_translate",
+      userId,
+      ctx,
+    });
+    if (!budget.allowed) {
+      return { userText: uIn, assistantText: aIn };
+    }
+    geminiReserved = true;
   }
 
   const systemPrompt =
@@ -6254,6 +7199,8 @@ async function translateChatTurnToEnglish(env, userText, assistantText) {
       temperature: 0.0,
       maxTokens: 1024,
       responseMimeType: "application/json",
+      operation: "chat_translate",
+      _geminiQuotaReserved: geminiReserved,
     });
     const parsed = parseJsonObjectFromLlm(raw);
     if (!parsed) {
@@ -6496,7 +7443,7 @@ async function handleChatSaveTurn(request, env) {
     return jsonResponse({ ok: true, saved: 0, conversation_id: conversationId });
   }
 
-  const translated = await translateChatTurnToEnglish(env, userText, assistantText);
+  const translated = await translateChatTurnToEnglish(env, userText, assistantText, request, auth.user.id);
   userText = translated.userText;
   assistantText = translated.assistantText;
 
@@ -6618,7 +7565,7 @@ function sanitizePaperAnswerText(raw, maxLen = 6000) {
   return cleaned;
 }
 
-async function handlePaperAiAsk(request, env) {
+async function handlePaperAiAsk(request, env, ctx = null) {
   const guestMode = isGuestRequest(request) && !extractAuthToken(request);
   const auth = guestMode ? null : await requireAuth(request, env);
   if (!auth && !guestMode) {
@@ -6630,11 +7577,20 @@ async function handlePaperAiAsk(request, env) {
   }
   if (guestMode) {
     const ipHash = await getClientIpHash(request);
-    const rlBurst = enforceGuestIpRateLimit(
-      "guest:paperask:10m:" + ipHash,
-      GUEST_PAPER_AI_BURST_PER_IP,
-      GUEST_BURST_WINDOW_MS
-    );
+    const [rlBurst, rlDailyGuest] = await Promise.all([
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:paperask:10m:" + ipHash,
+        GUEST_PAPER_AI_BURST_PER_IP,
+        GUEST_BURST_WINDOW_MS
+      ),
+      enforceRateLimit(
+        env,
+        "rl:gemini:guest:paperask:d:" + ipHash,
+        GUEST_DAILY_PAPER_AI_QUOTA_PER_IP,
+        DAILY_QUOTA_WINDOW_MS
+      ),
+    ]);
     if (!rlBurst.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, saved: false, error: "Guest Paper AI limit reached. Sign in for higher limits or try again shortly." },
@@ -6642,11 +7598,6 @@ async function handlePaperAiAsk(request, env) {
         { "Retry-After": String(rlBurst.retryAfterSec) }
       );
     }
-    const rlDailyGuest = enforceGuestIpRateLimit(
-      "guest:paperask:d:" + ipHash,
-      GUEST_DAILY_PAPER_AI_QUOTA_PER_IP,
-      DAILY_QUOTA_WINDOW_MS
-    );
     if (!rlDailyGuest.allowed) {
       return jsonResponse(
         { ok: false, guest_rate_limited: true, saved: false, error: "Daily guest Paper AI limit reached. Sign in for free to keep asking!" },
@@ -6667,7 +7618,7 @@ async function handlePaperAiAsk(request, env) {
         eventType: "quota_exceeded",
         severity: "warning",
         details: "Daily Paper AI quota exceeded",
-      });
+      }, ctx);
       return jsonResponse(
         { ok: false, error: "Daily Paper AI quota reached. Please try again tomorrow." },
         429,
@@ -6675,6 +7626,19 @@ async function handlePaperAiAsk(request, env) {
       );
     }
     await ensureSecuritySchema(env);
+  }
+
+  const globalPaperBudget = await enforceGlobalGeminiQuota(env, request, {
+    operation: "paper_ai",
+    userId: guestMode ? null : auth.user.id,
+    ctx,
+  });
+  if (!globalPaperBudget.allowed) {
+    return jsonResponse(
+      { ok: false, error: globalPaperBudget.reason || "Daily Paper AI quota reached. Please try again tomorrow." },
+      globalPaperBudget.status || 429,
+      { "Retry-After": String(globalPaperBudget.retryAfterSec || 3600) }
+    );
   }
 
   const { data: body, errorResponse } = await parseJsonOrError(request);
@@ -6742,6 +7706,8 @@ async function handlePaperAiAsk(request, env) {
     userPrompt,
     temperature: 0.2,
     maxTokens: 1400,
+    operation: "paper_ai",
+    _geminiQuotaReserved: true,
   });
   if (!rawAnswer) {
     rawAnswer = await callGeminiBackend(env, {
@@ -6749,6 +7715,8 @@ async function handlePaperAiAsk(request, env) {
       userPrompt,
       temperature: 0.2,
       maxTokens: 1400,
+      operation: "paper_ai",
+      _geminiQuotaReserved: true,
     });
   }
   const answer = sanitizePaperAnswerText(rawAnswer, 6000);
@@ -6952,6 +7920,18 @@ export default {
         resp = await handleAdminSummary(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/admin/audit-verify") {
         resp = await handleAdminAuditVerify(request, env, ctx);
+      } else if (request.method === "GET" && url.pathname === "/api/admin/2fa/status") {
+        resp = await handleAdmin2faStatus(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/setup") {
+        resp = await handleAdmin2faSetup(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/enable") {
+        resp = await handleAdmin2faEnable(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/verify") {
+        resp = await handleAdmin2faVerify(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/recovery-codes/regenerate") {
+        resp = await handleAdmin2faRegenerateCodes(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/admin/2fa/disable") {
+        resp = await handleAdmin2faDisable(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/resources/sign") {
         resp = await handleSignResource(request, env);
       } else if (request.method === "GET" && url.pathname === "/api/resources/signed") {
@@ -6959,7 +7939,7 @@ export default {
       } else if (request.method === "GET" && url.pathname === "/api/memory") {
         resp = await handleMemoryList(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/memory/extract") {
-        resp = await handleMemoryExtract(request, env);
+        resp = await handleMemoryExtract(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/chats") {
         resp = await handleChatList(request, env, url);
       } else if (request.method === "GET" && url.pathname === "/api/chats/messages") {
@@ -6971,15 +7951,15 @@ export default {
       } else if (request.method === "POST" && url.pathname === "/api/chats/delete") {
         resp = await handleChatDelete(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/papers/ask") {
-        resp = await handlePaperAiAsk(request, env);
+        resp = await handlePaperAiAsk(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/user/preferences") {
         resp = await handleUpdatePreferences(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/session") {
-        resp = await handleCreateSession(request, env);
+        resp = await handleCreateSession(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/tts/fish") {
         resp = await handleFishTts(request, env);
       } else if (request.method === "POST" && url.pathname === "/api/tool") {
-        resp = await handleToolCall(request, env);
+        resp = await handleToolCall(request, env, ctx);
       } else {
         resp = jsonResponse({ ok: false, error: "Not found" }, 404);
       }
