@@ -1026,6 +1026,7 @@ function publicUserShape(row, env = null) {
     provider: row.provider || "password",
     role: row.role === "admin" ? "admin" : "user",
   };
+  base.is_admin = env ? isAdminUser(base, env) : base.role === "admin";
   base.can_use_owner_voice = env ? isOwnerVoiceAllowed(base, env) : false;
   return base;
 }

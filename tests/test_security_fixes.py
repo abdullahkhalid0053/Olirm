@@ -677,6 +677,84 @@ class SecurityFixesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore_encrypted_backup(m3, restored_db, key)
 
+    def test_portable_recovery_key_mirror_and_non_dpapi_restore(self) -> None:
+        from contextlib import closing
+        import json
+        import os
+        import sqlite3
+        from unittest import mock
+        from scripts import d1_backup_restore as dbr
+
+        key = os.urandom(32)
+        passphrase = "correct-horse-battery-staple-99"
+        wrapped = dbr.protect_key_passphrase(key, passphrase)
+        self.assertEqual(dbr.unprotect_key_passphrase(wrapped, passphrase), key)
+        with self.assertRaises(ValueError):
+            dbr.unprotect_key_passphrase(wrapped, "wrong-passphrase-123")
+        with self.assertRaises(ValueError):
+            dbr.protect_key_passphrase(key, "short")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_db = tmp / "src.sqlite"
+            export_sql = tmp / "export.sql"
+            bak_dir = tmp / "bak"
+            mirror_dir = tmp / "mirror"
+            raw_key_path = tmp / "recovery-raw.txt"
+            enc_key_path = tmp / "recovery.key"
+            restored_a = tmp / "restored-raw.sqlite"
+            restored_b = tmp / "restored-pass.sqlite"
+
+            dbr.init_schema(src_db)
+            with closing(sqlite3.connect(str(src_db))) as conn:
+                conn.execute(
+                    "INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at, updated_at) "
+                    "VALUES ('u1', 'offpc@test.example', 'offpc@test.example', 'Off PC', 'google', 'user', 1, 1000, 1000)"
+                )
+                conn.commit()
+                export_sql.write_text("\n".join(conn.iterdump()) + "\n", encoding="utf-8")
+
+            # Fake DPAPI key file marker in bak_dir to ensure mirror NEVER copies keys
+            (bak_dir).mkdir(parents=True, exist_ok=True)
+            (bak_dir / ".backup-key.dpapi").write_bytes(b"fake-dpapi")
+
+            manifest = dbr.backup_encrypted_sql_file(
+                export_sql, bak_dir, key, label="mirrordb", retain_count=2, retain_days=14, mirror_dir=mirror_dir
+            )
+            mirror_manifest = mirror_dir / manifest.name
+            self.assertTrue(mirror_manifest.is_file())
+            self.assertEqual(list(mirror_dir.glob("*.dpapi")), [], "Mirror dir must never contain DPAPI key files")
+
+            # Export raw and passphrase-wrapped keys and restore strictly WITHOUT DPAPI
+            dbr.write_raw_key_file(key, raw_key_path)
+            enc_key_path.write_bytes(wrapped)
+            env_key = "OLIRM_TEST_RECOVERY_PW"
+            with mock.patch.dict(os.environ, {env_key: passphrase}, clear=False):
+                with mock.patch.object(dbr, "unprotect_key_dpapi", side_effect=RuntimeError("DPAPI must not be called")):
+                    rc_a = dbr.main([
+                        "restore-encrypted",
+                        str(mirror_manifest),
+                        str(restored_a),
+                        "--raw-key-file",
+                        str(raw_key_path),
+                    ])
+                    self.assertEqual(rc_a, 0)
+                    rc_b = dbr.main([
+                        "restore-encrypted",
+                        str(mirror_manifest),
+                        str(restored_b),
+                        "--recovery-key-file",
+                        str(enc_key_path),
+                        "--passphrase-env",
+                        env_key,
+                    ])
+                    self.assertEqual(rc_b, 0)
+
+            for rdb in (restored_a, restored_b):
+                with closing(sqlite3.connect(str(rdb))) as conn:
+                    row = conn.execute("SELECT email FROM users WHERE id = 'u1'").fetchone()
+                    self.assertEqual(row, ("offpc@test.example",))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

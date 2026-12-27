@@ -4382,6 +4382,103 @@
         transform: translateY(50%) translateX(0);
       }
     }
+    /* Admin 2FA Setup Screen */
+    .admin-2fa-card {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding: 11px 12px;
+      border-radius: 16px;
+      border: 1.5px solid rgba(26, 78, 216, 0.16);
+      background: rgba(255, 255, 255, 0.82);
+    }
+    .admin-2fa-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.67rem;
+      font-weight: 700;
+      background: rgba(15, 23, 42, 0.08);
+      color: #334155;
+      white-space: nowrap;
+    }
+    .admin-2fa-badge.is-ok {
+      background: rgba(16, 185, 129, 0.16);
+      color: #047857;
+    }
+    .admin-2fa-badge.is-warn {
+      background: rgba(245, 158, 11, 0.18);
+      color: #b45309;
+    }
+    .admin-2fa-note {
+      margin: 0;
+      font-size: 0.74rem;
+      line-height: 1.42;
+      color: rgba(22, 20, 18, 0.72);
+    }
+    .admin-2fa-qr-wrap {
+      display: flex;
+      justify-content: center;
+      padding: 10px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid rgba(22, 20, 18, 0.10);
+    }
+    .admin-2fa-qr-wrap canvas {
+      display: block;
+      width: 184px;
+      height: 184px;
+      image-rendering: pixelated;
+    }
+    .admin-2fa-secret {
+      display: block;
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.06);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #0f172a;
+      word-break: break-all;
+      text-align: center;
+    }
+    .admin-2fa-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .admin-2fa-input {
+      flex: 1;
+      min-width: 120px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1.5px solid rgba(22, 20, 18, 0.16);
+      background: #ffffff;
+      color: #161412;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-align: center;
+    }
+    .admin-2fa-codes {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .admin-2fa-codes code {
+      display: block;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.06);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-align: center;
+      color: #0f172a;
+    }
   </style>
 </head>
 <body data-theme="light">
@@ -5072,6 +5169,61 @@
               <div class="chat-empty">Loading active sessions...</div>
             </div>
           </div>
+          <div class="acc-sec hidden" id="admin2faSection" style="margin-top:8px;">
+            <div class="devices-head">
+              <div class="acc-label" style="margin:0;">Admin Security (2FA)</div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="admin-2fa-badge" id="admin2faBadge">Checking...</span>
+                <button type="button" class="drawer-link-btn" id="admin2faRefreshBtn">Refresh</button>
+              </div>
+            </div>
+            <div class="admin-2fa-card">
+              <div class="acc-msg hidden" id="admin2faMsg" role="status" aria-live="polite"></div>
+              <div id="admin2faEnrollWrap" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="admin-2fa-note">Protect admin access with an authenticator app (Google Authenticator, 1Password, Bitwarden, or Authy).</p>
+                <button type="button" class="acc-action-btn" id="admin2faSetupBtn">Set Up Authenticator (2FA)</button>
+              </div>
+              <div id="admin2faSetupBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="admin-2fa-note">1. Scan this QR code in your authenticator app (generated locally on this device), or copy the setup key.</p>
+                <div class="admin-2fa-qr-wrap">
+                  <canvas id="admin2faQrCanvas" width="184" height="184" aria-label="Authenticator QR code"></canvas>
+                </div>
+                <code class="admin-2fa-secret" id="admin2faSecretText"></code>
+                <div class="admin-2fa-row">
+                  <button type="button" class="drawer-link-btn" id="admin2faCopySecretBtn" style="flex:1;">Copy Setup Key</button>
+                  <button type="button" class="drawer-link-btn" id="admin2faCopyUriBtn" style="flex:1;">Copy otpauth URI</button>
+                </div>
+                <p class="admin-2fa-note">2. Enter the 6-digit code from your app to activate 2FA.</p>
+                <input type="text" class="admin-2fa-input" id="admin2faEnableCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="000000" aria-label="6-digit authenticator code" />
+                <button type="button" class="acc-action-btn" id="admin2faEnableBtn">Verify &amp; Enable 2FA</button>
+              </div>
+              <div id="admin2faRecoveryBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="admin-2fa-note"><strong>Save these 8 one-time recovery codes now.</strong> They will not be shown again.</p>
+                <div class="admin-2fa-codes" id="admin2faRecoveryList"></div>
+                <div class="admin-2fa-row">
+                  <button type="button" class="drawer-link-btn" id="admin2faCopyCodesBtn" style="flex:1;">Copy All</button>
+                  <button type="button" class="drawer-link-btn" id="admin2faDownloadCodesBtn" style="flex:1;">Download .txt</button>
+                </div>
+                <button type="button" class="acc-action-btn" id="admin2faDoneCodesBtn">I Saved My Recovery Codes</button>
+              </div>
+              <div id="admin2faVerifyBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="admin-2fa-note">Enter a 6-digit authenticator code or one recovery code to verify this session.</p>
+                <input type="text" class="admin-2fa-input" id="admin2faVerifyCode" inputmode="text" autocomplete="one-time-code" maxlength="20" placeholder="000000" aria-label="Admin 2FA or recovery code" />
+                <button type="button" class="acc-action-btn" id="admin2faVerifyBtn">Verify Admin Session</button>
+              </div>
+              <div id="admin2faEnabledBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="admin-2fa-note" id="admin2faRcCount">Authenticator 2FA is active.</p>
+                <details class="adv-details" id="admin2faDisableDetails">
+                  <summary class="adv-summary">Disable 2FA</summary>
+                  <div class="adv-body">
+                    <p class="admin-2fa-note">Confirm with a current 6-digit code or recovery code.</p>
+                    <input type="text" class="admin-2fa-input" id="admin2faDisableCode" autocomplete="one-time-code" maxlength="20" placeholder="000000" aria-label="Code to disable 2FA" />
+                    <button type="button" class="acc-danger-btn" id="admin2faDisableBtn">Disable Admin 2FA</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
           <details class="adv-details" id="accountAdvancedDetails">
             <summary class="adv-summary">Advanced options</summary>
             <div class="adv-body">
@@ -5245,6 +5397,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=45" defer></script>
+  <script src="./app.js?v=46" defer></script>
 </body>
 </html>

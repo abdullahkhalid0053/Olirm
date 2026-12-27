@@ -13,13 +13,16 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import getpass
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -307,6 +310,9 @@ def restore_sqlite_db(manifest_path: Path | str, target_db_path: Path | str) -> 
 
 ENC_MAGIC = b"OLIRMENC1"
 ENC_AAD = b"olirm-d1-backup-v1"
+RECOVERY_KEY_MAGIC = b"OLIRMKEY1"
+RECOVERY_KEY_AAD = b"olirm-d1-recovery-key-v1"
+RECOVERY_PBKDF2_ITERS = 600_000
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -375,6 +381,80 @@ def ensure_dpapi_key(key_file: Path | str) -> bytes:
     raw = os.urandom(32)
     k_path.write_bytes(protect_key_dpapi(raw))
     return raw
+
+
+def protect_key_passphrase(raw_key: bytes, passphrase: str) -> bytes:
+    """Wrap a 32-byte backup key with PBKDF2-HMAC-SHA256 + AES-256-GCM (cross-platform)."""
+    if len(raw_key) != 32:
+        raise ValueError("Backup key must be exactly 32 bytes.")
+    if not passphrase or len(passphrase) < 12:
+        raise ValueError("Recovery passphrase must be at least 12 characters.")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    kek = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, RECOVERY_PBKDF2_ITERS, dklen=32)
+    ct = AESGCM(kek).encrypt(nonce, raw_key, RECOVERY_KEY_AAD)
+    return RECOVERY_KEY_MAGIC + salt + nonce + ct
+
+
+def unprotect_key_passphrase(blob: bytes, passphrase: str) -> bytes:
+    """Unwrap a portable passphrase-protected backup key (zero DPAPI dependency)."""
+    min_len = len(RECOVERY_KEY_MAGIC) + 16 + 12 + 16
+    if not blob.startswith(RECOVERY_KEY_MAGIC) or len(blob) <= min_len:
+        raise ValueError("Invalid recovery key file format.")
+    if not passphrase:
+        raise ValueError("Recovery passphrase is required.")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    off = len(RECOVERY_KEY_MAGIC)
+    salt = blob[off : off + 16]
+    nonce = blob[off + 16 : off + 28]
+    ct = blob[off + 28 :]
+    kek = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, RECOVERY_PBKDF2_ITERS, dklen=32)
+    try:
+        raw = AESGCM(kek).decrypt(nonce, ct, RECOVERY_KEY_AAD)
+    except Exception as exc:
+        raise ValueError("Failed to decrypt recovery key (wrong passphrase or corrupted file).") from exc
+    if len(raw) != 32:
+        raise ValueError("Decrypted recovery key must be 32 bytes.")
+    return raw
+
+
+def write_raw_key_file(raw_key: bytes, out_path: Path | str) -> Path:
+    """Write a portable Base64URL recovery key file (never logs or prints the key)."""
+    if len(raw_key) != 32:
+        raise ValueError("Backup key must be exactly 32 bytes.")
+    dest = Path(out_path).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    b64 = base64.urlsafe_b64encode(raw_key).decode("ascii").rstrip("=")
+    lines = [
+        "# Olirm D1 Backup Recovery Key (AES-256-GCM, 32 bytes Base64URL)",
+        "# Move this value into your password manager / offline backup, then delete this file.",
+        "# NEVER commit this file or store it in the same cloud folder as your backups.",
+        f"KEY={b64}",
+        "",
+    ]
+    dest.write_text("\n".join(lines), encoding="utf-8")
+    return dest
+
+
+def read_raw_key_file(key_path: Path | str) -> bytes:
+    """Read a portable Base64URL recovery key file (zero DPAPI dependency)."""
+    src = Path(key_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Raw key file not found: {src}")
+    for line in src.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        val = s.split("=", 1)[1].strip() if s.startswith("KEY=") else s
+        padded = val + "=" * ((4 - (len(val) % 4)) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(raw) != 32:
+            raise ValueError("Raw recovery key must decode to exactly 32 bytes.")
+        return raw
+    raise ValueError("No KEY= entry found in raw key file.")
 
 
 def encrypt_bytes_aesgcm(plaintext: bytes, key: bytes) -> bytes:
@@ -458,8 +538,9 @@ def backup_encrypted_sql_file(
     label: str = "nuvos-auth-db",
     retain_count: int = 14,
     retain_days: int = 14,
+    mirror_dir: Path | str | None = None,
 ) -> Path:
-    """Validate a SQL dump via ephemeral SQLite restore, gzip+AES-256-GCM encrypt, and prune old sets."""
+    """Validate a SQL dump via ephemeral SQLite restore, gzip+AES-256-GCM encrypt, mirror if set, and prune old sets."""
     src_sql = Path(sql_path).resolve()
     out_dir = Path(backup_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -497,6 +578,12 @@ def backup_encrypted_sql_file(
     }
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     prune_old_backups(out_dir, retain_count=retain_count, retain_days=retain_days)
+    if mirror_dir:
+        m_dir = Path(mirror_dir).resolve()
+        m_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(enc_path, m_dir / enc_path.name)
+        shutil.copy2(manifest_path, m_dir / manifest_path.name)
+        prune_old_backups(m_dir, retain_count=retain_count, retain_days=retain_days)
     return manifest_path
 
 
@@ -584,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_enc = sub.add_parser(
         "backup-encrypted-sql",
-        help="Validate, gzip+AES-256-GCM encrypt a SQL export using a DPAPI key, and prune old backups.",
+        help="Validate, gzip+AES-256-GCM encrypt a SQL export using a DPAPI key, mirror if configured, and prune old backups.",
     )
     p_enc.add_argument("sql_path")
     p_enc.add_argument("backup_dir")
@@ -592,6 +679,17 @@ def main(argv: list[str] | None = None) -> int:
     p_enc.add_argument("--label", default="nuvos-auth-db")
     p_enc.add_argument("--retain-count", type=int, default=14)
     p_enc.add_argument("--retain-days", type=int, default=14)
+    p_enc.add_argument("--mirror-dir", default=None)
+
+    p_exp = sub.add_parser(
+        "export-recovery-key",
+        help="Export a DPAPI-protected backup key to a portable recovery file (never prints the key).",
+    )
+    p_exp.add_argument("--key-file", required=True)
+    exp_out = p_exp.add_mutually_exclusive_group(required=True)
+    exp_out.add_argument("--out-raw", default=None)
+    exp_out.add_argument("--out-encrypted", default=None)
+    p_exp.add_argument("--passphrase-env", default=None)
 
     p_eres = sub.add_parser(
         "restore-encrypted",
@@ -599,7 +697,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_eres.add_argument("manifest_path")
     p_eres.add_argument("target_db")
-    p_eres.add_argument("--key-file", required=True)
+    eres_key = p_eres.add_mutually_exclusive_group(required=True)
+    eres_key.add_argument("--key-file", default=None)
+    eres_key.add_argument("--raw-key-file", default=None)
+    eres_key.add_argument("--recovery-key-file", default=None)
+    p_eres.add_argument("--passphrase-env", default=None)
 
     p_prune = sub.add_parser("prune", help="Prune old backups by count and age.")
     p_prune.add_argument("backup_dir")
@@ -630,23 +732,42 @@ def main(argv: list[str] | None = None) -> int:
             label=args.label,
             retain_count=args.retain_count,
             retain_days=args.retain_days,
+            mirror_dir=args.mirror_dir,
         )
         meta = json.loads(manifest.read_text(encoding="utf-8"))
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "manifest": str(manifest),
-                    "encrypted_file": meta["encrypted_file"],
-                    "ciphertext_bytes": meta["ciphertext_bytes"],
-                    "plaintext_bytes": meta["plaintext_bytes"],
-                    "table_counts": meta["table_counts"],
-                },
-                indent=2,
-            )
-        )
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "manifest": str(manifest),
+            "encrypted_file": meta["encrypted_file"],
+            "ciphertext_bytes": meta["ciphertext_bytes"],
+            "plaintext_bytes": meta["plaintext_bytes"],
+            "table_counts": meta["table_counts"],
+        }
+        if args.mirror_dir:
+            out_payload["mirror_dir"] = str(Path(args.mirror_dir).resolve())
+        print(json.dumps(out_payload, indent=2))
+    elif args.cmd == "export-recovery-key":
+        k_path = Path(args.key_file).resolve()
+        if not k_path.is_file():
+            raise FileNotFoundError(f"DPAPI key file not found: {k_path}")
+        raw_key = ensure_dpapi_key(k_path)
+        if args.out_raw:
+            dest = write_raw_key_file(raw_key, args.out_raw)
+            print(json.dumps({"ok": True, "out": str(dest), "format": "raw-base64url"}, indent=2))
+        else:
+            pw = os.environ.get(args.passphrase_env, "") if args.passphrase_env else getpass.getpass("Recovery passphrase (min 12 chars): ")
+            dest = Path(args.out_encrypted).resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(protect_key_passphrase(raw_key, pw))
+            print(json.dumps({"ok": True, "out": str(dest), "format": "passphrase-aes256gcm"}, indent=2))
     elif args.cmd == "restore-encrypted":
-        key = ensure_dpapi_key(args.key_file)
+        if args.key_file:
+            key = ensure_dpapi_key(args.key_file)
+        elif args.raw_key_file:
+            key = read_raw_key_file(args.raw_key_file)
+        else:
+            pw = os.environ.get(args.passphrase_env, "") if args.passphrase_env else getpass.getpass("Recovery passphrase: ")
+            key = unprotect_key_passphrase(Path(args.recovery_key_file).read_bytes(), pw)
         summary = restore_encrypted_backup(args.manifest_path, args.target_db, key)
         print(json.dumps(summary, indent=2))
     elif args.cmd == "prune":
