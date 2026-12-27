@@ -1,126 +1,67 @@
-# Olirm — Voice-Controlled Windows AI Agent
+# Olirm
 
-Olirm (pronounced *"Oh-lirm"*) is a multilingual, voice-controlled Windows 11 desktop, WhatsApp, and phone AI agent powered by [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP) (`21` OS automation tools + `56` custom tools = **`77` unified tools**), Gemini (`gemini-3.5-flash` + automatic multi-model & FreeLLMAPI fallback), local `FreeLLMAPI` (`http://localhost:3001/v1`), or local `Ollama` (`qwen2.5:7b`), [OpenJarvis](https://github.com/open-jarvis/OpenJarvis) deep-research/agents/memory integration, local `faster-whisper` multilingual STT (`base`), natural neural `edge-tts` voices (`en-US-EmmaMultilingualNeural`, `ur-PK-UzmaNeural`, `hi-IN-SwaraNeural`, `ar-SA-ZariyahNeural`), and a modern dark glassmorphic PyQt6 Command Center UI.
+**Olirm** (pronounced *"Oh-lirm"*) is a real-time AI voice assistant, live translator, and FAST-NUCES past papers study tutor built for natural spoken conversations in **English** and **Roman Urdu / Urdu**.
 
-## Key Highlights
+- **Website:** [https://olirm.pages.dev/](https://olirm.pages.dev/)
+- **Voice & Past Papers App:** [https://olirm.pages.dev/voice-app.html](https://olirm.pages.dev/voice-app.html)
 
-- **Multimodal Live Screen Vision (`tools/vision_tools.py`):** Ask *"What is on my screen?"* or capture screenshots to `Pictures/Olirm Screenshots`—captures the active Windows display cleanly and analyzes errors, code, UI, or images via Gemini vision.
-- **Persistent Reminders, Timers & Pomodoro (`core/scheduler.py`):** SQLite-backed alarms, relative countdowns (*"in 15 minutes"*), clock reminders (*"5:30 pm"*), and 25-minute Pomodoro focus sessions with voice chime + toast alerts.
-- **System Health & Network Diagnostics (`tools/diagnostics_tools.py`):** Live CPU/RAM/disk/battery/uptime checks, top memory/CPU process monitoring, and DNS + TCP latency diagnostics.
-- **Persistent Clipboard History (`core/clipboard_history.py`):** Automatically tracks unique copied snippets in SQLite so you can list, keyword-search, and restore previous clipboard entries by voice.
-- **Command Center Pro UI (`ui/command_center.py`):** Live CPU/RAM telemetry chip, Full Screen mode (`⛶` / `F11`), `Ctrl+F` feed filter, one-click **Analyze Screen** & **Pomodoro 25m** triggers, Markdown transcript export, in-app **Gemini API Key & Model** switcher, and hide-to-tray single-instance IPC (`restart_nuvos.bat`).
-- **Zero-Latency Fast-Path & Smart Tool Pruning:** Instant local responses for common triggers plus query-scoped tool selection (`core/fast_path.py`, `tools/registry.py`).
-- **Multilingual Voice & Spoken Urdu Routing:** Auto-detects spoken languages via `faster-whisper` (`base`) and replies natively in the same language (including Urdu script spoken via `ur-PK-AsadNeural`), with Urdu/Roman-Urdu safety confirmations.
-- **Always-On Background Wake Word (`Olirm`):** Silero VAD + speech-confidence filtering (`strict_speech`) catches start-of-phrase wake triggers cleanly and pops Olirm up in Full Screen.
-- **3D Holographic Core & Web Command Deck (`ui/command_center.py`, `server/web_dashboard_3d.py`):** Interactive 3D perspective icosahedron orb in the PyQt6 desktop app plus a Three.js 3D Dual-Core Web Command Deck (`/` and `/dashboard`) unifying Olirm and OpenJarvis.
-- **Bidirectional OpenJarvis Attachment (`core/openjarvis_bridge.py`, `tools/openjarvis_tools.py`):** Deep-research agents, skills (`jarvis_skills`), Intelligence-Per-Watt telemetry (`jarvis_telemetry`), memory (`jarvis_memory`), digest (`jarvis_digest`), and reverse localhost bridge (`/api/openjarvis/execute`).
-- **Live Phone-Call Mobile Control (`core/mobile_controller.py`, `tools/mobile_control_tools.py`, `server/mobile_call_ui.py`):** Call Olirm from your phone at `/call?mode=owner_command` to control apps (WhatsApp, YouTube, Spotify, Maps, Camera), hardware (flashlight/torch, vibrate, volume, media, Wi-Fi/Bluetooth), and Android ADB actions hands-free with an owner-only voice `"Confirm"` safety gate.
-- **WhatsApp Desktop & Full-Duplex Phone Engine:** Open chats, message, read recent messages, or place WhatsApp calls (`tools/whatsapp_tools.py`), plus full-duplex `gemini-4-live` mobile calling over `ntfy` + Cloudflare Quick Tunnel (`server/twilio_bridge.py`).
+---
 
-## Project Structure
+## What's Inside Olirm
+
+### Real-Time Voice Calls with Instant Interruption
+- Start a live voice call directly from the browser on desktop or mobile with a single tap on **Start Call**.
+- Interrupt naturally while Olirm is speaking — it stops immediately and listens to you.
+
+### 3 Dedicated Call Modes
+- **FAST Guide:** Guidance for FAST-NUCES students — starting with Chiniot-Faisalabad (CFD) campus and covering all campuses — including FLEX, GPA & attendance rules, and everyday campus questions.
+- **Past Papers:** Interactive voice tutor for exam practice, dry runs, lab prep, and walkthroughs.
+- **Translator:** Instant spoken Urdu / Roman Urdu ↔ English live translation.
+
+### FAST-NUCES Past Papers Library (`2,918` Papers across `102` Course Folders)
+- Organized across all **6 campuses**: Chiniot-Faisalabad, Islamabad, Karachi, Lahore, Peshawar, and Multan.
+- Fast campus and course browsing, instant search filtering, smooth touch scrolling, and local bookmarking.
+- Built-in **Ask Olirm AI** (text or voice) to ask questions about any paper or course folder.
+
+### Voices & Interactive Themes
+- Multiple selectable voice personalities (**Cute**, **Sweet**, **Bright**, **Breezy**, plus upcoming voices).
+- Customizable interactive glass themes with animated worlds, saved per account.
+
+### Accounts, Guest Mode & Call History
+- **Continue as Guest:** Explore Olirm immediately with local bookmarks and preferences stored on your device.
+- **Signed-In Accounts:** Sign in with **Google** or **Email & Password** to sync your theme, voice, and private call transcripts across sessions.
+- **Recent Call History:** Stores up to the **10 most recent** conversations per account (automatically removing the oldest on the 11th call), with options to view, export, or delete any chat. Urdu conversations are saved in Roman Urdu and other languages in English.
+
+### Privacy & Security
+- Strict per-account data isolation — each user can only access their own data and chat history.
+- All API keys and secrets are kept exclusively server-side (never exposed in the browser).
+- Protected with `HttpOnly` / `Secure` session cookies, session-bound CSRF checks, strict Content Security Policy (CSP), and rate limiting.
+
+---
+
+## Repository Structure
 
 ```text
-nuvos/
-├── assets/
-│   └── nuvos.ico               # Desktop / Start Menu app icon
-├── config/
-│   ├── macros.json             # Multi-step voice workflow macros
-│   ├── settings.py             # Typed .env configuration loader
-│   └── system_prompt.py        # Concise multilingual persona + spoken-Urdu hint
-├── core/
-│   ├── clipboard_history.py    # Background Windows clipboard monitor backed by SQLite
-│   ├── com_audio.py            # Persistent STA COM thread for Windows CoreAudio
-│   ├── events.py               # AgentState, ActivityEvent & thread-safe EventBus
-│   ├── fast_path.py            # Zero-LLM local fast-path router
-│   ├── llm_router.py           # Gemini streaming/vision + FreeLLMAPI fallback + Ollama
-│   ├── logging_setup.py        # Rotating file & console logging
-│   ├── mcp_bridge.py           # Async Windows-MCP client (stdio / streamable-http)
-│   ├── memory.py               # SQLite prefs, contacts, calls, reminders & clipboard history
-│   ├── orchestrator.py         # Voice -> LLM -> SafetyGate -> Tools -> TTS loop
-│   ├── safety.py               # Two-tier Safe vs Destructive voice/UI confirmation gate
-│   ├── scheduler.py            # Background reminder & Pomodoro timer daemon
-│   ├── stt.py                  # Local faster-whisper + Silero VAD + CoreAudio unmute
-│   ├── tts.py                  # edge-tts + SentenceStreamSpeaker + barge-in monitor
-│   └── wake_word.py            # Global hotkeys (Ctrl+Space / Esc) & strict Olirm listener
-├── server/
-│   ├── mobile_call_ui.py       # Mobile Web Audio PCM live call UI (/call)
-│   ├── phone_prompts.py        # Natural human phone persona & dynamic context injection
-│   └── twilio_bridge.py        # Starlette ASGI bridge (Mobile /ws/mobile-call + Twilio)
-├── tools/
-│   ├── clipboard_tools.py      # Clipboard history list, search, and restore tools
-│   ├── diagnostics_tools.py    # System health, top processes, and network latency checks
-│   ├── install_shortcut.py     # Generates assets/nuvos.ico & Start Menu / Startup shortcuts
-│   ├── macros.py               # Macro engine & tools
-│   ├── memory_tools.py         # Persistent memory, live status & contact tools
-│   ├── openjarvis_tools.py     # OpenJarvis deep research, agents, memory & FreeLLMAPI status
-│   ├── phone_agent.py          # Mobile ring (ntfy + cloudflared) & Twilio phone tools
-│   ├── registry.py             # Unified custom + Windows-MCP tool registry & pruning
-│   ├── scheduler_tools.py      # Reminder, timer, and Pomodoro session tools
-│   ├── system_controls.py      # Brightness, volume, mute, Wi-Fi/Bluetooth, battery, power
-│   ├── vision_tools.py         # Live screen vision analysis & PNG screenshot capture
-│   ├── web_actions.py          # YouTube play, Google search, open URL, webpage summarize
-│   ├── whatsapp_tools.py       # WhatsApp Desktop open, message, call & read recent
-│   └── workspace_tools.py      # Clipboard read/write/summarize, fuzzy search, folder cleanup
-├── ui/
-│   ├── command_center.py       # Command Center, Full Screen, Ctrl+F search, export & Orb
-│   └── hud.py                  # Bottom-center Mini Pill HUD + System Tray
-├── tests/
-│   ├── verify_advanced_features.py # Vision, scheduler, diagnostics, clipboard & UI suite
-│   ├── verify_integrations.py  # FreeLLMAPI router/fallback & OpenJarvis tool integration suite
-│   ├── verify_nuvos.py         # 11-subsystem Olirm verification suite
-│   └── verify_phone_engine.py  # 8-check phone & mobile live call verification suite
-├── .env.example
-├── main.py
-├── pyproject.toml
-├── requirements.txt
-├── restart_nuvos.bat           # Clean single-instance relauncher
-├── run_nuvos.bat               # Silent desktop launcher (pythonw.exe)
-└── run_phone_bridge.bat        # Standalone phone bridge launcher
+Olirm/
+├── docs/                   # Web app frontend (landing page, voice app, PWA & Past Papers)
+│   ├── index.html          # Olirm homepage
+│   ├── voice-app.html      # Live voice & Past Papers web app
+│   ├── app.js              # Client logic (voice calls, modes, themes, chats, Past Papers)
+│   ├── sw.js               # Service worker & offline shell caching
+│   ├── manifest.webmanifest# PWA manifest
+│   ├── privacy.html        # Privacy Policy
+│   ├── terms.html          # Terms of Service
+│   └── resources/          # Scanned & redacted Past Papers PDFs and manifest.json
+├── cloudflare-worker/      # Edge API backend (auth, D1 database, voice sessions & Paper AI)
+│   ├── worker.js
+│   └── wrangler.jsonc
+└── tests/                  # Automated security & verification tests
 ```
 
-## Setup from GitHub
+---
 
-1. **Install Python dependencies** (Python 3.12 recommended):
-   ```powershell
-   uv sync --python 3.12
-   # or: pip install -r requirements.txt
-   ```
-2. **Create `.env` from template** and add your `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-3. **Install Windows-MCP** into `vendor/Windows-MCP` (`vendor/` is gitignored):
-   ```powershell
-   git clone https://github.com/CursorTouch/Windows-MCP vendor/Windows-MCP
-   cd vendor/Windows-MCP
-   uv sync
-   cd ..\..
-   ```
-4. *(Optional)* Download `cloudflared.exe` to `vendor/cloudflared.exe` if you want zero-Twilio mobile call ringing via `ntfy`.
-5. *(Optional)* Install desktop Start Menu & Windows Startup shortcuts:
-   ```powershell
-   .venv\Scripts\python.exe tools\install_shortcut.py
-   ```
+## Links & Support
 
-### Security Configuration (Required Before LAN / Remote Access)
-
-- **`MOBILE_COMPANION_SECRET`:** Mandatory for any non-localhost, LAN, or remote tunnel access to `server/twilio_bridge.py`. Without it, owner trust is restricted strictly to direct loopback connections without proxy headers (`NUVOS_ALLOW_LAN_TRUST=false` by default).
-- **`NTFY_TOPIC` (+ optional `NTFY_TOKEN`):** Public `ntfy.sh` topics are readable and writable by anyone who guesses the name. Generate a high-entropy random topic (e.g., `olirm-<32 random hex chars>`), and set `NTFY_TOKEN` when using an authenticated ntfy server or reserved topic.
-- **`TWILIO_PUBLIC_URL` & `TWILIO_AUTH_TOKEN`:** Always set both in Twilio mode so webhook signatures are enforced and TwiML `<Stream>` URLs never fall back to the request `Host` header.
-
-## Running & Controls
-
-- **Launch silently:** double-click `run_nuvos.bat` or `restart_nuvos.bat` (or press **Windows** -> `Olirm`).
-  - Background tray mode: `.venv\Scripts\pythonw.exe main.py --background`
-  - Mini Pill HUD only: `.venv\Scripts\pythonw.exe main.py --pill-only`
-  - Headless text CLI: `.venv\Scripts\python.exe main.py --text-cli`
-- **Full Screen & Search:** Click **`⛶`** in the title bar, press **`F11`**, or double-click the top bar for Full Screen; press **`Ctrl + F`** to filter the live transcript & tool cards, or click **Export Chat** to save a Markdown log.
-- **`Ctrl + Space`:** Toggle Push-to-Talk voice capture.
-- **`Esc` / `STOP`:** Interrupt speech, capture, or running tools immediately.
-- **Wake Word (`Olirm`):** Toggle in the sidebar; pops Olirm to Full Screen when addressed at the start of a phrase.
-- **Switch Brain & API Key:** Click **Brain: Gemini** to toggle between Gemini and local Ollama (`qwen2.5:7b`), or **Gemini API Key & Model** to update your key/model live.
-- **Two-Tier Safety Gate:** Safe actions run immediately; destructive actions (deleting files, killing processes, registry edits, mutating PowerShell, shutdown/sleep, organizing folders, outgoing calls/messages) pause for spoken **`"Confirm"` / `"Yes"` / `"Haan"` / `"ہاں"`** or clicking **Confirm**.
-
-## Support
-
-For questions or support, email [olirm.support@gmail.com](mailto:olirm.support@gmail.com).
+- **Privacy Policy:** [https://olirm.pages.dev/privacy.html](https://olirm.pages.dev/privacy.html)
+- **Terms of Service:** [https://olirm.pages.dev/terms.html](https://olirm.pages.dev/terms.html)
+- **Support:** [olirm.support@gmail.com](mailto:olirm.support@gmail.com)
