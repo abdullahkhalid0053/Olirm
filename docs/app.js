@@ -40,6 +40,7 @@
 
     const THEME_STORAGE_KEY = "nuvos_design_theme";
     const GUEST_MODE_STORAGE_KEY = "olirm_guest_mode";
+    const ONBOARDED_STORAGE_KEY = "olirm_onboarded";
     const GUEST_BOOKMARKS_STORAGE_KEY = "olirm_guest_bookmarks_v1";
     const GUEST_CHATS_STORAGE_KEY = "olirm_guest_chats_v1";
     const MAX_GUEST_CHATS = 10;
@@ -4397,6 +4398,7 @@
     function enterApp(user, serverPrefs) {
       const enteringFromHidden = Boolean(appShell && appShell.classList.contains("hidden"));
       setStoredGuestMode(false);
+      try { localStorage.setItem(ONBOARDED_STORAGE_KEY, "1"); } catch (_) {}
       currentUser = user || null;
       if (user) setStoredUser(user);
       if (serverPrefs) {
@@ -6932,7 +6934,7 @@
           doneText: "✓ Going home",
           cancelToast: "Hold to go home",
           onConfirm: () => {
-            window.location.href = (homeBtn && homeBtn.dataset.holdHref) || "./";
+            window.location.href = (homeBtn && homeBtn.dataset.holdHref) || "./?home=1";
           },
         }
       );
