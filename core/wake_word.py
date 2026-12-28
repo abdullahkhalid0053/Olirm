@@ -170,18 +170,21 @@ def matches_wake_phrase(transcript: str, phrase: str = "olirm") -> bool:
 
 
 class HotkeyManager:
-    """Listens globally for Ctrl+Space (toggle listen) and Esc (instant interrupt)."""
+    """Listens globally for Ctrl+Space (toggle listen), Esc (interrupt), and Ctrl+Shift+X (Skydive stop)."""
 
     def __init__(
         self,
         on_toggle_listen: Callable[[], None],
         on_interrupt: Callable[[], None],
+        on_skydive_stop: Callable[[], None] | None = None,
     ) -> None:
         self._on_toggle_listen = on_toggle_listen
         self._on_interrupt = on_interrupt
+        self._on_skydive_stop = on_skydive_stop
         self._listener: keyboard.Listener | None = None
         self._pressed: set[Any] = set()
         self._last_toggle_ts = 0.0
+        self._last_skydive_stop_ts = 0.0
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -193,7 +196,7 @@ class HotkeyManager:
         )
         self._listener.daemon = True
         self._listener.start()
-        logger.info("Global hotkeys active: Ctrl+Space (listen), Esc (interrupt).")
+        logger.info("Global hotkeys active: Ctrl+Space (listen), Esc (interrupt), Ctrl+Shift+X (Skydive stop).")
 
     def stop(self) -> None:
         if self._listener is not None:
@@ -209,6 +212,20 @@ class HotkeyManager:
             for k in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r)
         )
 
+    def _is_shift_pressed(self) -> bool:
+        return any(
+            k in self._pressed
+            for k in (keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r)
+        )
+
+    @staticmethod
+    def _is_x_key(key: Any) -> bool:
+        ch = getattr(key, "char", None)
+        if isinstance(ch, str) and ch in {"x", "X", "\x18"}:
+            return True
+        vk = getattr(key, "vk", None)
+        return vk == 0x58
+
     def _handle_press(self, key: Any) -> None:
         with self._lock:
             self._pressed.add(key)
@@ -217,6 +234,22 @@ class HotkeyManager:
                 threading.Thread(
                     target=self._on_interrupt, name="nuvos-esc-interrupt", daemon=True
                 ).start()
+                return
+
+            if (
+                self._on_skydive_stop is not None
+                and self._is_ctrl_pressed()
+                and self._is_shift_pressed()
+                and self._is_x_key(key)
+            ):
+                now = time.monotonic()
+                if now - self._last_skydive_stop_ts > 0.25:
+                    self._last_skydive_stop_ts = now
+                    threading.Thread(
+                        target=self._on_skydive_stop,
+                        name="olirm-skydive-stop-hotkey",
+                        daemon=True,
+                    ).start()
                 return
 
             if key == keyboard.Key.space and self._is_ctrl_pressed():
