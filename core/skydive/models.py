@@ -123,6 +123,7 @@ class ScreenObservation:
     window_class: str = ""
     window_title: str = ""
     active_tab_title: str = ""
+    active_tab_rid: str = ""
     window_context: WindowContextKind = WindowContextKind.FOREIGN_OR_UNKNOWN
     window_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
     focused_element: UIAElementInfo | None = None

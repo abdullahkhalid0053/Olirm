@@ -24,7 +24,7 @@ from core.skydive.models import (
     WindowContextKind,
 )
 from core.skydive.planner import SkydivePlanner
-from core.skydive.policy import SkydivePolicy, normalize_shortcut
+from core.skydive.policy import SkydivePolicy, normalize_shortcut, unsaved_tab_title_from_text
 from core.skydive.uia_backend import SkydiveBackend, normalize_line_endings
 
 logger = logging.getLogger("nuvos.skydive.session")
@@ -71,7 +71,9 @@ class SkydiveSessionManager:
         self._locked_pid: int | None = None
         self._locked_hwnd: int | None = None
         self._locked_tab_name = ""
+        self._locked_tab_rid = ""
         self._allowed_saved_basenames: set[str] = set()
+        self._allowed_unsaved_labels: set[str] = set()
         self._last_shortcut = ""
 
         self._stop_event = threading.Event()
@@ -250,7 +252,9 @@ class SkydiveSessionManager:
             self._locked_pid = None
             self._locked_hwnd = None
             self._locked_tab_name = ""
+            self._locked_tab_rid = ""
             self._allowed_saved_basenames = set()
+            self._allowed_unsaved_labels = set()
             self._last_shortcut = ""
             self._state = SkydiveState.OBSERVING
 
@@ -504,6 +508,7 @@ class SkydiveSessionManager:
             self._locked_hwnd = hwnd
             self._locked_pid = pid
             self._locked_tab_name = tab_name
+            self._locked_tab_rid = str(getattr(self.backend, "last_locked_tab_rid", "") or "")
 
         log.append(
             step_no=0,
@@ -546,6 +551,8 @@ class SkydiveSessionManager:
                 locked_hwnd=self._locked_hwnd,
                 locked_tab_name=self._locked_tab_name,
                 allowed_saved_basenames=self._allowed_saved_basenames,
+                allowed_unsaved_labels=self._allowed_unsaved_labels,
+                locked_tab_rid=self._locked_tab_rid,
             )
             if self._stop_event.is_set():
                 return
@@ -630,6 +637,8 @@ class SkydiveSessionManager:
                 locked_tab_name=self._locked_tab_name,
                 save_dir=save_dir,
                 allowed_saved_basenames=self._allowed_saved_basenames,
+                allowed_unsaved_labels=self._allowed_unsaved_labels,
+                locked_tab_rid=self._locked_tab_rid,
                 last_shortcut=self._last_shortcut,
                 confirmed=False,
             )
@@ -706,6 +715,8 @@ class SkydiveSessionManager:
                     locked_tab_name=self._locked_tab_name,
                     save_dir=save_dir,
                     allowed_saved_basenames=self._allowed_saved_basenames,
+                    allowed_unsaved_labels=self._allowed_unsaved_labels,
+                    locked_tab_rid=self._locked_tab_rid,
                     last_shortcut=self._last_shortcut,
                     confirmed=True,
                 )
@@ -946,6 +957,13 @@ class SkydiveSessionManager:
             if not verified:
                 extra["error_code"] = "type_verification_failed"
                 return (False, "type_verification_failed", extra)
+            if append_mode:
+                # Windows 11 Notepad renames an unsaved blank tab to the first typed line.
+                # Track ONLY the verified first line we ourselves typed (never logged!).
+                unsaved_label = unsaved_tab_title_from_text(actual_norm)
+                if unsaved_label:
+                    with self._lock:
+                        self._allowed_unsaved_labels.add(unsaved_label)
             return (True, f"Typed & verified {typed} chars", extra)
 
         if action == AllowedAction.PRESS_SHORTCUT:

@@ -51,6 +51,8 @@ class SkydiveBackend(Protocol):
         locked_hwnd: int | None,
         locked_tab_name: str,
         allowed_saved_basenames: Iterable[str],
+        allowed_unsaved_labels: Iterable[str] = (),
+        locked_tab_rid: str = "",
     ) -> ScreenObservation: ...
 
     def verify_before_type(
@@ -93,10 +95,14 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -TypeDefinition @"
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
 public class SkReadWin {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 }
 "@
 $lockedPid = 0
@@ -160,6 +166,39 @@ if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pat
     $txt = [string]$vp.Current.Value
     [PSCustomObject]@{ ok = $true; text = $txt; source = 'value_pattern' } | ConvertTo-Json -Compress
     exit 0
+}
+# Win32 common dialogs (e.g. Save As #32770 File name Edit aid=1001) do not expose UIA Text/ValuePattern.
+# Only read via WM_GETTEXT when class is strictly Edit, NativeWindowHandle is owned by locked PID,
+# and neither UIA IsPassword nor Win32 ES_PASSWORD (0x20) is set.
+$feClass = ''
+$feHwndVal = 0
+try {
+    $feClass = [string]$fe.Current.ClassName
+    $feHwndVal = [int64]$fe.Current.NativeWindowHandle
+} catch {}
+if (($feClass -eq 'Edit') -and ($feHwndVal -gt 0)) {
+    $feHwnd = [IntPtr]$feHwndVal
+    [uint32]$fePid = 0
+    [void][SkReadWin]::GetWindowThreadProcessId($feHwnd, [ref]$fePid)
+    if (($lockedPid -eq 0) -or ([int]$fePid -eq $lockedPid)) {
+        $GWL_STYLE = -16
+        $ES_PASSWORD = 0x0020
+        $style = [SkReadWin]::GetWindowLongW($feHwnd, $GWL_STYLE)
+        if (($style -band $ES_PASSWORD) -ne 0) {
+            [PSCustomObject]@{ ok = $false; error = 'password_field' } | ConvertTo-Json -Compress
+            exit 0
+        }
+        $WM_GETTEXTLENGTH = 0x000E
+        $WM_GETTEXT = 0x000D
+        $len = [int][SkReadWin]::SendMessageW($feHwnd, $WM_GETTEXTLENGTH, [IntPtr]::Zero, [IntPtr]::Zero)
+        if ($len -ge 0 -and $len -le 4096) {
+            $cap = $len + 1
+            $sb = New-Object System.Text.StringBuilder $cap
+            [void][SkReadWin]::SendMessageW($feHwnd, $WM_GETTEXT, [IntPtr]$cap, $sb)
+            [PSCustomObject]@{ ok = $true; text = $sb.ToString(); source = 'win32_wm_gettext' } | ConvertTo-Json -Compress
+            exit 0
+        }
+    }
 }
 [PSCustomObject]@{ ok = $false; error = 'uia_unreadable' } | ConvertTo-Json -Compress
 """
@@ -366,8 +405,9 @@ $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 $winTitle = ''
 if ($root -ne $null) { $winTitle = [string]$root.Current.Name }
 
-# Detect selected tab title on Windows 11 tabbed Notepad WITHOUT reading other tabs' documents.
+# Detect selected tab title & UIA RuntimeId on Windows 11 tabbed Notepad WITHOUT reading other tabs' documents.
 $activeTab = ''
+$activeTabRid = ''
 if ($root -ne $null) {
     try {
         $tabCond = New-Object System.Windows.Automation.PropertyCondition(
@@ -381,6 +421,7 @@ if ($root -ne $null) {
                 if ($ti.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
                     if ($selPat.Current.IsSelected) {
                         $activeTab = ([string]$ti.Current.Name -replace '\s+', ' ').Trim()
+                        try { $activeTabRid = ($ti.GetRuntimeId() -join '.') } catch {}
                         break
                     }
                 }
@@ -389,20 +430,39 @@ if ($root -ne $null) {
     } catch {}
 }
 
-# Early exit if caller passed allowed tab names and current tab does NOT match (never read other tabs!)
+# Early exit if caller passed allowed tab names/RuntimeId and current tab does NOT match (never read other tabs!)
 # Skip only for modal/child dialogs already verified to belong to the locked Notepad PID.
 $isDialogWin = ($winClass -eq '#32770') -or ($winClass -eq 'ApplicationFrameWindow_Dialog') -or (($lockedHwnd -gt 0) -and ([int64]$hwnd -ne $lockedHwnd))
+$lockedTabRid = [string]$env:OLIRM_LOCKED_TAB_RID
+if (-not $isDialogWin -and $lockedTabRid -and $activeTabRid -and ($activeTabRid -ne $lockedTabRid)) {
+    [PSCustomObject]@{
+        ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
+        process_name = $procName; window_class = $winClass; window_title = $winTitle
+        active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
+        focused_element = $focusedEl; controls = @()
+        document_text_preview = ''; document_is_blank = $false
+        tab_blocked = $true
+    } | ConvertTo-Json -Depth 5 -Compress
+    exit 0
+}
 $allowedRaw = [string]$env:OLIRM_ALLOWED_TABS
 if ($allowedRaw -and -not $isDialogWin) {
     $allowedList = @($allowedRaw.Split('|') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
     $cand = if ($activeTab) { $activeTab } else { ($winTitle -replace '\s*[-\u2013\u2014]\s*Notepad\s*$', '') }
     $cand = ($cand -replace '\.\s*(Unmodified|Modified)\.?$', '')
     $candNorm = $cand.Trim().TrimStart('*').Trim().ToLowerInvariant()
-    if ($allowedList.Count -gt 0 -and ($allowedList -notcontains $candNorm)) {
+    $candNoEll = $candNorm.TrimEnd([char]0x2026).TrimEnd('.').Trim()
+    $tabMatched = ($allowedList -contains $candNorm)
+    if (-not $tabMatched -and $candNoEll.Length -ge 4 -and ($candNorm.EndsWith([string][char]0x2026) -or $candNorm.EndsWith('...'))) {
+        foreach ($al in $allowedList) {
+            if ($al.StartsWith($candNoEll)) { $tabMatched = $true; break }
+        }
+    }
+    if ($allowedList.Count -gt 0 -and -not $tabMatched) {
         [PSCustomObject]@{
             ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
             process_name = $procName; window_class = $winClass; window_title = $winTitle
-            active_tab_title = $activeTab; window_rect = $winRect
+            active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
             focused_element = $focusedEl; controls = @()
             document_text_preview = ''; document_is_blank = $false
             tab_blocked = $true
@@ -455,7 +515,7 @@ if ($root -ne $null) {
 [PSCustomObject]@{
     ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
     process_name = $procName; window_class = $winClass; window_title = $winTitle
-    active_tab_title = $activeTab; window_rect = $winRect
+    active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
     focused_element = $focusedEl; controls = $controls
     document_text_preview = $docPreview; document_is_blank = $docIsBlank
     tab_blocked = $false
@@ -506,6 +566,9 @@ def _parse_uia_el(raw: Any) -> UIAElementInfo | None:
 class WindowsNotepadBackend:
     """Real Windows UI Automation + ctypes + pynput backend locked to Notepad."""
 
+    def __init__(self) -> None:
+        self.last_locked_tab_rid: str = ""
+
     def get_foreground_info(self) -> ForegroundInfo:
         if sys.platform != "win32":
             return ForegroundInfo(hwnd=0, pid=0, process_name="", window_class="")
@@ -535,6 +598,7 @@ class WindowsNotepadBackend:
         locked_pid: int | None = None,
         locked_hwnd: int | None = None,
         allowed_tabs: Iterable[str] = (),
+        locked_tab_rid: str = "",
         timeout: float = 12.0,
     ) -> dict[str, Any]:
         if sys.platform != "win32":
@@ -543,6 +607,7 @@ class WindowsNotepadBackend:
         env["OLIRM_MODE"] = mode
         env["OLIRM_LOCKED_PID"] = str(int(locked_pid)) if locked_pid else "0"
         env["OLIRM_LOCKED_HWND"] = str(int(locked_hwnd)) if locked_hwnd else "0"
+        env["OLIRM_LOCKED_TAB_RID"] = str(locked_tab_rid or "").strip()
         cleaned_tabs = [
             re.sub(
                 r"\.\s*(?:Unmodified|Modified)\.?$",
@@ -645,6 +710,7 @@ class WindowsNotepadBackend:
             (obs.active_tab_title or "Untitled").lstrip("*").strip(),
             flags=re.IGNORECASE,
         ).strip() or "Untitled"
+        self.last_locked_tab_rid = obs.active_tab_rid or ""
         return (True, obs.hwnd or fg.hwnd, obs.pid or fg.pid, locked_tab, "")
 
     def observe_uia(
@@ -654,12 +720,17 @@ class WindowsNotepadBackend:
         locked_hwnd: int | None,
         locked_tab_name: str,
         allowed_saved_basenames: Iterable[str],
+        allowed_unsaved_labels: Iterable[str] = (),
+        locked_tab_rid: str = "",
     ) -> ScreenObservation:
         allowed_list: list[str] = []
         if locked_tab_name:
             allowed_list.append(locked_tab_name)
             if locked_tab_name.strip().lower() in {"untitled", "notepad", "new tab"}:
                 allowed_list.extend(["untitled", "notepad", "new tab"])
+        for u in allowed_unsaved_labels:
+            if u:
+                allowed_list.append(u)
         for b in allowed_saved_basenames:
             if b:
                 allowed_list.append(b)
@@ -670,6 +741,7 @@ class WindowsNotepadBackend:
             locked_pid=locked_pid,
             locked_hwnd=locked_hwnd,
             allowed_tabs=allowed_list if locked_tab_name else (),
+            locked_tab_rid=locked_tab_rid,
             timeout=12.0,
         )
         obs = ScreenObservation(observed_at=time.time(), observation_mode="uia")
@@ -679,6 +751,7 @@ class WindowsNotepadBackend:
         obs.window_class = str(data.get("window_class") or "")
         obs.window_title = str(data.get("window_title") or "")
         obs.active_tab_title = str(data.get("active_tab_title") or "")
+        obs.active_tab_rid = str(data.get("active_tab_rid") or "")
         wr = data.get("window_rect") or [0, 0, 0, 0]
         if isinstance(wr, list) and len(wr) == 4:
             obs.window_rect = (int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]))
@@ -707,6 +780,8 @@ class WindowsNotepadBackend:
             locked_hwnd=locked_hwnd,
             locked_tab_name=locked_tab_name or "Untitled",
             allowed_saved_basenames=allowed_saved_basenames,
+            allowed_unsaved_labels=allowed_unsaved_labels,
+            locked_tab_rid=locked_tab_rid,
         )
         return obs
 

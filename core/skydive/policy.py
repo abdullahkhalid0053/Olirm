@@ -179,12 +179,22 @@ def _strip_notepad_title_suffix(title: str) -> str:
     return t
 
 
+def unsaved_tab_title_from_text(text: str) -> str:
+    """Return the normalized first non-empty line Windows 11 Notepad uses for an unsaved tab title."""
+    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        cleaned = re.sub(r"\s+", " ", line).strip()
+        if cleaned:
+            return _strip_notepad_title_suffix(cleaned).lstrip("*").strip()[:120]
+    return ""
+
+
 def is_allowed_tab_label(
     label: str,
     locked_tab_name: str,
     allowed_saved_basenames: Iterable[str] = (),
+    allowed_unsaved_labels: Iterable[str] = (),
 ) -> bool:
-    """Return True strictly when *label* matches our blank locked tab or a file saved in this session."""
+    """Return True strictly when *label* matches our blank locked tab, its verified unsaved first line, or a file saved in this session."""
     clean = _strip_notepad_title_suffix(label).lstrip("*").strip().lower()
     if not clean:
         return False
@@ -197,6 +207,16 @@ def is_allowed_tab_label(
     # Also accept exact ".txt" stem variations only if saved in this session
     for a in allowed:
         if Path(a).stem.lower() == clean:
+            return True
+    # Windows 11 Notepad auto-renames an unsaved blank tab to the first typed line (possibly truncated with ellipsis).
+    clean_no_ell = clean.rstrip("…").rstrip(".").strip()
+    for u_raw in allowed_unsaved_labels:
+        u = _strip_notepad_title_suffix(u_raw).lstrip("*").strip().lower()
+        if not u:
+            continue
+        if clean == u:
+            return True
+        if len(clean_no_ell) >= 4 and (clean.endswith("…") or clean.endswith("...")) and u.startswith(clean_no_ell):
             return True
     # If locked tab was blank Untitled, only Untitled/Notepad is allowed until saved
     if locked_clean in _UNTITLED_NAMES and clean in _UNTITLED_NAMES:
@@ -276,6 +296,8 @@ def classify_window_context(
     locked_hwnd: int | None = None,
     locked_tab_name: str = "Untitled",
     allowed_saved_basenames: Iterable[str] = (),
+    allowed_unsaved_labels: Iterable[str] = (),
+    locked_tab_rid: str = "",
 ) -> WindowContextKind:
     """Classify the active window strictly by process, class, title, dialog & locked tab."""
     proc = (obs.process_name or "").strip().lower()
@@ -309,11 +331,18 @@ def classify_window_context(
             return WindowContextKind.NOTEPAD_FIND_REPLACE
         return WindowContextKind.NOTEPAD_UNKNOWN_DIALOG
 
-    # Main Notepad window — verify active tab matches our locked blank tab!
+    # Main Notepad window — verify active tab matches our locked blank tab (by RuntimeId and label)!
+    if locked_tab_rid and obs.active_tab_rid and obs.active_tab_rid != locked_tab_rid:
+        return WindowContextKind.FOREIGN_OR_UNKNOWN
     tab_label = (obs.active_tab_title or "").strip() or _strip_notepad_title_suffix(title)
     if not tab_label:
         return WindowContextKind.FOREIGN_OR_UNKNOWN
-    if not is_allowed_tab_label(tab_label, locked_tab_name, allowed_saved_basenames):
+    if not is_allowed_tab_label(
+        tab_label,
+        locked_tab_name,
+        allowed_saved_basenames,
+        allowed_unsaved_labels=allowed_unsaved_labels,
+    ):
         return WindowContextKind.FOREIGN_OR_UNKNOWN
 
     # Check if an inline Find/Replace bar has focus inside Windows 11 Notepad
@@ -420,6 +449,8 @@ class SkydivePolicy:
         locked_tab_name: str,
         save_dir: Path,
         allowed_saved_basenames: Iterable[str] = (),
+        allowed_unsaved_labels: Iterable[str] = (),
+        locked_tab_rid: str = "",
         last_shortcut: str = "",
         confirmed: bool = False,
     ) -> PolicyDecision:
@@ -457,6 +488,8 @@ class SkydivePolicy:
             locked_hwnd=locked_hwnd,
             locked_tab_name=locked_tab_name,
             allowed_saved_basenames=allowed_saved_basenames,
+            allowed_unsaved_labels=allowed_unsaved_labels,
+            locked_tab_rid=locked_tab_rid,
         )
 
         # Check CAPTCHA / off-limits / foreign / unknown dialog -> fail-closed BLOCK

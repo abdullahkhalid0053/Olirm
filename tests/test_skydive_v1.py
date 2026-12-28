@@ -120,7 +120,16 @@ class FakeBackend:
             return (False, 0, 0, "", "Could not verify a brand-new blank Notepad tab.")
         return (True, self.hwnd, self.pid, self.tab, "")
 
-    def observe_uia(self, *, locked_pid, locked_hwnd, locked_tab_name, allowed_saved_basenames) -> ScreenObservation:
+    def observe_uia(
+        self,
+        *,
+        locked_pid,
+        locked_hwnd,
+        locked_tab_name,
+        allowed_saved_basenames,
+        allowed_unsaved_labels=(),
+        locked_tab_rid="",
+    ) -> ScreenObservation:
         if self.obs_queue:
             obs = self.obs_queue.pop(0)
         else:
@@ -133,6 +142,8 @@ class FakeBackend:
             locked_hwnd=locked_hwnd,
             locked_tab_name=locked_tab_name,
             allowed_saved_basenames=allowed_saved_basenames,
+            allowed_unsaved_labels=allowed_unsaved_labels,
+            locked_tab_rid=locked_tab_rid,
         )
         return obs
 
@@ -961,6 +972,92 @@ class SkydiveV1Tests(unittest.TestCase):
             self.assertEqual(mgr.snapshot().state, SkydiveState.STOPPED)
             self.assertEqual(mgr.snapshot().stop_reason, "focus_lost")
             self.assertEqual(backend.shortcuts, [])
+
+    def test_16_win11_auto_renamed_unsaved_tab_rid_lock_and_wm_gettext(self) -> None:
+        from core.skydive import uia_backend as ub
+        from core.skydive.policy import is_allowed_tab_label, unsaved_tab_title_from_text
+
+        # First-line helper & Win11 ellipsis truncation
+        self.assertEqual(unsaved_tab_title_from_text("\n  Dummy First Line  \nSecond"), "Dummy First Line")
+        self.assertTrue(is_allowed_tab_label("Dummy First Line. Modified.", "Untitled", (), ("Dummy First Line",)))
+        self.assertTrue(is_allowed_tab_label("Dummy First…. Modified.", "Untitled", (), ("Dummy First Line",)))
+        self.assertFalse(is_allowed_tab_label("OtherSecrets.txt. Unmodified.", "Untitled", (), ("Dummy First Line",)))
+
+        # RuntimeId mismatch MUST block even if another tab is also named "Untitled"
+        obs_same_rid = _notepad_obs(active_tab="Untitled. Unmodified.")
+        obs_same_rid.active_tab_rid = "42.100.4.4"
+        self.assertEqual(
+            classify_window_context(obs_same_rid, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", locked_tab_rid="42.100.4.4"),
+            WindowContextKind.NOTEPAD_EDITOR,
+        )
+        obs_diff_rid = _notepad_obs(active_tab="Untitled. Unmodified.")
+        obs_diff_rid.active_tab_rid = "42.100.4.9"
+        self.assertEqual(
+            classify_window_context(obs_diff_rid, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", locked_tab_rid="42.100.4.4"),
+            WindowContextKind.FOREIGN_OR_UNKNOWN,
+        )
+
+        # End-to-end: Win11 renames tab after step 1; step 2 succeeds on SAME RuntimeId and never logs text
+        with tempfile.TemporaryDirectory() as td:
+            class Win11RenameBackend(FakeBackend):
+                last_locked_tab_rid = "42.200.4.4"
+
+                def observe_uia(
+                    self,
+                    *,
+                    locked_pid,
+                    locked_hwnd,
+                    locked_tab_name,
+                    allowed_saved_basenames,
+                    allowed_unsaved_labels=(),
+                    locked_tab_rid="",
+                ):
+                    tab_title = "Win11 Line One. Modified." if self.doc_text else "Untitled. Unmodified."
+                    obs = _notepad_obs(
+                        pid=self.pid,
+                        hwnd=self.hwnd,
+                        title=f"*{tab_title.split('.')[0]} - Notepad" if self.doc_text else "Untitled - Notepad",
+                        active_tab=tab_title,
+                        doc_preview=self.doc_text,
+                        doc_blank=not bool(self.doc_text),
+                    )
+                    obs.active_tab_rid = "42.200.4.4"
+                    obs.window_context = classify_window_context(
+                        obs,
+                        locked_pid=locked_pid,
+                        locked_hwnd=locked_hwnd,
+                        locked_tab_name=locked_tab_name,
+                        allowed_saved_basenames=allowed_saved_basenames,
+                        allowed_unsaved_labels=allowed_unsaved_labels,
+                        locked_tab_rid=locked_tab_rid,
+                    )
+                    return obs
+
+            backend = Win11RenameBackend()
+            router = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": "Win11 Line One"}},
+                    {"action": "type_text", "params": {"text": "\nWin11 Line Two"}},
+                    {"action": "finish", "params": {"summary": "done"}},
+                ]
+            )
+            mgr = SkydiveSessionManager(
+                backend=backend,
+                planner=SkydivePlanner(router),
+                config=SkydiveConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=6),
+            )
+            mgr.start("Type two lines", blocking=True)
+            self.assertEqual(mgr.snapshot().state, SkydiveState.COMPLETED)
+            self.assertEqual(backend.doc_text, "Win11 Line One\nWin11 Line Two")
+            raw_log = mgr.action_log_path.read_text(encoding="utf-8")
+            self.assertNotIn("Win11 Line One", raw_log)
+            self.assertNotIn("Win11 Line Two", raw_log)
+
+        # Verify hardened WM_GETTEXT fallback checks Edit class, locked PID, and ES_PASSWORD (0x0020)
+        self.assertIn("win32_wm_gettext", ub._UIA_READ_FOCUSED_TEXT_PS)
+        self.assertIn("ES_PASSWORD = 0x0020", ub._UIA_READ_FOCUSED_TEXT_PS)
+        self.assertIn("$feClass -eq 'Edit'", ub._UIA_READ_FOCUSED_TEXT_PS)
+        self.assertIn("OLIRM_LOCKED_TAB_RID", ub._UIA_OBSERVE_PS)
 
 
 if __name__ == "__main__":
