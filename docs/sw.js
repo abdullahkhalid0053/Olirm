@@ -1,4 +1,4 @@
-const CACHE_NAME = "olirm-shell-v52";
+const CACHE_NAME = "olirm-shell-v53";
 const STATIC_ASSETS = [
   "./manifest.webmanifest",
   "./icon-192.png?v=9",
@@ -6,8 +6,9 @@ const STATIC_ASSETS = [
   "./favicon.png?v=9",
   "./favicon.svg?v=9",
   "./home-gate.js?v=1",
+  "./app-boot.js?v=1",
   "./audio-worklet.js?v=6",
-  "./app.js?v=48",
+  "./app.js?v=49",
 ];
 
 self.addEventListener("install", (event) => {
@@ -58,12 +59,28 @@ self.addEventListener("fetch", (event) => {
       url.pathname === "/app" ||
       url.pathname.endsWith("/") ||
       url.pathname.endsWith(".html");
+    const isVersionedJs = url.pathname.endsWith(".js") && url.searchParams.has("v");
+    if (isVersionedJs) {
+      event.respondWith(
+        caches.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((resp) => {
+            if (resp && resp.ok && resp.type === "basic") {
+              const clone = resp.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+            }
+            return resp;
+          });
+        })
+      );
+      return;
+    }
     const netFetch = fetch(req).then((resp) => {
       if (
         resp &&
         resp.ok &&
         resp.type === "basic" &&
-        (isHtmlNav || url.pathname.endsWith("audio-worklet.js") || url.pathname.endsWith("app.js") || url.pathname.endsWith("home-gate.js"))
+        (isHtmlNav || url.pathname.endsWith("audio-worklet.js") || url.pathname.endsWith("app.js") || url.pathname.endsWith("app-boot.js") || url.pathname.endsWith("home-gate.js"))
       ) {
         const clone = resp.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
@@ -82,7 +99,7 @@ self.addEventListener("fetch", (event) => {
                 resolve(cached);
               }
             }).catch(() => {});
-          }, 1500);
+          }, 600);
           netFetch.then(
             (resp) => {
               clearTimeout(timer);
