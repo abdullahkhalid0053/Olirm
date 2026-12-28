@@ -4609,7 +4609,7 @@
       if (authChecking) authChecking.classList.add("hidden");
       if (authShell) authShell.classList.add("hidden");
       if (appShell) appShell.classList.remove("hidden");
-      if (railLogoutBtn) railLogoutBtn.classList.add("hidden");
+      if (railLogoutBtn) railLogoutBtn.classList.remove("hidden");
       syncGuestUiChrome();
       if (!callLive && !isConnectingCall && statusText) {
         statusText.textContent = "Tap Start Call to talk";
@@ -8888,7 +8888,8 @@
         }
         btn.appendChild(right);
 
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
           if (it.isCategory) {
             it.run();
           } else {
@@ -8923,10 +8924,11 @@
       if (cmdPaletteModal) cmdPaletteModal.classList.add("hidden");
     }
 
-    if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", () => openCommandPalette());
-    if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", () => closeCommandPalette());
-    if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", () => closeCommandPalette());
-    if (cmdPaletteBackBtn) cmdPaletteBackBtn.addEventListener("click", () => returnToCommandCategories());
+    if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", (e) => { e.stopPropagation(); openCommandPalette(); });
+    if (cmdPaletteModal) cmdPaletteModal.addEventListener("click", (e) => e.stopPropagation());
+    if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", (e) => { e.stopPropagation(); closeCommandPalette(); });
+    if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", (e) => { e.stopPropagation(); closeCommandPalette(); });
+    if (cmdPaletteBackBtn) cmdPaletteBackBtn.addEventListener("click", (e) => { e.stopPropagation(); returnToCommandCategories(); });
     if (cmdPaletteInput) {
       cmdPaletteInput.addEventListener("input", () => { cmdPaletteIdx = 0; renderCommandPaletteList(); });
       cmdPaletteInput.addEventListener("keydown", (e) => {
