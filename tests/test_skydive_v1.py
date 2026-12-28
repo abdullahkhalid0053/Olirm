@@ -786,6 +786,182 @@ class SkydiveV1Tests(unittest.TestCase):
             mgr_c.start("Type dummy text", blocking=True)
             self.assertEqual(mgr_c.snapshot().state, SkydiveState.COMPLETED)
 
+    def test_12_multi_step_append_preserves_existing_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            s_dir = Path(td) / "s"
+            backend = FakeBackend()
+            router = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": "First Line Dummy"}},
+                    {"action": "type_text", "params": {"text": "\nSecond Line Dummy"}},
+                    {"action": "finish", "params": {"summary": "both preserved"}},
+                ]
+            )
+            mgr = SkydiveSessionManager(
+                backend=backend,
+                planner=SkydivePlanner(router),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "l1", max_steps=6),
+            )
+            mgr.start("Append two dummy lines", blocking=True)
+            self.assertEqual(mgr.snapshot().state, SkydiveState.COMPLETED)
+            self.assertEqual(backend.doc_text, "First Line Dummy\nSecond Line Dummy")
+
+            # If backend silently overwrites line 1 instead of appending -> fail-closed stop
+            class OverwritingBackend(FakeBackend):
+                def execute_type(self, text, *, locked_pid, stop_event, chunk_size=8, chunk_delay=0.0, append=True):
+                    self.doc_text = text  # bug: overwrites existing text!
+                    self.typed.append(text)
+                    return (True, len(text), "ok")
+
+            backend_ow = OverwritingBackend()
+            router_ow = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": "First Line Dummy"}},
+                    {"action": "type_text", "params": {"text": "\nSecond Line Dummy"}},
+                    {"action": "finish", "params": {"summary": "should never reach"}},
+                ]
+            )
+            mgr_ow = SkydiveSessionManager(
+                backend=backend_ow,
+                planner=SkydivePlanner(router_ow),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "l2", max_steps=6),
+            )
+            mgr_ow.start("Append two dummy lines", blocking=True)
+            self.assertEqual(mgr_ow.snapshot().state, SkydiveState.STOPPED)
+            self.assertEqual(mgr_ow.snapshot().stop_reason, "type_verification_failed")
+            self.assertEqual(len(router_ow.calls), 2)
+
+    def test_13_save_as_dialog_not_tab_blocked_and_end_to_end_confirmations(self) -> None:
+        from core.skydive import uia_backend as ub
+        import inspect
+
+        # Verify UIA script skips tab_blocked only for verified modal/child dialogs of the locked PID
+        self.assertIn("OLIRM_LOCKED_HWND", ub._UIA_OBSERVE_PS)
+        self.assertIn("$isDialogWin", ub._UIA_OBSERVE_PS)
+        self.assertIn("if ($allowedRaw -and -not $isDialogWin)", ub._UIA_OBSERVE_PS)
+
+        # Verify Notepad launch uses temp cwd and checks foreground before sending Ctrl+N
+        open_src = inspect.getsource(ub.WindowsNotepadBackend.open_fresh_blank_notepad_tab)
+        self.assertIn("cwd=tempfile.gettempdir()", open_src)
+        self.assertIn("Notepad lost focus before verifying a blank tab.", open_src)
+        self.assertIn("Notepad lost focus before opening a new blank tab.", open_src)
+
+        # Verify Save As flow asks first for Ctrl+S, blocks outside path, asks for filename & Enter
+        with tempfile.TemporaryDirectory() as td:
+            save_dir = Path(td) / "skydive_test_saves"
+            save_dir.mkdir()
+            logs_dir = Path(td) / "logs"
+            save_box = UIAElementInfo(id=3, name="File name:", control_type="Edit", rect=(100, 300, 500, 330))
+            obs_ed = _notepad_obs(hwnd=1001, title="Untitled - Notepad", active_tab="Untitled")
+            obs_save = _notepad_obs(
+                hwnd=2002,
+                wclass="#32770",
+                title="Save as",
+                active_tab="",
+                controls=[save_box],
+                focused=save_box,
+            )
+            backend = FakeBackend(obs_queue=[obs_ed, obs_save, obs_save, obs_save, obs_ed])
+            router = FakeGeminiRouter(
+                [
+                    {"action": "press_shortcut", "params": {"keys": "ctrl+s"}},
+                    {"action": "type_text", "params": {"text": str(Path(td) / "escape.txt")}},
+                    {"action": "type_text", "params": {"text": "dummy_ok.txt"}},
+                    {"action": "press_shortcut", "params": {"keys": "enter", "save_path": "dummy_ok.txt"}},
+                    {"action": "finish", "params": {"summary": "saved ok"}},
+                ]
+            )
+            mgr = SkydiveSessionManager(
+                backend=backend,
+                planner=SkydivePlanner(router),
+                config=SkydiveConfig(save_dir=save_dir, logs_dir=logs_dir, max_steps=8),
+            )
+            mgr.start("Save dummy note", blocking=False)
+            prompts: list[str] = []
+            last_sig = ""
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and mgr.is_running:
+                s = mgr.snapshot()
+                if s.state == SkydiveState.WAITING_CONFIRMATION and s.pending_confirm_reason:
+                    sig = f"{s.step_count}:{s.pending_confirm_reason}"
+                    if sig != last_sig:
+                        last_sig = sig
+                        prompts.append(s.pending_confirm_reason)
+                        mgr.resolve_confirmation(True)
+                time.sleep(0.03)
+            snap = mgr.snapshot()
+            self.assertEqual(snap.state, SkydiveState.COMPLETED)
+            self.assertEqual(len(prompts), 3, f"Expected 3 confirm prompts (Ctrl+S, filename, Enter), got: {prompts}")
+            self.assertIn("ctrl+s", backend.shortcuts)
+            self.assertIn("enter", backend.shortcuts)
+            raw_log = mgr.action_log_path.read_text(encoding="utf-8")
+            self.assertIn("invalid_save_path", raw_log)
+            self.assertNotIn("escape.txt", raw_log)
+
+    def test_14_stop_guards_during_observe_and_redirect_before_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            s_dir = Path(td) / "s"
+            mgr_ref: dict[str, SkydiveSessionManager] = {}
+
+            class StopDuringObserveBackend(FakeBackend):
+                def observe_uia(self, **kwargs):
+                    mgr_ref["mgr"].stop("global_hotkey")
+                    return _notepad_obs(pid=self.pid, hwnd=self.hwnd, active_tab=self.tab)
+
+            router_stop = FakeGeminiRouter([{"action": "type_text", "params": {"text": "NEVER"}}])
+            mgr_stop = SkydiveSessionManager(
+                backend=StopDuringObserveBackend(),
+                planner=SkydivePlanner(router_stop),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "l1", max_steps=4),
+            )
+            mgr_ref["mgr"] = mgr_stop
+            mgr_stop.start("Stop during observe", blocking=True)
+            self.assertEqual(mgr_stop.snapshot().state, SkydiveState.STOPPED)
+            self.assertEqual(mgr_stop.snapshot().stop_reason, "global_hotkey")
+            self.assertEqual(len(router_stop.calls), 0)
+
+            # Stop during planning must prevent _execute_action from running
+            class StopDuringPlanRouter(FakeGeminiRouter):
+                async def chat_turn_gemini_only(self, system_prompt, messages, tools, on_text_chunk=None):
+                    mgr_ref["mgr2"].stop("global_hotkey")
+                    return await super().chat_turn_gemini_only(system_prompt, messages, tools, on_text_chunk)
+
+            backend_p = FakeBackend()
+            router_p = StopDuringPlanRouter([{"action": "type_text", "params": {"text": "NEVER"}}])
+            mgr_p = SkydiveSessionManager(
+                backend=backend_p,
+                planner=SkydivePlanner(router_p),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "l2", max_steps=4),
+            )
+            mgr_ref["mgr2"] = mgr_p
+            mgr_p.start("Stop during plan", blocking=True)
+            self.assertEqual(mgr_p.snapshot().state, SkydiveState.STOPPED)
+            self.assertEqual(mgr_p.snapshot().stop_reason, "global_hotkey")
+            self.assertEqual(backend_p.typed, [])
+
+    def test_15_shortcut_focus_guard_blocks_foreign_foreground(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            class ChromeFocusOnShortcutBackend(FakeBackend):
+                def get_foreground_info(self) -> ForegroundInfo:
+                    return ForegroundInfo(hwnd=9999, pid=7777, process_name="chrome.exe", window_class="Chrome_WidgetWin_1")
+
+            backend = ChromeFocusOnShortcutBackend()
+            router = FakeGeminiRouter(
+                [
+                    {"action": "press_shortcut", "params": {"keys": "ctrl+a"}},
+                    {"action": "finish", "params": {"summary": "should never reach"}},
+                ]
+            )
+            mgr = SkydiveSessionManager(
+                backend=backend,
+                planner=SkydivePlanner(router),
+                config=SkydiveConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=4),
+            )
+            mgr.start("Select all safely", blocking=True)
+            self.assertEqual(mgr.snapshot().state, SkydiveState.STOPPED)
+            self.assertEqual(mgr.snapshot().stop_reason, "focus_lost")
+            self.assertEqual(backend.shortcuts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

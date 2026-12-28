@@ -283,6 +283,8 @@ public class SkWin {
 "@
 $lockedPid = 0
 if ($env:OLIRM_LOCKED_PID) { [void][int]::TryParse($env:OLIRM_LOCKED_PID, [ref]$lockedPid) }
+$lockedHwnd = [int64]0
+if ($env:OLIRM_LOCKED_HWND) { [void][int64]::TryParse($env:OLIRM_LOCKED_HWND, [ref]$lockedHwnd) }
 $checkOnly = ($env:OLIRM_MODE -eq 'verify_type')
 
 $hwnd = [SkWin]::GetForegroundWindow()
@@ -388,8 +390,10 @@ if ($root -ne $null) {
 }
 
 # Early exit if caller passed allowed tab names and current tab does NOT match (never read other tabs!)
+# Skip only for modal/child dialogs already verified to belong to the locked Notepad PID.
+$isDialogWin = ($winClass -eq '#32770') -or ($winClass -eq 'ApplicationFrameWindow_Dialog') -or (($lockedHwnd -gt 0) -and ([int64]$hwnd -ne $lockedHwnd))
 $allowedRaw = [string]$env:OLIRM_ALLOWED_TABS
-if ($allowedRaw) {
+if ($allowedRaw -and -not $isDialogWin) {
     $allowedList = @($allowedRaw.Split('|') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
     $cand = if ($activeTab) { $activeTab } else { ($winTitle -replace '\s*[-\u2013\u2014]\s*Notepad\s*$', '') }
     $cand = ($cand -replace '\.\s*(Unmodified|Modified)\.?$', '')
@@ -529,14 +533,16 @@ class WindowsNotepadBackend:
         *,
         mode: str = "observe",
         locked_pid: int | None = None,
+        locked_hwnd: int | None = None,
         allowed_tabs: Iterable[str] = (),
-        timeout: float = 8.0,
+        timeout: float = 12.0,
     ) -> dict[str, Any]:
         if sys.platform != "win32":
             return {"ok": False, "error": "windows_only"}
         env = os.environ.copy()
         env["OLIRM_MODE"] = mode
         env["OLIRM_LOCKED_PID"] = str(int(locked_pid)) if locked_pid else "0"
+        env["OLIRM_LOCKED_HWND"] = str(int(locked_hwnd)) if locked_hwnd else "0"
         cleaned_tabs = [
             re.sub(
                 r"\.\s*(?:Unmodified|Modified)\.?$",
@@ -575,7 +581,7 @@ class WindowsNotepadBackend:
 
         # Always launch Notepad cleanly (on Win 11, notepad.exe opens or focuses a window).
         try:
-            subprocess.Popen(["notepad.exe"], close_fds=True)
+            subprocess.Popen(["notepad.exe"], close_fds=True, cwd=tempfile.gettempdir())
         except OSError as exc:
             return (False, 0, 0, "", f"Could not launch Notepad: {type(exc).__name__}")
 
@@ -602,14 +608,21 @@ class WindowsNotepadBackend:
             locked_tab_name="",
             allowed_saved_basenames=(),
         )
+        if obs.error in {"foreign_process", "pid_mismatch", "no_foreground_window"} or obs.process_name.lower() not in {"notepad", "notepad.exe"}:
+            return (False, 0, 0, "", "Notepad lost focus before verifying a blank tab.")
         tab_cand = (obs.active_tab_title or obs.window_title or "").strip()
         is_untitled = is_allowed_tab_label(tab_cand, "Untitled", ())
         if not (is_untitled and obs.document_is_blank):
+            fg_check = self.get_foreground_info()
+            if fg_check.process_name.lower() not in {"notepad", "notepad.exe"} or fg_check.pid != fg.pid:
+                return (False, 0, 0, "", "Notepad lost focus before opening a new blank tab.")
             ok_sc, sc_err = self.execute_shortcut("ctrl+n")
             if not ok_sc:
                 return (False, 0, 0, "", f"Failed to open a new blank Notepad tab: {sc_err}")
             time.sleep(0.45)
             fg = self.get_foreground_info()
+            if fg.process_name.lower() not in {"notepad", "notepad.exe"} or not fg.hwnd:
+                return (False, 0, 0, "", "Notepad lost focus after opening a new blank tab.")
             obs = self.observe_uia(
                 locked_pid=fg.pid,
                 locked_hwnd=fg.hwnd,
@@ -655,7 +668,9 @@ class WindowsNotepadBackend:
         data = self._run_uia_ps(
             mode="observe",
             locked_pid=locked_pid,
+            locked_hwnd=locked_hwnd,
             allowed_tabs=allowed_list if locked_tab_name else (),
+            timeout=12.0,
         )
         obs = ScreenObservation(observed_at=time.time(), observation_mode="uia")
         obs.hwnd = int(data.get("hwnd") or 0)
@@ -698,7 +713,12 @@ class WindowsNotepadBackend:
     def verify_before_type(
         self, *, locked_pid: int, locked_hwnd: int
     ) -> tuple[bool, str, UIAElementInfo | None]:
-        data = self._run_uia_ps(mode="verify_type", locked_pid=locked_pid, timeout=4.0)
+        data = self._run_uia_ps(
+            mode="verify_type",
+            locked_pid=locked_pid,
+            locked_hwnd=locked_hwnd,
+            timeout=10.0,
+        )
         if not data.get("ok"):
             return (False, str(data.get("error") or "focus_verification_failed"), None)
         fe = _parse_uia_el(data.get("focused_element"))

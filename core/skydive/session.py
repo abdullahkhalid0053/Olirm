@@ -547,6 +547,10 @@ class SkydiveSessionManager:
                 locked_tab_name=self._locked_tab_name,
                 allowed_saved_basenames=self._allowed_saved_basenames,
             )
+            if self._stop_event.is_set():
+                return
+            if self._redirect_event.is_set():
+                continue
             if obs.error == "tab_changed":
                 log.append(
                     step_no=step_no,
@@ -773,6 +777,11 @@ class SkydiveSessionManager:
                 last_summary = f"Waited {secs:.1f}s."
                 continue
 
+            if self._stop_event.is_set():
+                return
+            if self._redirect_event.is_set():
+                continue
+
             ok_exec, exec_summary, extra_log = self._execute_action(action_enum, proposal, obs, decision, step_no)
             log.append(
                 **base_log_fields,
@@ -804,6 +813,9 @@ class SkydiveSessionManager:
 
             if proposal.needs_screenshot_fallback:
                 use_screenshot_fallback_next = True
+
+            if self._stop_event.is_set():
+                return
 
             self._set_state(SkydiveState.VERIFYING, f"Step {step_no}: Verifying...", clear_highlight=True)
             self._stop_event.wait(0.15)
@@ -939,6 +951,13 @@ class SkydiveSessionManager:
         if action == AllowedAction.PRESS_SHORTCUT:
             sc = normalize_shortcut(str(proposal.params.get("keys") or ""))
             extra["shortcut"] = sc
+            fg_now = self.backend.get_foreground_info()
+            if (
+                fg_now.process_name.lower() not in {"notepad", "notepad.exe"}
+                or fg_now.pid != self._locked_pid
+            ):
+                extra["error_code"] = "focus_lost"
+                return (False, "focus_lost", extra)
             self._set_state(SkydiveState.ACTING, f"Step {step_no}: Shortcut {sc.upper()}")
             ok, err = self.backend.execute_shortcut(sc)
             if ok:
