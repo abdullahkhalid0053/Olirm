@@ -1456,7 +1456,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=47'), "voice-app.html must load ./app.js?v=47");
+  assert.ok(htmlSrc.includes('./app.js?v=49'), "voice-app.html must load ./app.js?v=49");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
   assert.ok(!/<script(?![^>]*src=)(?![^>]*type="application\/(?:json|ld\+json)")/i.test(htmlSrc), "voice-app.html must have zero inline executable scripts (CSP)");
 
@@ -1488,7 +1488,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const runAuthCallLine = appLines.findIndex((l) => /^    runAuthGate\(\);\s*$/.test(l));
   const deepLinkCallLine = appLines.findIndex((l) => /^    applyDeepLinkFromHash\(\);\s*$/.test(l));
   assert.ok(runAuthCallLine > 0 && deepLinkCallLine > runAuthCallLine, "runAuthGate() must execute before applyDeepLinkFromHash()");
-  for (const sym of ["const admin2faSection", "const chatBulkToggleBtn", "const resYearFilter", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
+  for (const sym of ["var admin2faSection", "const chatBulkToggleBtn", "const resYearFilter", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
     const symLine = appLines.findIndex((l) => l.includes(sym));
     assert.ok(symLine > 0 && symLine < runAuthCallLine, `${sym} must be initialized before runAuthGate() runs (TDZ guard)`);
   }
@@ -1506,9 +1506,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
 
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v51'), "sw.js must bump CACHE_NAME to olirm-shell-v51");
+  assert.ok(swSrc.includes('olirm-shell-v53'), "sw.js must bump CACHE_NAME to olirm-shell-v53");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=47'), "sw.js must precache ./app.js?v=47");
+  assert.ok(swSrc.includes('./app.js?v=49'), "sw.js must precache ./app.js?v=49");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 }
 
