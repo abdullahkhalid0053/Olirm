@@ -5218,6 +5218,14 @@
               </div>
               <div id="admin2faEnabledBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
                 <p class="admin-2fa-note" id="admin2faRcCount">Authenticator 2FA is active.</p>
+                <details class="adv-details" id="admin2faRegenDetails">
+                  <summary class="adv-summary">Regenerate recovery codes</summary>
+                  <div class="adv-body">
+                    <p class="admin-2fa-note">Enter a current 6-digit authenticator code to replace all old recovery codes with 8 new ones.</p>
+                    <input type="text" class="admin-2fa-input" id="admin2faRegenCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="000000" aria-label="6-digit code to regenerate recovery codes" />
+                    <button type="button" class="acc-action-btn" id="admin2faRegenBtn">Generate 8 New Codes</button>
+                  </div>
+                </details>
                 <details class="adv-details" id="admin2faDisableDetails">
                   <summary class="adv-summary">Disable 2FA</summary>
                   <div class="adv-body">
@@ -5402,6 +5410,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=49" defer></script>
+  <script src="./app.js?v=50" defer></script>
 </body>
 </html>

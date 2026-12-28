@@ -41,7 +41,7 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faDisable, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
 );
@@ -89,11 +89,16 @@ const {
   generateTotpSecret,
   generateTotpCode,
   verifyTotpCode,
+  hashRecoveryCode,
+  encryptTotpSecret,
+  ensureSecuritySchema,
   handleAdmin2faStatus,
   handleAdmin2faSetup,
   handleAdmin2faEnable,
   handleAdmin2faVerify,
+  handleAdmin2faRegenerateCodes,
   handleAdmin2faDisable,
+  reserveAiBudgetSlot,
   enforceGeminiSpendAndQuota,
   handleAdminSummary,
   getGeminiBudgetSnapshot,
@@ -1015,7 +1020,7 @@ const [sf1, sf2, sf3] = await Promise.all([
 assert.equal(calls, 1);
 assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
 
-// ===== Admin TOTP 2FA (RFC 6238), Anti-Replay, Recovery Codes, and REQUIRE_ADMIN_2FA =====
+// ===== Admin TOTP 2FA (RFC 6238), Safe Rotation, Upgrade from main Schema, Anti-Replay & REQUIRE_ADMIN_2FA =====
 {
   const totpSecret = generateTotpSecret();
   assert.equal(totpSecret.length, 32, "TOTP secret should be 32 Base32 chars (160 bits)");
@@ -1031,6 +1036,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
 
   const tUsers = [
     { id: "admin-2fa", login_id: "adm@olirm.test", email: "adm@olirm.test", full_name: "Adm", provider: "google", role: "admin", email_verified: 1 },
+    { id: "admin-main-active", login_id: "adm-old@olirm.test", email: "adm-old@olirm.test", full_name: "OldAdm", provider: "google", role: "admin", email_verified: 1 },
+    { id: "admin-main-mid", login_id: "adm-mid@olirm.test", email: "adm-mid@olirm.test", full_name: "MidAdm", provider: "google", role: "admin", email_verified: 1 },
   ];
   const tSessions = [];
   const tTotp = new Map();
@@ -1048,7 +1055,10 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
                 const u = tUsers.find((x) => x.id === s.user_id);
                 return u ? { ...u, token_hash: s.token_hash, expires_at: s.expires_at, mfa_verified_at: s.mfa_verified_at || 0 } : null;
               }
-              if (sql.includes("FROM admin_totp WHERE user_id = ?")) return tTotp.get(params[0]) || null;
+              if (sql.includes("FROM admin_totp WHERE user_id = ?")) {
+                const r = tTotp.get(params[0]);
+                return r ? { ...r } : null;
+              }
               if (sql.includes("SELECT seq, entry_hash FROM security_events")) return null;
               return null;
             },
@@ -1056,21 +1066,47 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
             async run() {
               if (sql.includes("INSERT INTO sessions")) {
                 tSessions.push({ token_hash: params[0], user_id: params[1], created_at: params[2], expires_at: params[3], mfa_verified_at: 0 });
-              } else if (sql.includes("INSERT INTO admin_totp")) {
-                tTotp.set(params[0], { user_id: params[0], secret_enc: params[1], enabled: 0, recovery_codes_json: null, last_step: 0 });
-              } else if (sql.includes("UPDATE admin_totp SET enabled = 1")) {
+              } else if (sql.includes("INSERT INTO admin_totp") && sql.includes("pending_secret_enc")) {
+                const uid = params[0];
+                const pendEnc = params[1];
+                const prev = tTotp.get(uid);
+                if (prev) {
+                  prev.pending_secret_enc = pendEnc;
+                  prev.updated_at = params[3];
+                } else {
+                  tTotp.set(uid, { user_id: uid, secret_enc: "", pending_secret_enc: pendEnc, enabled: 0, recovery_codes_json: null, last_step: 0 });
+                }
+              } else if (sql.includes("UPDATE admin_totp SET secret_enc = COALESCE(NULLIF(pending_secret_enc, ''), secret_enc)")) {
                 const r = tTotp.get(params[3]);
-                if (r) { r.enabled = 1; r.recovery_codes_json = params[0]; r.last_step = params[1]; }
+                if (r) {
+                  r.secret_enc = r.pending_secret_enc && r.pending_secret_enc !== "" ? r.pending_secret_enc : r.secret_enc;
+                  r.pending_secret_enc = null;
+                  r.enabled = 1;
+                  r.recovery_codes_json = params[0];
+                  r.last_step = params[1];
+                }
+              } else if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?, last_step = ?") && sql.includes("last_step < ?")) {
+                const r = tTotp.get(params[3]);
+                if (!r || r.last_step >= params[4]) return { meta: { changes: 0 } };
+                r.recovery_codes_json = params[0];
+                r.last_step = params[1];
+                return { meta: { changes: 1 } };
               } else if (sql.includes("UPDATE admin_totp SET last_step = ?") && sql.includes("last_step < ?")) {
                 const r = tTotp.get(params[2]);
                 if (!r || r.last_step >= params[3]) return { meta: { changes: 0 } };
                 r.last_step = params[0];
                 return { meta: { changes: 1 } };
-              } else if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?")) {
+              } else if (sql.includes("UPDATE admin_totp SET recovery_codes_json = ?") && sql.includes("AND recovery_codes_json = ?")) {
                 const r = tTotp.get(params[2]);
-                if (r) r.recovery_codes_json = params[0];
+                if (!r || String(r.recovery_codes_json || "[]") !== String(params[3])) return { meta: { changes: 0 } };
+                r.recovery_codes_json = params[0];
+                return { meta: { changes: 1 } };
               } else if (sql.includes("DELETE FROM admin_totp WHERE user_id = ?")) {
                 tTotp.delete(params[0]);
+              } else if (sql.includes("UPDATE sessions SET mfa_verified_at = NULL WHERE user_id = ?")) {
+                for (const s of tSessions) {
+                  if (s.user_id === params[0]) s.mfa_verified_at = 0;
+                }
               } else if (sql.includes("UPDATE sessions SET mfa_verified_at = ?")) {
                 const s = tSessions.find((x) => x.token_hash === params[1]);
                 if (s) s.mfa_verified_at = params[0];
@@ -1093,96 +1129,263 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(unenrolled.errorResponse.status, 403);
   assert.equal((await unenrolled.errorResponse.json()).mfa_setup_required, true);
 
-  // Setup stores encrypted secret (not plaintext)
+  // Setup fails closed (503) if no encryption key is configured
+  const noKeyResp = await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: { Authorization: "Bearer " + tokA } }), { DB: tDb });
+  assert.equal(noKeyResp.status, 503, "2FA setup must fail closed without encryption secret");
+
+  // Setup stores encrypted secret in pending_secret_enc (not plaintext, secret_enc still '')
   const setupResp = await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: { Authorization: "Bearer " + tokA } }), tEnv);
   const setupJson = await setupResp.json();
   assert.equal(setupResp.status, 200);
+  assert.equal(setupJson.pending, true);
   assert.ok(setupJson.otpauth_uri.startsWith("otpauth://totp/"));
-  assert.ok(tTotp.get("admin-2fa").secret_enc.startsWith("enc:v1:"), "TOTP secret must be encrypted at rest");
-  assert.notEqual(tTotp.get("admin-2fa").secret_enc, setupJson.secret);
+  assert.ok(tTotp.get("admin-2fa").pending_secret_enc.startsWith("enc:v1:"), "Pending TOTP secret must be encrypted at rest");
+  assert.notEqual(tTotp.get("admin-2fa").pending_secret_enc, setupJson.secret);
+  assert.equal(tTotp.get("admin-2fa").secret_enc, "", "New setup must explicitly write empty string for NOT NULL secret_enc");
 
-  // Enable with valid TOTP code returns 8 one-time recovery codes
+  // Enable with valid TOTP code promotes pending_secret_enc -> secret_enc and returns 8 XXXXX-XXXXX recovery codes
   const enableCode = await generateTotpCode(setupJson.secret, Date.now());
   const enableResp = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokA, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableCode }) }), tEnv);
   const enableJson = await enableResp.json();
   assert.equal(enableResp.status, 200);
   assert.equal(enableJson.enabled, true);
   assert.equal(enableJson.recovery_codes.length, 8);
+  assert.match(enableJson.recovery_codes[0], /^[0-9A-F]{5}-[0-9A-F]{5}$/, "New recovery codes must be 10 hex chars (XXXXX-XXXXX)");
+  assert.equal(tTotp.get("admin-2fa").pending_secret_enc, null);
+  assert.ok(tTotp.get("admin-2fa").secret_enc.startsWith("enc:v1:"));
 
   // Status reflects enabled + verified on tokA
   const statusA = await (await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: { Authorization: "Bearer " + tokA } }), tEnv)).json();
   assert.equal(statusA.enabled, true);
   assert.equal(statusA.mfa_verified, true);
+  assert.equal(statusA.pending_setup, false);
   assert.equal(statusA.recovery_codes_remaining, 8);
+
+  // Abandoned rotation preserves active secret, enabled=1, and existing recovery codes
+  const activeSecretEncBefore = tTotp.get("admin-2fa").secret_enc;
+  const activeCodesBefore = tTotp.get("admin-2fa").recovery_codes_json;
+  const rotResp = await handleAdmin2faSetup(new Request("https://olirm.pages.dev/api/admin/2fa/setup", { method: "POST", headers: { Authorization: "Bearer " + tokA } }), tEnv);
+  const rotJson = await rotResp.json();
+  assert.equal(rotResp.status, 200);
+  assert.equal(tTotp.get("admin-2fa").enabled, 1, "Starting rotation must NOT disable active 2FA");
+  assert.equal(tTotp.get("admin-2fa").secret_enc, activeSecretEncBefore);
+  assert.equal(tTotp.get("admin-2fa").recovery_codes_json, activeCodesBefore);
+  const badRotEnable = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokA, "Content-Type": "application/json" }, body: JSON.stringify({ code: "000000" }) }), tEnv);
+  assert.equal(badRotEnable.status, 401);
+  assert.equal(tTotp.get("admin-2fa").secret_enc, activeSecretEncBefore, "Failed rotation confirm must preserve active secret");
+  // Confirming valid rotation code promotes the new secret
+  const rotCode = await generateTotpCode(rotJson.secret, Date.now());
+  const okRot = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokA, "Content-Type": "application/json" }, body: JSON.stringify({ code: rotCode }) }), tEnv);
+  const okRotJson = await okRot.json();
+  assert.equal(okRot.status, 200);
+  assert.notEqual(tTotp.get("admin-2fa").secret_enc, activeSecretEncBefore);
 
   // tokB is NOT MFA-verified yet -> requireAdmin denies with mfa_required: true
   const deniedB = await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv);
   assert.equal(deniedB.errorResponse.status, 403);
   assert.equal((await deniedB.errorResponse.json()).mfa_required, true);
 
-  // Verify tokB with a one-time recovery code -> works once, fails second time
-  const rc1 = enableJson.recovery_codes[0];
-  const verB = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
-  assert.equal(verB.status, 200);
-  assert.equal((await verB.json()).used_recovery_code, true);
+  // 5x parallel recovery-code replay -> EXACT 1 succeeds, 4 fail (optimistic concurrency guard)
+  const rc1 = okRotJson.recovery_codes[0];
+  const parRcResults = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv)
+    )
+  );
+  assert.equal(parRcResults.filter((r) => r.status === 200).length, 1, "Exactly 1 of 5 parallel recovery-code attempts may succeed");
+  assert.equal(parRcResults.filter((r) => r.status === 401).length, 4);
   assert.ok((await requireAdmin(new Request("https://olirm.pages.dev/api/admin/summary", { headers: { Authorization: "Bearer " + tokB } }), tEnv)).auth);
-  const rcReplay = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: rc1 }) }), tEnv);
-  assert.equal(rcReplay.status, 401, "Used recovery code must be rejected on replay");
 
-  // Disable requires verified session + valid recovery/TOTP code
-  const disResp = await handleAdmin2faDisable(new Request("https://olirm.pages.dev/api/admin/2fa/disable", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: enableJson.recovery_codes[1] }) }), tEnv);
+  // Regenerate recovery codes rejects a recovery code (400), accepts fresh 6-digit TOTP (200)
+  const regenBad = await handleAdmin2faRegenerateCodes(new Request("https://olirm.pages.dev/api/admin/2fa/recovery-codes/regenerate", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: okRotJson.recovery_codes[1] }) }), tEnv);
+  assert.equal(regenBad.status, 400, "Regenerate must require a 6-digit TOTP code, not a recovery code");
+  const nextStepTotp = await generateTotpCode(rotJson.secret, Date.now() + 30_000);
+  const regenOk = await handleAdmin2faRegenerateCodes(new Request("https://olirm.pages.dev/api/admin/2fa/recovery-codes/regenerate", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: nextStepTotp }) }), tEnv);
+  const regenJson = await regenOk.json();
+  assert.equal(regenOk.status, 200);
+  assert.equal(regenJson.recovery_codes.length, 8);
+
+  // Upgrade compatibility #1: pre-existing main enabled=1 enrollment with pending_secret_enc=null and 8-char XXXX-XXXX recovery code
+  const oldMainSecret = generateTotpSecret();
+  const oldMainSecretEnc = await encryptTotpSecret(oldMainSecret, tEnv);
+  const oldMainRc = "A1B2-C3D4";
+  const oldMainRcHash = await hashRecoveryCode("admin-main-active", oldMainRc);
+  tTotp.set("admin-main-active", {
+    user_id: "admin-main-active",
+    secret_enc: oldMainSecretEnc,
+    pending_secret_enc: null,
+    enabled: 1,
+    recovery_codes_json: JSON.stringify([oldMainRcHash]),
+    last_step: 0,
+  });
+  const tokOld = await createSession(tEnv, "admin-main-active");
+  const verOldRc = await handleAdmin2faVerify(new Request("https://olirm.pages.dev/api/admin/2fa/verify", { method: "POST", headers: { Authorization: "Bearer " + tokOld, "Content-Type": "application/json" }, body: JSON.stringify({ code: oldMainRc }) }), tEnv);
+  assert.equal(verOldRc.status, 200, "Pre-existing main 8-char recovery code must still verify after upgrade");
+
+  // Upgrade compatibility #2: pre-existing main mid-setup row (enabled=0, pending_secret_enc=null, secret_enc populated)
+  const midMainSecret = generateTotpSecret();
+  const midMainSecretEnc = await encryptTotpSecret(midMainSecret, tEnv);
+  tTotp.set("admin-main-mid", {
+    user_id: "admin-main-mid",
+    secret_enc: midMainSecretEnc,
+    pending_secret_enc: null,
+    enabled: 0,
+    recovery_codes_json: null,
+    last_step: 0,
+  });
+  const tokMid = await createSession(tEnv, "admin-main-mid");
+  const midStatus = await (await handleAdmin2faStatus(new Request("https://olirm.pages.dev/api/admin/2fa/status", { headers: { Authorization: "Bearer " + tokMid } }), tEnv)).json();
+  assert.equal(midStatus.pending_setup, true, "Mid-setup main row must report pending_setup=true");
+  const midCode = await generateTotpCode(midMainSecret, Date.now());
+  const midEnable = await handleAdmin2faEnable(new Request("https://olirm.pages.dev/api/admin/2fa/enable", { method: "POST", headers: { Authorization: "Bearer " + tokMid, "Content-Type": "application/json" }, body: JSON.stringify({ code: midCode }) }), tEnv);
+  assert.equal(midEnable.status, 200, "Mid-setup main row must complete enable without restarting setup");
+  assert.equal(tTotp.get("admin-main-mid").enabled, 1);
+
+  // Disable requires verified session + valid recovery/TOTP code and clears mfa_verified_at
+  const disResp = await handleAdmin2faDisable(new Request("https://olirm.pages.dev/api/admin/2fa/disable", { method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" }, body: JSON.stringify({ code: regenJson.recovery_codes[0] }) }), tEnv);
   assert.equal(disResp.status, 200);
   assert.equal(tTotp.has("admin-2fa"), false);
+  const tokBSession = tSessions.find((s) => s.user_id === "admin-2fa" && s.mfa_verified_at > 0);
+  assert.equal(tokBSession, undefined, "Disabling 2FA must clear mfa_verified_at on all user sessions");
 }
 
-// ===== Gemini Global Quotas & Daily/Monthly Spending Caps =====
+// ===== Gemini Anti-Bypass Atomic Quotas, Per-IP Caps, Fail-Closed & main-Schema Upgrade =====
 {
-  const budgetMap = new Map();
-  const budgetEvents = [];
-  const budgetDb = {
-    prepare(sql) {
-      return {
-        bind(...params) {
-          return {
-            async first() {
-              if (sql.includes("INSERT INTO ai_usage_budget")) {
-                const key = params[0];
-                const addCost = params[1];
-                const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, warn_sent: 0 };
-                const next = { request_count: prev.request_count + 1, estimated_cost_microusd: prev.estimated_cost_microusd + addCost, warn_sent: prev.warn_sent };
-                budgetMap.set(key, next);
-                return { ...next };
-              }
-              if (sql.includes("FROM ai_usage_budget WHERE period_key = ?")) return budgetMap.get(params[0]) || null;
-              return null;
-            },
-            async all() { return { results: [] }; },
-            async run() {
-              if (sql.includes("UPDATE ai_usage_budget SET request_count = MAX(0")) {
-                const r = budgetMap.get(params[1]);
-                if (r) { r.request_count = Math.max(0, r.request_count - 1); r.estimated_cost_microusd = Math.max(0, r.estimated_cost_microusd - params[0]); }
-              } else if (sql.includes("UPDATE ai_usage_budget SET warn_sent = 1")) {
-                const r = budgetMap.get(params[0]);
-                if (r) r.warn_sent = 1;
-              } else if (sql.includes("INSERT INTO security_events")) {
-                budgetEvents.push(params[3]);
-              }
-              return { meta: { changes: 1 } };
-            },
-          };
-        },
-      };
-    },
-  };
-  // daily cap = $0.02 (20,000 microUSD); live_session costs $0.015 (15,000 microUSD)
-  const bEnv = { DB: budgetDb, GEMINI_DAILY_SPEND_CAP_USD: "0.02", GEMINI_MONTHLY_SPEND_CAP_USD: "0.05", GEMINI_DAILY_GLOBAL_REQUEST_LIMIT: "100" };
+  function makeQuotaDb(initialBudgets = new Map()) {
+    const budgetMap = new Map(initialBudgets);
+    const rlMap = new Map();
+    const events = [];
+    return {
+      budgetMap,
+      rlMap,
+      events,
+      prepare(sql) {
+        return {
+          bind(...params) {
+            return {
+              async first() {
+                if (sql.includes("INSERT INTO rate_limits")) {
+                  const [key, now, limit, winMs] = params;
+                  const prev = rlMap.get(key);
+                  let row;
+                  if (!prev) {
+                    row = { hit_count: 1, window_start: now, blocked_until: 1 > limit ? now + winMs : null };
+                  } else if (prev.blocked_until && now < prev.blocked_until) {
+                    row = { ...prev };
+                  } else if (now - prev.window_start >= winMs) {
+                    row = { hit_count: 1, window_start: now, blocked_until: 1 > limit ? now + winMs : null };
+                  } else {
+                    const nextHits = prev.hit_count + 1;
+                    row = { hit_count: nextHits, window_start: prev.window_start, blocked_until: nextHits > limit ? prev.window_start + winMs : null };
+                  }
+                  rlMap.set(key, row);
+                  return { ...row };
+                }
+                if (sql.includes("INSERT INTO ai_usage_budget") && sql.includes("last_accepted_nonce")) {
+                  const [key, opCost, maxReq, maxMicro, nonce, now] = params;
+                  const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, last_accepted_nonce: "", warn_sent: 0, updated_at: now };
+                  const fits = prev.request_count + 1 <= maxReq && prev.estimated_cost_microusd + opCost <= maxMicro;
+                  const next = fits
+                    ? { ...prev, request_count: prev.request_count + 1, estimated_cost_microusd: prev.estimated_cost_microusd + opCost, last_accepted_nonce: nonce, updated_at: now }
+                    : { ...prev, updated_at: now };
+                  budgetMap.set(key, next);
+                  return { ...next };
+                }
+                if (sql.includes("FROM ai_usage_budget WHERE period_key = ?")) return budgetMap.get(params[0]) || null;
+                return null;
+              },
+              async all() { return { results: [] }; },
+              async run() {
+                if (sql.includes("UPDATE ai_usage_budget SET request_count = MAX(0")) {
+                  const r = budgetMap.get(params[1]);
+                  if (r) { r.request_count = Math.max(0, r.request_count - 1); r.estimated_cost_microusd = Math.max(0, r.estimated_cost_microusd - params[0]); }
+                } else if (sql.includes("UPDATE ai_usage_budget SET warn_sent = 1")) {
+                  const r = budgetMap.get(params[0]);
+                  if (r) r.warn_sent = 1;
+                } else if (sql.includes("INSERT INTO security_events")) {
+                  events.push(params[3]);
+                }
+                return { meta: { changes: 1 } };
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  // Legacy daily/monthly USD spend cap test (compatible with main's GEMINI_DAILY_GLOBAL_REQUEST_LIMIT)
+  const bDb = makeQuotaDb();
+  const bEnv = { DB: bDb, GEMINI_DAILY_SPEND_CAP_USD: "0.02", GEMINI_MONTHLY_SPEND_CAP_USD: "0.05", GEMINI_DAILY_GLOBAL_REQUEST_LIMIT: "100" };
   const b1 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
   assert.equal(b1.allowed, true);
   const b2 = await enforceGeminiSpendAndQuota(bEnv, null, { operation: "live_session" });
   assert.equal(b2.allowed, false, "Second live session ($0.03 > $0.02 cap) must be blocked");
   const snap = await getGeminiBudgetSnapshot(bEnv);
-  assert.equal(snap.daily_requests, 1, "Blocked call must roll back counter");
+  assert.equal(snap.daily_requests, 1, "Blocked call must not increment counter");
   assert.equal(snap.daily_cap_usd, 0.02);
+
+  // Upgrade from existing main ai_usage_budget row (last_accepted_nonce="")
+  const todayKey = "day:" + new Date().toISOString().slice(0, 10);
+  const upgSeed = new Map([[todayKey, { request_count: 3, estimated_cost_microusd: 9000, last_accepted_nonce: "", warn_sent: 0, updated_at: Date.now() }]]);
+  const upgDb = makeQuotaDb(upgSeed);
+  const upgEnv = { DB: upgDb, GEMINI_DAILY_GLOBAL_LIMIT: "4", GEMINI_DAILY_PER_IP_LIMIT: "50", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+  assert.equal((await enforceGeminiSpendAndQuota(upgEnv, null, { operation: "paper_ai" })).allowed, true);
+  assert.equal((await enforceGeminiSpendAndQuota(upgEnv, null, { operation: "paper_ai" })).allowed, false, "Upgraded main budget row must enforce remaining limit cleanly");
+
+  // 30-way parallel burst against GEMINI_DAILY_GLOBAL_LIMIT=5 -> exact 5 allowed
+  const qDb1 = makeQuotaDb();
+  const qEnv1 = { DB: qDb1, GEMINI_DAILY_GLOBAL_LIMIT: "5", GEMINI_DAILY_PER_IP_LIMIT: "100", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+  const qPar = await Promise.all(
+    Array.from({ length: 30 }, (_, i) =>
+      enforceGeminiSpendAndQuota(qEnv1, new Request("https://olirm.pages.dev/api/papers/ask", { headers: { "CF-Connecting-IP": `198.51.100.${i + 1}` } }), { operation: "paper_ai", userId: `u-${i}` })
+    )
+  );
+  assert.equal(qPar.filter((r) => r.allowed).length, 5, "Exactly 5 of 30 parallel requests must pass global daily Gemini limit");
+
+  // Same-IP multi-account burst against GEMINI_DAILY_PER_IP_LIMIT=4 -> exact 4 allowed
+  const qDb2 = makeQuotaDb();
+  const qEnv2 = { DB: qDb2, GEMINI_DAILY_GLOBAL_LIMIT: "500", GEMINI_DAILY_PER_IP_LIMIT: "4", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+  const qSameIp = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      enforceGeminiSpendAndQuota(qEnv2, new Request("https://olirm.pages.dev/api/session", { headers: { "CF-Connecting-IP": "203.0.113.77" } }), { operation: "live_session", userId: `acct-${i}` })
+    )
+  );
+  assert.equal(qSameIp.filter((r) => r.allowed).length, 4, "Same-IP multi-account burst must cap at GEMINI_DAILY_PER_IP_LIMIT");
+
+  // Rotating-IP multi-account burst against GEMINI_DAILY_GLOBAL_LIMIT=6 -> exact 6 allowed
+  const qDb3 = makeQuotaDb();
+  const qEnv3 = { DB: qDb3, GEMINI_DAILY_GLOBAL_LIMIT: "6", GEMINI_DAILY_PER_IP_LIMIT: "50", GEMINI_DAILY_SPEND_CAP_USD: "100", GEMINI_MONTHLY_SPEND_CAP_USD: "500" };
+  const qRotIp = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      enforceGeminiSpendAndQuota(qEnv3, new Request("https://olirm.pages.dev/api/session", { headers: { "CF-Connecting-IP": `192.0.2.${i + 1}` } }), { operation: "live_session", userId: `rot-${i}` })
+    )
+  );
+  assert.equal(qRotIp.filter((r) => r.allowed).length, 6, "Rotating-IP multi-account burst must cap at GEMINI_DAILY_GLOBAL_LIMIT");
+
+  // Fail-closed on D1 error
+  const fcRes = await enforceGeminiSpendAndQuota(brokenEnv, null, { operation: "paper_ai" });
+  assert.equal(fcRes.allowed, false);
+  assert.equal(fcRes.status, 503);
+  assert.equal((await enforceRateLimit(brokenEnv, "rl:quota:session:d:u1", 60, 86400000)).allowed, false);
+  assert.equal((await enforceRateLimit(brokenEnv, "rl:session:u:u1", 25, 600000)).allowed, false);
+  assert.equal((await enforceRateLimit(brokenEnv, "rl:paperask:u:u1", 40, 600000)).allowed, false);
+  assert.equal((await enforceRateLimit(brokenEnv, "rl:2fa:u:u1", 8, 900000)).allowed, false);
+  assert.equal((await enforceRateLimit(brokenEnv, "rl:admin2fa:setup:u1", 10, 900000)).allowed, false);
+
+  // Static coverage checks for all 5 Gemini paths, D1 guest limits, and frontend wiring
+  assert.ok(src.includes('operation: "live_session"'), "handleCreateSession must enforce global Gemini quota");
+  assert.ok(src.includes('operation: "paper_ai"'), "handlePaperAiAsk must enforce global Gemini quota");
+  assert.ok(src.includes('operation: "memory_extract"'), "handleMemoryExtract must enforce global Gemini quota");
+  assert.ok(src.includes('operation: "live_lookup"'), "handleToolCall lookup_live_info must enforce global Gemini quota");
+  assert.ok(src.includes('operation: "chat_translate"'), "translateChatTurnToEnglish must enforce global Gemini quota");
+  assert.ok(src.includes("rl:gemini:guest:session:10m:"), "Guest voice sessions must use D1 enforceRateLimit");
+  assert.ok(src.includes("rl:gemini:guest:paperask:10m:"), "Guest Paper AI must use D1 enforceRateLimit");
+  assert.ok(src.includes("rl:gemini:guest:tool:10m:"), "Guest tool calls must use D1 enforceRateLimit");
+  const appJsSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(appJsSrc.includes('hashAuthOk === "1" || Boolean(legacyHashToken)'), "docs/app.js must hydrate legacy OAuth redirect via cookie /api/auth/me");
+  assert.ok(appJsSrc.includes("/api/admin/2fa/status"), "docs/app.js must wire Admin 2FA controls");
+  assert.ok(appJsSrc.includes("/api/admin/2fa/recovery-codes/regenerate"), "docs/app.js must wire recovery code regeneration");
 }
 
 // ===== Multipart Upload Rejection (415) & Tight CORS on fetch() Router =====
@@ -1456,7 +1659,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=49'), "voice-app.html must load ./app.js?v=49");
+  assert.ok(htmlSrc.includes('./app.js?v=50'), "voice-app.html must load ./app.js?v=50");
+  assert.ok(htmlSrc.includes('id="admin2faRegenBtn"'), "voice-app.html must include #admin2faRegenBtn");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
   assert.ok(!/<script(?![^>]*src=)(?![^>]*type="application\/(?:json|ld\+json)")/i.test(htmlSrc), "voice-app.html must have zero inline executable scripts (CSP)");
 
@@ -1505,10 +1709,11 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const runAuthBody = appSrc.slice(runAuthIdx, pageshowIdx);
   assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
 
+  assert.ok(appSrc.includes('/api/admin/2fa/recovery-codes/regenerate'), "app.js must wire recovery code regeneration endpoint");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v53'), "sw.js must bump CACHE_NAME to olirm-shell-v53");
+  assert.ok(swSrc.includes('olirm-shell-v54'), "sw.js must bump CACHE_NAME to olirm-shell-v54");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=49'), "sw.js must precache ./app.js?v=49");
+  assert.ok(swSrc.includes('./app.js?v=50'), "sw.js must precache ./app.js?v=50");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 }
 
