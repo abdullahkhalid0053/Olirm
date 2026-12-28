@@ -1359,6 +1359,12 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     "syncAdmin2faVisibility();\n" + appSrc.slice(blockStart, blockEnd),
     tdzCtx
   );
+
+  // Right-rail Account icon visibility & Search Olirm click-bubble regression checks
+  assert.ok(!/#railLogoutBtn\s*\{\s*display\s*:\s*none\s*!important/i.test(htmlSrc), "docs/voice-app.html must not hide #railLogoutBtn");
+  assert.ok(htmlSrc.includes('id="railLogoutBtn"') && htmlSrc.includes("Account &amp; Devices"), "docs/voice-app.html must include visible Account & Devices button on right rail");
+  assert.ok(appSrc.includes('cmdPaletteModal.addEventListener("click", (e) => e.stopPropagation())'), "docs/app.js must stop propagation on #cmdPaletteModal clicks");
+  assert.ok(appSrc.includes('btn.addEventListener("click", (e) => {\r\n          e.stopPropagation();') || appSrc.includes('btn.addEventListener("click", (e) => {\n          e.stopPropagation();'), "docs/app.js must stop propagation on command palette item clicks");
 }
 
 console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR).");
