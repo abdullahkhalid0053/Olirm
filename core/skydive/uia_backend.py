@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 import json
 import logging
@@ -30,6 +32,11 @@ class ForegroundInfo:
     window_class: str
 
 
+def normalize_line_endings(text: str) -> str:
+    """Normalize Windows CRLF and Notepad RichEditD2DPT CR line endings to LF."""
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 class SkydiveBackend(Protocol):
     """Protocol implemented by WindowsNotepadBackend and unit-test mocks."""
 
@@ -50,6 +57,10 @@ class SkydiveBackend(Protocol):
         self, *, locked_pid: int, locked_hwnd: int
     ) -> tuple[bool, str, UIAElementInfo | None]: ...
 
+    def read_focused_text(
+        self, *, locked_pid: int, locked_hwnd: int
+    ) -> tuple[bool, str, str]: ...
+
     def capture_window_screenshot_fallback(
         self,
         *,
@@ -68,12 +79,190 @@ class SkydiveBackend(Protocol):
         stop_event: threading.Event,
         chunk_size: int = 8,
         chunk_delay: float = 0.02,
+        append: bool = True,
     ) -> tuple[bool, int, str]: ...
 
     def execute_shortcut(self, keys: str) -> tuple[bool, str]: ...
 
     def execute_scroll(self, direction: str, amount: int = 4) -> tuple[bool, str]: ...
 
+
+_UIA_READ_FOCUSED_TEXT_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SkReadWin {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+$lockedPid = 0
+if ($env:OLIRM_LOCKED_PID) { [void][int]::TryParse($env:OLIRM_LOCKED_PID, [ref]$lockedPid) }
+$hwnd = [SkReadWin]::GetForegroundWindow()
+if ($hwnd -eq [IntPtr]::Zero) {
+    [PSCustomObject]@{ ok = $false; error = 'no_foreground_window' } | ConvertTo-Json -Compress
+    exit 0
+}
+[uint32]$winPid = 0
+[void][SkReadWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid)
+$procName = ''
+try {
+    $p = Get-Process -Id $winPid -ErrorAction SilentlyContinue
+    if ($p) { $procName = [string]$p.ProcessName }
+} catch {}
+$procLow = $procName.ToLowerInvariant()
+if (($procLow -ne 'notepad') -and ($procLow -ne 'notepad.exe')) {
+    [PSCustomObject]@{ ok = $false; error = 'foreign_process' } | ConvertTo-Json -Compress
+    exit 0
+}
+if (($lockedPid -gt 0) -and ([int]$winPid -ne $lockedPid)) {
+    [PSCustomObject]@{ ok = $false; error = 'pid_mismatch' } | ConvertTo-Json -Compress
+    exit 0
+}
+$fe = $null
+try { $fe = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}
+if ($fe -eq $null) {
+    [PSCustomObject]@{ ok = $false; error = 'focused_element_unknown' } | ConvertTo-Json -Compress
+    exit 0
+}
+if ([bool]$fe.Current.IsPassword) {
+    [PSCustomObject]@{ ok = $false; error = 'password_field' } | ConvertTo-Json -Compress
+    exit 0
+}
+$targetEl = $fe
+$tp = $null
+$vp = $null
+if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp) -and
+    -not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    if ($root -ne $null) {
+        $docCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Document
+        )
+        $docEl = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+        if ($docEl -ne $null -and -not [bool]$docEl.Current.IsPassword) {
+            $targetEl = $docEl
+        }
+    }
+}
+$tp = $null
+if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+    $txt = [string]$tp.DocumentRange.GetText(100000)
+    [PSCustomObject]@{ ok = $true; text = $txt; source = 'text_pattern' } | ConvertTo-Json -Compress
+    exit 0
+}
+$vp = $null
+if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    $txt = [string]$vp.Current.Value
+    [PSCustomObject]@{ ok = $true; text = $txt; source = 'value_pattern' } | ConvertTo-Json -Compress
+    exit 0
+}
+[PSCustomObject]@{ ok = $false; error = 'uia_unreadable' } | ConvertTo-Json -Compress
+"""
+
+_UIA_SET_VALUE_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SkSetWin {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+$lockedPid = 0
+if ($env:OLIRM_LOCKED_PID) { [void][int]::TryParse($env:OLIRM_LOCKED_PID, [ref]$lockedPid) }
+$appendMode = ($env:OLIRM_APPEND_MODE -eq '1')
+$b64 = [string]$env:OLIRM_TEXT_B64
+$newText = ''
+try {
+    $bytes = [System.Convert]::FromBase64String($b64)
+    $newText = [System.Text.Encoding]::UTF8.GetString($bytes)
+} catch {
+    [PSCustomObject]@{ ok = $false; error = 'invalid_text_payload' } | ConvertTo-Json -Compress
+    exit 0
+}
+$hwnd = [SkSetWin]::GetForegroundWindow()
+if ($hwnd -eq [IntPtr]::Zero) {
+    [PSCustomObject]@{ ok = $false; error = 'no_foreground_window' } | ConvertTo-Json -Compress
+    exit 0
+}
+[uint32]$winPid = 0
+[void][SkSetWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid)
+$procName = ''
+try {
+    $p = Get-Process -Id $winPid -ErrorAction SilentlyContinue
+    if ($p) { $procName = [string]$p.ProcessName }
+} catch {}
+$procLow = $procName.ToLowerInvariant()
+if (($procLow -ne 'notepad') -and ($procLow -ne 'notepad.exe')) {
+    [PSCustomObject]@{ ok = $false; error = 'foreign_process' } | ConvertTo-Json -Compress
+    exit 0
+}
+if (($lockedPid -gt 0) -and ([int]$winPid -ne $lockedPid)) {
+    [PSCustomObject]@{ ok = $false; error = 'pid_mismatch' } | ConvertTo-Json -Compress
+    exit 0
+}
+$fe = $null
+try { $fe = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}
+if ($fe -eq $null) {
+    [PSCustomObject]@{ ok = $false; error = 'focused_element_unknown' } | ConvertTo-Json -Compress
+    exit 0
+}
+if ([bool]$fe.Current.IsPassword) {
+    [PSCustomObject]@{ ok = $false; error = 'password_field' } | ConvertTo-Json -Compress
+    exit 0
+}
+$targetEl = $fe
+$vp = $null
+if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    if ($appendMode) {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root -ne $null) {
+            $docCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Document
+            )
+            $docEl = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+            if ($docEl -ne $null -and -not [bool]$docEl.Current.IsPassword) {
+                $targetEl = $docEl
+            }
+        }
+    }
+}
+$vp = $null
+if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    [PSCustomObject]@{ ok = $false; error = 'value_pattern_unavailable' } | ConvertTo-Json -Compress
+    exit 0
+}
+if ([bool]$vp.Current.IsReadOnly) {
+    [PSCustomObject]@{ ok = $false; error = 'control_read_only' } | ConvertTo-Json -Compress
+    exit 0
+}
+$targetVal = $newText
+if ($appendMode) {
+    $existing = ''
+    $tp = $null
+    if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+        $existing = [string]$tp.DocumentRange.GetText(100000)
+    } else {
+        $existing = [string]$vp.Current.Value
+    }
+    $targetVal = $existing + $newText
+}
+try {
+    $vp.SetValue($targetVal)
+    [PSCustomObject]@{ ok = $true; chars = $newText.Length; method = 'uia_value_pattern' } | ConvertTo-Json -Compress
+} catch {
+    [PSCustomObject]@{ ok = $false; error = 'set_value_failed' } | ConvertTo-Json -Compress
+}
+"""
 
 # Hardened env-parameterized UIA script (NO string interpolation, NO other-tab reading).
 _UIA_OBSERVE_PS = r"""
@@ -519,6 +708,34 @@ class WindowsNotepadBackend:
             return (False, "password_field", fe)
         return (True, "ok", fe)
 
+    def read_focused_text(
+        self, *, locked_pid: int, locked_hwnd: int
+    ) -> tuple[bool, str, str]:
+        """Read text strictly from the focused non-password Notepad element for verification."""
+        if sys.platform != "win32":
+            return (False, "", "windows_only")
+        env = os.environ.copy()
+        env["OLIRM_LOCKED_PID"] = str(int(locked_pid))
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_READ_FOCUSED_TEXT_PS],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            raw = (proc.stdout or "").strip()
+            if not raw:
+                return (False, "", "uia_empty_output")
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not data.get("ok"):
+                return (False, "", str((data or {}).get("error") or "uia_unreadable"))
+            return (True, str(data.get("text") or ""), "ok")
+        except Exception as exc:
+            logger.debug("Skydive read_focused_text failed (%s)", type(exc).__name__)
+            return (False, "", type(exc).__name__)
+
     def capture_window_screenshot_fallback(
         self,
         *,
@@ -578,6 +795,74 @@ class WindowsNotepadBackend:
         except Exception as exc:
             return (False, type(exc).__name__)
 
+    def _send_unicode_fallback(
+        self,
+        text: str,
+        *,
+        locked_pid: int,
+        stop_event: threading.Event,
+        chunk_delay: float = 0.02,
+    ) -> tuple[bool, int, str]:
+        """Fallback Win32 SendInput KEYEVENTF_UNICODE typer when ValuePattern is unavailable."""
+        if sys.platform != "win32":
+            return (False, 0, "windows_only")
+        user32 = ctypes.windll.user32
+        input_keyboard = 1
+        keyeventf_keyup = 0x0002
+        keyeventf_unicode = 0x0004
+        vk_return = 0x0D
+        ulong_ptr = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class _HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+        norm = normalize_line_endings(text)
+        typed = 0
+        for ch in norm:
+            if stop_event.is_set():
+                return (False, typed, "stopped")
+            fg = self.get_foreground_info()
+            if fg.process_name.lower() not in {"notepad", "notepad.exe"} or fg.pid != locked_pid:
+                return (False, typed, "focus_lost")
+            if ch == "\n":
+                evs = [
+                    _INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_return, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))),
+                    _INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_return, wScan=0, dwFlags=keyeventf_keyup, time=0, dwExtraInfo=0))),
+                ]
+            else:
+                u16 = ch.encode("utf-16-le")
+                units = [int.from_bytes(u16[i : i + 2], "little") for i in range(0, len(u16), 2)]
+                evs = []
+                for u in units:
+                    evs.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=keyeventf_unicode, time=0, dwExtraInfo=0))))
+                    evs.append(_INPUT(type=input_keyboard, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=keyeventf_unicode | keyeventf_keyup, time=0, dwExtraInfo=0))))
+            arr = (_INPUT * len(evs))(*evs)
+            user32.SendInput(len(evs), arr, ctypes.sizeof(_INPUT))
+            typed += 1
+            if chunk_delay > 0 and stop_event.wait(chunk_delay):
+                return (False, typed, "stopped")
+        return (True, typed, "ok")
+
     def execute_type(
         self,
         text: str,
@@ -586,28 +871,52 @@ class WindowsNotepadBackend:
         stop_event: threading.Event,
         chunk_size: int = 8,
         chunk_delay: float = 0.02,
+        append: bool = True,
     ) -> tuple[bool, int, str]:
-        try:
-            from pynput.keyboard import Controller as KeyController
+        """Type via UIA ValuePattern.SetValue first (exact, layout-independent), with SendInput fallback."""
+        if stop_event.is_set():
+            return (False, 0, "stopped")
+        if sys.platform != "win32":
+            return (False, 0, "windows_only")
 
-            kb = KeyController()
-            typed = 0
-            step = max(1, int(chunk_size))
-            for idx in range(0, len(text), step):
-                if stop_event.is_set():
-                    return (False, typed, "stopped")
-                fg = self.get_foreground_info()
-                if fg.process_name.lower() not in {"notepad", "notepad.exe"} or fg.pid != locked_pid:
-                    return (False, typed, "focus_lost")
-                chunk = text[idx : idx + step]
-                kb.type(chunk)
-                typed += len(chunk)
-                if chunk_delay > 0 and idx + step < len(text):
-                    if stop_event.wait(chunk_delay):
-                        return (False, typed, "stopped")
-            return (True, typed, "ok")
+        fg = self.get_foreground_info()
+        if fg.process_name.lower() not in {"notepad", "notepad.exe"} or fg.pid != locked_pid:
+            return (False, 0, "focus_lost")
+
+        norm = normalize_line_endings(text)
+        env = os.environ.copy()
+        env["OLIRM_LOCKED_PID"] = str(int(locked_pid))
+        env["OLIRM_APPEND_MODE"] = "1" if append else "0"
+        env["OLIRM_TEXT_B64"] = base64.b64encode(norm.encode("utf-8")).decode("ascii")
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_SET_VALUE_PS],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            raw = (proc.stdout or "").strip()
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict) and data.get("ok"):
+                    return (True, len(norm), "ok")
+                err_code = str((data or {}).get("error") or "set_value_failed")
+                if err_code in {"foreign_process", "pid_mismatch", "password_field", "focused_element_unknown"}:
+                    return (False, 0, "focus_lost" if err_code in {"foreign_process", "pid_mismatch"} else err_code)
+                if err_code not in {"value_pattern_unavailable", "control_read_only"}:
+                    logger.debug("UIA SetValue returned %s; trying SendInput fallback", err_code)
         except Exception as exc:
-            return (False, 0, type(exc).__name__)
+            logger.debug("UIA SetValue exception (%s); trying SendInput fallback", type(exc).__name__)
+
+        # Fallback only when ValuePattern is unavailable/read-only (post-type readback verifies strictly!)
+        return self._send_unicode_fallback(
+            norm,
+            locked_pid=locked_pid,
+            stop_event=stop_event,
+            chunk_delay=max(0.015, float(chunk_delay)),
+        )
 
     def execute_shortcut(self, keys: str) -> tuple[bool, str]:
         sc = normalize_shortcut(keys)

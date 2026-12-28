@@ -25,7 +25,7 @@ from core.skydive.models import (
 )
 from core.skydive.planner import SkydivePlanner
 from core.skydive.policy import SkydivePolicy, normalize_shortcut
-from core.skydive.uia_backend import SkydiveBackend
+from core.skydive.uia_backend import SkydiveBackend, normalize_line_endings
 
 logger = logging.getLogger("nuvos.skydive.session")
 
@@ -168,6 +168,12 @@ class SkydiveSessionManager:
         clear_highlight: bool = False,
     ) -> None:
         with self._lock:
+            if self._stop_event.is_set() and state not in {
+                SkydiveState.STOPPED,
+                SkydiveState.ERROR,
+                SkydiveState.COMPLETED,
+            }:
+                return
             self._state = state
             if detail:
                 self._status_detail = detail
@@ -784,8 +790,16 @@ class SkydiveSessionManager:
             )
             last_summary = exec_summary
 
-            if not ok_exec and exec_summary in {"focus_lost", "tab_changed"}:
-                self.stop(reason=exec_summary)
+            if not ok_exec and exec_summary in {"focus_lost", "tab_changed", "type_verification_failed"}:
+                if exec_summary == "type_verification_failed":
+                    self.stop(reason="type_verification_failed")
+                    self._set_state(
+                        SkydiveState.STOPPED,
+                        "Stopped: Typed text could not be verified in Notepad (content mismatch or unreadable field).",
+                        clear_highlight=True,
+                    )
+                else:
+                    self.stop(reason=exec_summary)
                 return
 
             if proposal.needs_screenshot_fallback:
@@ -855,7 +869,9 @@ class SkydiveSessionManager:
             )
             if not ok_v:
                 extra["error_code"] = v_err
-                return (False, "Blocked before typing (focus/password check)" if v_err != "pid_mismatch" else "focus_lost", extra)
+                if v_err in {"pid_mismatch", "foreign_process"}:
+                    return (False, "focus_lost", extra)
+                return (False, "Blocked before typing (focus/password check)", extra)
 
             if fe is not None:
                 extra["control_type"] = fe.control_type
@@ -865,18 +881,60 @@ class SkydiveSessionManager:
                     highlight_rect=fe.rect if fe.width > 0 else None,
                     highlight_label=f"Type ({len(text_to_type)} chars)",
                 )
+            append_mode = obs.window_context == WindowContextKind.NOTEPAD_EDITOR
+            before_norm = ""
+            if append_mode:
+                ok_pre, pre_raw, pre_err = self.backend.read_focused_text(
+                    locked_pid=self._locked_pid,
+                    locked_hwnd=self._locked_hwnd,
+                )
+                if not ok_pre:
+                    if pre_err in {"password_field", "pid_mismatch", "foreign_process"}:
+                        extra["error_code"] = pre_err
+                        return (False, "focus_lost" if pre_err in {"pid_mismatch", "foreign_process"} else "Blocked before typing (password check)", extra)
+                    before_norm = normalize_line_endings(obs.document_text_preview or "")
+                else:
+                    before_norm = normalize_line_endings(pre_raw)
+
             ok, typed, err = self.backend.execute_type(
                 text_to_type,
                 locked_pid=self._locked_pid,
                 stop_event=self._stop_event,
                 chunk_size=self.config.type_chunk_size,
                 chunk_delay=self.config.type_chunk_delay_seconds,
+                append=append_mode,
             )
             extra["typed_chars"] = typed
             if not ok:
                 extra["error_code"] = err
                 return (False, err if err in {"focus_lost", "stopped"} else f"Type failed: {err}", extra)
-            return (True, f"Typed {typed} chars", extra)
+
+            # Mandatory fail-closed post-type readback verification (NEVER log screen/typed text!)
+            self._stop_event.wait(0.15)
+            ok_read, actual_raw, read_err = self.backend.read_focused_text(
+                locked_pid=self._locked_pid,
+                locked_hwnd=self._locked_hwnd,
+            )
+            if not ok_read:
+                extra["error_code"] = "type_verification_failed"
+                return (False, "type_verification_failed", extra)
+
+            typed_norm = normalize_line_endings(text_to_type)
+            actual_norm = normalize_line_endings(actual_raw)
+            if append_mode:
+                if len(before_norm) >= 99000:
+                    verified = actual_norm.endswith(typed_norm)
+                else:
+                    verified = actual_norm == (before_norm + typed_norm)
+            else:
+                verified = actual_norm == typed_norm or (
+                    bool(decision.safe_save_path)
+                    and actual_norm == Path(decision.safe_save_path).name
+                )
+            if not verified:
+                extra["error_code"] = "type_verification_failed"
+                return (False, "type_verification_failed", extra)
+            return (True, f"Typed & verified {typed} chars", extra)
 
         if action == AllowedAction.PRESS_SHORTCUT:
             sc = normalize_shortcut(str(proposal.params.get("keys") or ""))

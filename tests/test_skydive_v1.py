@@ -101,6 +101,8 @@ class FakeBackend:
         self.fg = ForegroundInfo(hwnd=1001, pid=4242, process_name="Notepad.exe", window_class="Notepad")
         self.screenshot_calls = 0
         self.typed: list[str] = []
+        self.doc_text = ""
+        self.readback_override: tuple[bool, str, str] | None = None
         self.shortcuts: list[str] = []
         self.clicks: list[tuple[int, int]] = []
         self.scrolls: list[tuple[str, int]] = []
@@ -137,6 +139,11 @@ class FakeBackend:
     def verify_before_type(self, *, locked_pid, locked_hwnd):
         return self.verify_type_result
 
+    def read_focused_text(self, *, locked_pid, locked_hwnd):
+        if self.readback_override is not None:
+            return self.readback_override
+        return (True, self.doc_text, "ok")
+
     def capture_window_screenshot_fallback(self, *, hwnd, window_rect, locked_pid):
         self.screenshot_calls += 1
         return _FAKE_PNG
@@ -145,13 +152,18 @@ class FakeBackend:
         self.clicks.append((x, y))
         return (True, "ok")
 
-    def execute_type(self, text: str, *, locked_pid, stop_event, chunk_size=8, chunk_delay=0.0):
+    def execute_type(self, text: str, *, locked_pid, stop_event, chunk_size=8, chunk_delay=0.0, append: bool = True):
         typed = 0
         for i in range(0, len(text), chunk_size):
             if stop_event.is_set():
                 return (False, typed, "stopped")
-            self.typed.append(text[i : i + chunk_size])
-            typed += len(text[i : i + chunk_size])
+            chunk = text[i : i + chunk_size]
+            self.typed.append(chunk)
+            typed += len(chunk)
+        if append:
+            self.doc_text += text
+        else:
+            self.doc_text = text
         return (True, typed, "ok")
 
     def execute_shortcut(self, keys: str):
@@ -532,6 +544,7 @@ class SkydiveV1Tests(unittest.TestCase):
                 ]
             )
             backend = FakeBackend(obs_queue=[obs, obs, obs])
+            backend.doc_text = injection_text
             mgr = SkydiveSessionManager(
                 backend=backend,
                 planner=SkydivePlanner(router),
@@ -678,8 +691,11 @@ class SkydiveV1Tests(unittest.TestCase):
 
     def test_10_global_stop_hotkey_ctrl_shift_x(self) -> None:
         # Exercise HotkeyManager._handle_press with synthetic keys (no OS hook needed)
-        from core.wake_word import HotkeyManager
-        from pynput import keyboard
+        try:
+            from core.wake_word import HotkeyManager
+            from pynput import keyboard
+        except ImportError as exc:
+            self.skipTest(f"Optional desktop hotkey dependency unavailable in CI: {exc}")
 
         stopped = threading.Event()
         hm = HotkeyManager(
@@ -691,6 +707,84 @@ class SkydiveV1Tests(unittest.TestCase):
         hm._handle_press(keyboard.Key.shift_l)
         hm._handle_press(keyboard.KeyCode.from_char("X"))
         self.assertTrue(stopped.wait(timeout=1.0), "Ctrl+Shift+X did not trigger Skydive stop callback")
+
+    def test_11_type_verification_stops_on_mismatch_or_unreadable_readback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            s_dir = Path(td) / "s"
+
+            # Subtest A: Corrupted Notepad readback (reproduces actual Win11 pynput failure)
+            expected_text = "Olirm_Dummy 123\nLine-Two!"
+            corrupted_actual = "Olirm_Dummy \r123!ine-!wo!"
+
+            class CorruptingBackend(FakeBackend):
+                def read_focused_text(self, *, locked_pid, locked_hwnd):
+                    if not self.typed:
+                        return (True, "", "ok")
+                    return (True, corrupted_actual, "ok")
+
+            router_a = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": expected_text}},
+                    {"action": "finish", "params": {"summary": "should never reach finish"}},
+                ]
+            )
+            mgr_a = SkydiveSessionManager(
+                backend=CorruptingBackend(),
+                planner=SkydivePlanner(router_a),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "la", max_steps=5),
+            )
+            mgr_a.start("Type dummy text", blocking=True)
+            snap_a = mgr_a.snapshot()
+            self.assertEqual(snap_a.state, SkydiveState.STOPPED)
+            self.assertEqual(snap_a.stop_reason, "type_verification_failed")
+            self.assertIn("could not be verified", snap_a.status_detail.lower())
+            self.assertEqual(len(router_a.calls), 1, "Must stop immediately without planning another step")
+            raw_a = mgr_a.action_log_path.read_text(encoding="utf-8")
+            self.assertIn("type_verification_failed", raw_a)
+            self.assertNotIn("Olirm_Dummy", raw_a)
+            self.assertNotIn("!ine-!wo!", raw_a)
+
+            # Subtest B: Unreadable UIA readback after typing -> fail-closed stop
+            class UnreadableAfterTypeBackend(FakeBackend):
+                def read_focused_text(self, *, locked_pid, locked_hwnd):
+                    if not self.typed:
+                        return (True, "", "ok")
+                    return (False, "", "uia_unreadable")
+
+            router_b = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": "Dummy check"}},
+                    {"action": "finish", "params": {"summary": "should not reach"}},
+                ]
+            )
+            mgr_b = SkydiveSessionManager(
+                backend=UnreadableAfterTypeBackend(),
+                planner=SkydivePlanner(router_b),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "lb", max_steps=5),
+            )
+            mgr_b.start("Type dummy text", blocking=True)
+            self.assertEqual(mgr_b.snapshot().state, SkydiveState.STOPPED)
+            self.assertEqual(mgr_b.snapshot().stop_reason, "type_verification_failed")
+            self.assertEqual(len(router_b.calls), 1)
+
+            # Subtest C: Win11 Notepad '\r' line endings normalize cleanly to '\n' -> COMPLETED
+            class CrLineEndingBackend(FakeBackend):
+                def read_focused_text(self, *, locked_pid, locked_hwnd):
+                    return (True, self.doc_text.replace("\n", "\r"), "ok")
+
+            router_c = FakeGeminiRouter(
+                [
+                    {"action": "type_text", "params": {"text": expected_text}},
+                    {"action": "finish", "params": {"summary": "verified ok"}},
+                ]
+            )
+            mgr_c = SkydiveSessionManager(
+                backend=CrLineEndingBackend(),
+                planner=SkydivePlanner(router_c),
+                config=SkydiveConfig(save_dir=s_dir, logs_dir=Path(td) / "lc", max_steps=5),
+            )
+            mgr_c.start("Type dummy text", blocking=True)
+            self.assertEqual(mgr_c.snapshot().state, SkydiveState.COMPLETED)
 
 
 if __name__ == "__main__":
