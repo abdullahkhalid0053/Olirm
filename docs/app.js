@@ -5413,7 +5413,7 @@
         error: hashError,
         resetToken: hashReset,
         verifyToken: hashVerify,
-        hadFreshAuth: hashAuthOk === "1",
+        hadFreshAuth: hashAuthOk === "1" || Boolean(legacyHashToken),
         hashPrefs,
       };
     }
