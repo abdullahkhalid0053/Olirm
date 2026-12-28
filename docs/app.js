@@ -183,9 +183,13 @@
       });
       const wordEl = document.getElementById("callerBackdropWord");
       const nextWord = THEME_DISPLAY_NAMES[chosen];
+      const alreadyApplied =
+        chosen === activeTheme &&
+        document.body &&
+        document.body.dataset.theme === chosen;
       if (wordEl && wordEl.textContent !== nextWord) {
         clearTimeout(themeWordSwapTimer);
-        if (instant) {
+        if (instant || alreadyApplied) {
           wordEl.classList.remove("is-swapping");
           wordEl.textContent = nextWord;
         } else {
@@ -211,7 +215,7 @@
       }
     }
 
-    applyDesignTheme("light", false, true);
+    applyDesignTheme((document.body && document.body.dataset.theme) || "light", false, true);
 
     if (designPicker) {
       designPicker.addEventListener("click", (e) => {
@@ -611,10 +615,16 @@
     }
 
     function resetClientAccountState() {
+      const prevUserId = currentUser && currentUser.id ? String(currentUser.id).trim() : "";
       clearAuthSession();
       activeConversationId = "";
       viewingConversationId = "";
       viewingConversationData = null;
+      lastLoadedChats = [];
+      if (selectedChatIds && typeof selectedChatIds.clear === "function") selectedChatIds.clear();
+      if (selectedBookmarkKeys && typeof selectedBookmarkKeys.clear === "function") selectedBookmarkKeys.clear();
+      chatBulkMode = false;
+      bmBulkMode = false;
       currentUser = null;
       knownMemoryCount = 0;
       activeTheme = "light";
@@ -629,10 +639,16 @@
         localStorage.removeItem(THEME_STORAGE_KEY);
         localStorage.removeItem(VOICE_STORAGE_KEY);
         localStorage.removeItem(MODE_STORAGE_KEY);
+        localStorage.removeItem(DRAFTS_STORAGE_KEY);
+        if (prevUserId) {
+          localStorage.removeItem("olirm_prefs_" + prevUserId);
+          localStorage.removeItem("olirm_prefs_u_" + prevUserId);
+        }
       } catch (_) {}
       applyDesignTheme("light", false, true);
       refreshPickerChips();
       if (chatSearchInput) chatSearchInput.value = "";
+      if (chatThreadTitle) chatThreadTitle.textContent = "Conversation";
       if (chatListHost) {
         chatListHost.textContent = "";
         const empty = document.createElement("div");
@@ -641,6 +657,16 @@
         chatListHost.appendChild(empty);
       }
       if (chatBubblesHost) chatBubblesHost.textContent = "";
+      const activeDevicesHost = document.getElementById("activeDevicesList");
+      if (activeDevicesHost) activeDevicesHost.textContent = "";
+      if (typeof loginPasswordInput !== "undefined" && loginPasswordInput) loginPasswordInput.value = "";
+      if (typeof signupPasswordInput !== "undefined" && signupPasswordInput) signupPasswordInput.value = "";
+      if (typeof signupConfirmInput !== "undefined" && signupConfirmInput) signupConfirmInput.value = "";
+      if (typeof verifyEmailPwInput !== "undefined" && verifyEmailPwInput) verifyEmailPwInput.value = "";
+      ["paperAiInput", "paperQuickAskInput", "loginIdInput", "signupNameInput", "signupIdInput", "resetLoginIdInput"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
       if (typeof resetPaperAiState === "function") resetPaperAiState();
       showChatListMode();
     }
@@ -2244,7 +2270,22 @@
         resourcesManifest = await resp.json();
         populateResourceYears();
       } catch (_) { resourcesManifest = null; }
-      finally { resourcesLoading = false; renderResources(); if (typeof syncDeepLinkHash === "function") syncDeepLinkHash(); }
+      finally {
+        resourcesLoading = false;
+        if (activePanelName === "resources" && !activeResourceFolder && resourcesManifest && Array.isArray(resourcesManifest.folders)) {
+          try {
+            const rawHash = String(location.hash || "").replace(/^#/, "");
+            const params = new URLSearchParams(rawHash);
+            const course = params.get("course") || "";
+            if (course) {
+              const match = resourcesManifest.folders.find((f) => String(f.name || "") === course);
+              if (match) activeResourceFolder = match;
+            }
+          } catch (_) {}
+        }
+        renderResources();
+        if (typeof syncDeepLinkHash === "function") syncDeepLinkHash();
+      }
     }
 
     function setRailActive(panelName) {
@@ -2334,6 +2375,11 @@
         if (drawerBackdrop) drawerBackdrop.classList.add("hidden");
         activePanelName = "";
         setRailActive("");
+        if (String(location.hash || "").startsWith("#screen=")) {
+          try {
+            history.replaceState(null, "", location.pathname + location.search);
+          } catch (_) {}
+        }
         return;
       }
       openRailPanel(activePanelName || "chats", false);
@@ -4440,6 +4486,11 @@
     let isAuthenticated = false;
     let csrfToken = "";
     let authSessionEpoch = 0;
+    let authGateInitialized = false;
+    let hydrateInFlight = null;
+    let hydrateInFlightEpoch = -1;
+    let oauthProvidersLoaded = false;
+    let oauthProvidersPromise = null;
     let pendingResetToken = "";
     let currentAuthPane = "login";
     let authEdgeBase = "";
@@ -4497,11 +4548,68 @@
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
     }
 
+    function hasLikelyCookieSession() {
+      return Boolean(readCookieValue("olirm_csrf") || readCookieValue("zyvu_csrf"));
+    }
+
+    function clearBootViewLock() {
+      const docEl = document.documentElement;
+      if (docEl && docEl.hasAttribute("data-boot-view")) {
+        docEl.removeAttribute("data-boot-view");
+      }
+      if (docEl && docEl.classList && docEl.classList.contains("boot-no-transition")) {
+        requestAnimationFrame(() => {
+          docEl.classList.remove("boot-no-transition");
+        });
+      }
+    }
+
+    function expireClientCsrfCookies() {
+      try {
+        document.cookie = "olirm_csrf=; Path=/; Max-Age=0; SameSite=Lax";
+        document.cookie = "olirm_csrf=; Path=/; Max-Age=0; Secure; SameSite=Lax";
+        document.cookie = "olirm_csrf=; Path=/; Max-Age=0; Secure; SameSite=None";
+        document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; SameSite=Lax";
+        document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; Secure; SameSite=Lax";
+        document.cookie = "zyvu_csrf=; Path=/; Max-Age=0; Secure; SameSite=None";
+      } catch (_) {}
+    }
+
+    function applyUserPreferencesIfChanged(prefs, userId) {
+      const p = prefs && typeof prefs === "object" ? prefs : null;
+      if (!p) return;
+      const mappedTheme = p.design_theme ? (LEGACY_THEME_MAP[p.design_theme] || p.design_theme) : activeTheme;
+      const nextTheme = THEME_DISPLAY_NAMES[mappedTheme] ? mappedTheme : activeTheme;
+      const nextMode = p.call_mode && ALLOWED_MODE_LIST.indexOf(p.call_mode) !== -1 ? p.call_mode : selectedCallMode;
+      const nextVoice = p.voice_style && isVoiceSelectable(p.voice_style) ? p.voice_style : selectedVoice;
+      let modeVoicesChanged = false;
+      if (p.mode_voices && typeof p.mode_voices === "object") {
+        ALLOWED_MODE_LIST.forEach((m) => {
+          if (p.mode_voices[m] && isVoiceSelectable(p.mode_voices[m]) && modeVoices[m] !== p.mode_voices[m]) {
+            modeVoicesChanged = true;
+          }
+        });
+      }
+      if (
+        nextTheme === activeTheme &&
+        nextMode === selectedCallMode &&
+        nextVoice === selectedVoice &&
+        !modeVoicesChanged
+      ) {
+        if (userId) saveScopedPreferences(userId);
+        return;
+      }
+      applyUserPreferences(p, userId, true);
+    }
+
     function clearAuthSession() {
       authSessionEpoch += 1;
+      hydrateInFlight = null;
+      hydrateInFlightEpoch = -1;
       isAuthenticated = false;
       currentUser = null;
       csrfToken = "";
+      expireClientCsrfCookies();
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       try {
         localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
@@ -4564,6 +4672,10 @@
       closeGuestPrompt();
       if (appShell) appShell.classList.add("hidden");
       if (authShell) authShell.classList.remove("hidden");
+      clearBootViewLock();
+      ensureAuthEdgeBase()
+        .then((eb) => loadOAuthProviders(eb || getDefaultEdgeOrigin()))
+        .catch(() => {});
       switchAuthPane(pane);
       updateGuestContinueLabels();
       const targetEl =
@@ -4609,7 +4721,8 @@
       if (authChecking) authChecking.classList.add("hidden");
       if (authShell) authShell.classList.add("hidden");
       if (appShell) appShell.classList.remove("hidden");
-      if (railLogoutBtn) railLogoutBtn.classList.add("hidden");
+      clearBootViewLock();
+      if (railLogoutBtn) railLogoutBtn.classList.remove("hidden");
       syncGuestUiChrome();
       if (!callLive && !isConnectingCall && statusText) {
         statusText.textContent = "Tap Start Call to talk";
@@ -4676,6 +4789,7 @@
       if (authChecking) authChecking.classList.add("hidden");
       if (authShell) authShell.classList.add("hidden");
       if (appShell) appShell.classList.remove("hidden");
+      clearBootViewLock();
       if (railLogoutBtn) {
         railLogoutBtn.classList.toggle("hidden", !AUTH_REQUIRED);
       }
@@ -4794,30 +4908,37 @@
     }
 
     async function loadOAuthProviders(edgeBase) {
-      if (!edgeBase) return;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const r = await fetchWithTimeout(`${edgeBase}/api/auth/providers`, { cache: "no-store" }, 4000);
-          if (r.ok) {
-            const data = await r.json();
-            if (data.google) oauthProviders.google = data.google;
-            if (data.apple) oauthProviders.apple = data.apple;
-            if (data.turnstile) {
-              oauthProviders.turnstile = data.turnstile;
-              turnstileState.siteKey =
-                data.turnstile.enabled && data.turnstile.site_key
-                  ? String(data.turnstile.site_key).trim()
-                  : "";
-              renderActiveTurnstileWidget();
+      if (!edgeBase || oauthProvidersLoaded) return;
+      if (oauthProvidersPromise) return oauthProvidersPromise;
+      oauthProvidersPromise = (async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const r = await fetchWithTimeout(`${edgeBase}/api/auth/providers`, { cache: "no-store" }, 4000);
+            if (r.ok) {
+              const data = await r.json();
+              if (data.google) oauthProviders.google = data.google;
+              if (data.apple) oauthProviders.apple = data.apple;
+              if (data.turnstile) {
+                oauthProviders.turnstile = data.turnstile;
+                turnstileState.siteKey =
+                  data.turnstile.enabled && data.turnstile.site_key
+                    ? String(data.turnstile.site_key).trim()
+                    : "";
+                renderActiveTurnstileWidget();
+              }
+              const showApple = Boolean(data.apple && data.apple.enabled);
+              if (appleLoginBtn) appleLoginBtn.classList.toggle("hidden", !showApple);
+              if (appleSignupBtn) appleSignupBtn.classList.toggle("hidden", !showApple);
+              oauthProvidersLoaded = true;
+              return;
             }
-            const showApple = Boolean(data.apple && data.apple.enabled);
-            if (appleLoginBtn) appleLoginBtn.classList.toggle("hidden", !showApple);
-            if (appleSignupBtn) appleSignupBtn.classList.toggle("hidden", !showApple);
-            return;
-          }
-        } catch (_) {}
-        if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
-      }
+          } catch (_) {}
+          if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
+        }
+      })().finally(() => {
+        oauthProvidersPromise = null;
+      });
+      return oauthProvidersPromise;
     }
 
     let socialAuthInFlight = false;
@@ -5292,7 +5413,7 @@
         error: hashError,
         resetToken: hashReset,
         verifyToken: hashVerify,
-        hadFreshAuth: hashAuthOk === "1",
+        hadFreshAuth: hashAuthOk === "1" || Boolean(legacyHashToken),
         hashPrefs,
       };
     }
@@ -5370,6 +5491,7 @@
     function showAuthCheckingScreen() {
       if (appShell) appShell.classList.add("hidden");
       if (authShell) authShell.classList.remove("hidden");
+      clearBootViewLock();
       if (loginPane) loginPane.classList.add("hidden");
       if (signupPane) signupPane.classList.add("hidden");
       if (resetRequestPane) resetRequestPane.classList.add("hidden");
@@ -5382,7 +5504,8 @@
       const epoch = authSessionEpoch;
       const storedUser = getStoredUser();
       const cachedPrefs = (storedUser && storedUser.id) ? loadScopedPreferences(storedUser.id) : null;
-      if (hashPrefs || cachedPrefs) {
+      if (storedUser || hashPrefs || hasLikelyCookieSession()) {
+        isAuthenticated = true;
         enterApp(storedUser, hashPrefs || cachedPrefs);
         hydrateSessionInBackground(edgeBase, epoch);
         return;
@@ -5415,8 +5538,12 @@
     }
 
     function hydrateSessionInBackground(edgeBase, expectedEpoch) {
-      if (!edgeBase) return;
-      fetchWithTimeout(`${edgeBase}/api/auth/me`, {
+      if (!edgeBase) return Promise.resolve();
+      if (hydrateInFlight && hydrateInFlightEpoch === expectedEpoch) {
+        return hydrateInFlight;
+      }
+      hydrateInFlightEpoch = expectedEpoch;
+      hydrateInFlight = fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
       }, 4500)
@@ -5431,11 +5558,17 @@
             if (authSessionEpoch !== expectedEpoch) return;
             if (data.ok && data.user) {
               setAuthSession(data.user, data.csrf_token);
-              if (data.preferences) applyUserPreferences(data.preferences, data.user.id, true);
+              if (data.preferences) applyUserPreferencesIfChanged(data.preferences, data.user.id);
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (hydrateInFlightEpoch === expectedEpoch) {
+            hydrateInFlight = null;
+          }
+        });
+      return hydrateInFlight;
     }
 
     function checkCookieSessionInBackground(edgeBase) {
@@ -5458,6 +5591,7 @@
     }
 
     function runAuthGate() {
+      authGateInitialized = true;
       resetSocialButtons();
       if (!AUTH_REQUIRED) {
         enterApp(null);
@@ -5465,7 +5599,7 @@
       }
       const hashResult = consumeAuthHashParams();
       const edgeBase = authEdgeBase || getDefaultEdgeOrigin();
-      ensureAuthEdgeBase().then((eb) => loadOAuthProviders(eb || edgeBase)).catch(() => {});
+      ensureAuthEdgeBase().catch(() => {});
 
       if (hashResult.verifyToken) {
         // Do NOT verify on page load — ask user to confirm with their account password first.
@@ -5478,10 +5612,10 @@
         return;
       }
       if (hashResult.hadFreshAuth) {
-        ensureAuthEdgeBase().then((eb) => enterWithCookieAndPrefs(eb || edgeBase, hashResult.hashPrefs));
+        enterWithCookieAndPrefs(edgeBase, hashResult.hashPrefs);
         return;
       }
-      if (isAuthenticated) {
+      if (!hashResult.error && (isAuthenticated || hasLikelyCookieSession())) {
         enterWithCookieAndPrefs(edgeBase, hashResult.hashPrefs);
         return;
       }
@@ -5496,7 +5630,11 @@
       } else {
         showAuthScreen("login");
       }
-      checkCookieSessionInBackground(edgeBase);
+      let wasOnboarded = false;
+      try { wasOnboarded = localStorage.getItem(ONBOARDED_STORAGE_KEY) === "1"; } catch (_) {}
+      if (!hashResult.error && wasOnboarded) {
+        checkCookieSessionInBackground(edgeBase);
+      }
     }
 
     window.addEventListener("pageshow", (ev) => {
@@ -5508,9 +5646,7 @@
           return;
         }
         if (hr.hadFreshAuth) {
-          ensureAuthEdgeBase().then((eb) => {
-            enterWithCookieAndPrefs(eb || getDefaultEdgeOrigin(), hr.hashPrefs);
-          });
+          enterWithCookieAndPrefs(authEdgeBase || getDefaultEdgeOrigin(), hr.hashPrefs);
           return;
         }
         if (hr.resetToken) {
@@ -5528,7 +5664,20 @@
         appShell &&
         authShell.classList.contains("hidden") &&
         appShell.classList.contains("hidden");
-      if (ev.persisted || bothHidden) {
+      if (ev.persisted) {
+        if (appShell && !appShell.classList.contains("hidden") && isAuthenticated && !guestMode) {
+          hydrateSessionInBackground(authEdgeBase || getDefaultEdgeOrigin(), authSessionEpoch);
+          return;
+        }
+        if (appShell && !appShell.classList.contains("hidden") && guestMode) {
+          return;
+        }
+        if (bothHidden) {
+          runAuthGate();
+        }
+        return;
+      }
+      if (!authGateInitialized && bothHidden) {
         runAuthGate();
       }
     });
@@ -5540,9 +5689,7 @@
         return;
       }
       if (hr.hadFreshAuth) {
-        ensureAuthEdgeBase().then((eb) => {
-          enterWithCookieAndPrefs(eb || getDefaultEdgeOrigin(), hr.hashPrefs);
-        });
+        enterWithCookieAndPrefs(authEdgeBase || getDefaultEdgeOrigin(), hr.hashPrefs);
         return;
       }
       if (hr.resetToken) {
@@ -5554,8 +5701,6 @@
         showAuthScreen("login", hr.error, "error");
       }
     });
-
-    runAuthGate();
 
     // Mascot tap reactions are handled inside the 3D orb renderer (never starts a call on click).
 
@@ -7863,6 +8008,8 @@
     var admin2faVerifyBtn = document.getElementById("admin2faVerifyBtn");
     var admin2faEnabledBox = document.getElementById("admin2faEnabledBox");
     var admin2faRcCount = document.getElementById("admin2faRcCount");
+    var admin2faRegenCode = document.getElementById("admin2faRegenCode");
+    var admin2faRegenBtn = document.getElementById("admin2faRegenBtn");
     var admin2faDisableCode = document.getElementById("admin2faDisableCode");
     var admin2faDisableBtn = document.getElementById("admin2faDisableBtn");
 
@@ -7878,6 +8025,7 @@
       if (admin2faRecoveryList) admin2faRecoveryList.textContent = "";
       if (admin2faEnableCode) admin2faEnableCode.value = "";
       if (admin2faVerifyCode) admin2faVerifyCode.value = "";
+      if (admin2faRegenCode) admin2faRegenCode.value = "";
       if (admin2faDisableCode) admin2faDisableCode.value = "";
     }
 
@@ -8136,6 +8284,48 @@
           showAdmin2faMsg("Network error verifying 2FA.", "err");
         } finally {
           admin2faVerifyBtn.disabled = false;
+        }
+      });
+    }
+    if (admin2faRegenBtn) {
+      admin2faRegenBtn.addEventListener("click", async () => {
+        const code = (admin2faRegenCode && admin2faRegenCode.value || "").replace(/\s+/g, "");
+        if (!/^\d{6}$/.test(code)) {
+          showAdmin2faMsg("Enter a current 6-digit authenticator code to regenerate recovery codes.", "err");
+          return;
+        }
+        admin2faRegenBtn.disabled = true;
+        showAdmin2faMsg("", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/recovery-codes/regenerate`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ code }),
+          }, 6000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            showAdmin2faMsg(data.error || "Unable to regenerate recovery codes.", "err");
+            return;
+          }
+          if (admin2faRegenCode) admin2faRegenCode.value = "";
+          admin2faRecoveryCodesMem = Array.isArray(data.recovery_codes) ? data.recovery_codes.map(String) : [];
+          if (admin2faRecoveryList) {
+            admin2faRecoveryList.textContent = "";
+            admin2faRecoveryCodesMem.forEach((rc) => {
+              const el = document.createElement("code");
+              el.textContent = rc;
+              admin2faRecoveryList.appendChild(el);
+            });
+          }
+          applyAdmin2faView({ mode: "recovery" });
+          showAdmin2faMsg("Generated 8 new recovery codes. Old codes no longer work — save these now.", "ok");
+        } catch (_) {
+          showAdmin2faMsg("Network error regenerating recovery codes.", "err");
+        } finally {
+          admin2faRegenBtn.disabled = false;
         }
       });
     }
@@ -8431,7 +8621,7 @@
 
     function applyDeepLinkFromHash() {
       const raw = String(location.hash || "").replace(/^#/, "");
-      if (!raw || raw.includes("auth_token") || raw.includes("auth_error") || raw.includes("reset_token")) return;
+      if (!raw || raw.includes("auth_token") || raw.includes("auth_error") || raw.includes("reset_token") || raw.includes("verify_token")) return;
       const params = new URLSearchParams(raw);
       const screen = params.get("screen") || "";
       if (!["chats", "resources", "design", "voice", "mode", "account"].includes(screen)) return;
@@ -8476,7 +8666,8 @@
       });
     }
     window.addEventListener("hashchange", () => applyDeepLinkFromHash());
-    setTimeout(() => applyDeepLinkFromHash(), 350);
+    runAuthGate();
+    applyDeepLinkFromHash();
 
     // ===== Hierarchical Search Menu (silent Ctrl+K / Cmd+K shortcut) =====
     const cmdPaletteBackdrop = document.getElementById("cmdPaletteBackdrop");
@@ -8888,7 +9079,8 @@
         }
         btn.appendChild(right);
 
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
           if (it.isCategory) {
             it.run();
           } else {
@@ -8923,10 +9115,11 @@
       if (cmdPaletteModal) cmdPaletteModal.classList.add("hidden");
     }
 
-    if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", () => openCommandPalette());
-    if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", () => closeCommandPalette());
-    if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", () => closeCommandPalette());
-    if (cmdPaletteBackBtn) cmdPaletteBackBtn.addEventListener("click", () => returnToCommandCategories());
+    if (topCmdPaletteBtn) topCmdPaletteBtn.addEventListener("click", (e) => { e.stopPropagation(); openCommandPalette(); });
+    if (cmdPaletteModal) cmdPaletteModal.addEventListener("click", (e) => e.stopPropagation());
+    if (cmdPaletteBackdrop) cmdPaletteBackdrop.addEventListener("click", (e) => { e.stopPropagation(); closeCommandPalette(); });
+    if (cmdPaletteCloseBtn) cmdPaletteCloseBtn.addEventListener("click", (e) => { e.stopPropagation(); closeCommandPalette(); });
+    if (cmdPaletteBackBtn) cmdPaletteBackBtn.addEventListener("click", (e) => { e.stopPropagation(); returnToCommandCategories(); });
     if (cmdPaletteInput) {
       cmdPaletteInput.addEventListener("input", () => { cmdPaletteIdx = 0; renderCommandPaletteList(); });
       cmdPaletteInput.addEventListener("keydown", (e) => {

@@ -2528,7 +2528,6 @@
       pointer-events: none;
       z-index: 2;
     }
-    #railLogoutBtn { display: none !important; }
     .res-folder-card, .res-file-card {
       background: #ffffff;
       border: 1.5px solid rgba(22, 20, 18, 0.09);
@@ -3085,6 +3084,12 @@
     .res-btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
     .res-btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
     .hidden { display: none !important; }
+    html.boot-no-transition,
+    html.boot-no-transition * { transition: none !important; }
+    html[data-boot-view="app"] #appShell.hidden { display: flex !important; }
+    html[data-boot-view="app"] #authShell { display: none !important; }
+    html[data-boot-view="auth"] #authShell.hidden { display: flex !important; }
+    html[data-boot-view="auth"] #appShell { display: none !important; }
 
     /* ======================================================================
        Universal Translucent Glossy Jelly UI (Bars, Drawers, Boxes & Buttons)
@@ -4482,6 +4487,7 @@
   </style>
 </head>
 <body data-theme="light">
+  <script src="./app-boot.js?v=1"></script>
   <canvas id="themeAmbientCanvas" aria-hidden="true"></canvas>
   <div class="auth-shell hidden" id="authShell">
     <div class="auth-backdrop-word" aria-hidden="true"><span id="authTypeText"></span><span class="auth-type-caret" id="authTypeCaret"></span></div>
@@ -4769,11 +4775,10 @@
       </div>
 
       <div class="rail-bottom-group">
-        <button class="rail-btn rail-logout hidden" id="railLogoutBtn" type="button" title="Account & Log Out" data-tooltip="Account & Devices" aria-label="Account and Log Out">
+        <button class="rail-btn" id="railLogoutBtn" type="button" title="Account, Devices &amp; 2FA" data-tooltip="Account &amp; Devices" aria-label="Account, Devices and 2FA">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-            <polyline points="16 17 21 12 16 7"/>
-            <line x1="21" y1="12" x2="9" y2="12"/>
+            <path d="M20 21a8 8 0 0 0-16 0"/>
+            <circle cx="12" cy="8" r="4"/>
           </svg>
         </button>
       </div>
@@ -5213,6 +5218,14 @@
               </div>
               <div id="admin2faEnabledBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
                 <p class="admin-2fa-note" id="admin2faRcCount">Authenticator 2FA is active.</p>
+                <details class="adv-details" id="admin2faRegenDetails">
+                  <summary class="adv-summary">Regenerate recovery codes</summary>
+                  <div class="adv-body">
+                    <p class="admin-2fa-note">Enter a current 6-digit authenticator code to replace all old recovery codes with 8 new ones.</p>
+                    <input type="text" class="admin-2fa-input" id="admin2faRegenCode" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="000000" aria-label="6-digit code to regenerate recovery codes" />
+                    <button type="button" class="acc-action-btn" id="admin2faRegenBtn">Generate 8 New Codes</button>
+                  </div>
+                </details>
                 <details class="adv-details" id="admin2faDisableDetails">
                   <summary class="adv-summary">Disable 2FA</summary>
                   <div class="adv-body">
@@ -5397,6 +5410,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=47" defer></script>
+  <script src="./app.js?v=50" defer></script>
 </body>
 </html>
