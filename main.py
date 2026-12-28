@@ -23,6 +23,7 @@ from core.orchestrator import NuvosOrchestrator
 from core.wake_word import HotkeyManager
 from ui.command_center import NuvosCommandCenter
 from ui.hud import NuvosHUD
+from ui.skydive_overlay import SkydiveOverlayCard
 
 
 def run_text_cli(orchestrator: NuvosOrchestrator) -> int:
@@ -182,6 +183,7 @@ def run_gui(
     connect_mcp: bool = True,
     pill_only: bool = False,
     background: bool = False,
+    skydive_mode: bool = False,
 ) -> int:
     """Launch the NUVOS Command Center desktop app, Mini Pill HUD, and global hotkeys."""
     settings = orchestrator.settings
@@ -197,10 +199,12 @@ def run_gui(
     hotkeys = HotkeyManager(
         on_toggle_listen=orchestrator.toggle_listening,
         on_interrupt=orchestrator.stop_all,
+        on_skydive_stop=lambda: orchestrator.stop_skydive("global_hotkey"),
     )
 
     center_holder: dict[str, NuvosCommandCenter] = {}
     hud_holder: dict[str, NuvosHUD] = {}
+    skydive_holder: dict[str, SkydiveOverlayCard] = {}
     ipc_holder: dict[str, socket.socket | None] = {"sock": None}
 
     def _close_ipc() -> None:
@@ -260,6 +264,26 @@ def run_gui(
     ipc_holder["sock"] = _start_ipc_server(ipc_bridge)
     orchestrator.set_on_wake_popup(ipc_bridge.wake_show_requested.emit)
 
+    def _open_skydive() -> None:
+        if "skydive" in skydive_holder:
+            ov = skydive_holder["skydive"]
+            ov.show()
+            ov.raise_()
+            ov.activateWindow()
+
+    skydive_overlay = SkydiveOverlayCard(
+        on_start=orchestrator.start_skydive_task,
+        on_redirect=orchestrator.redirect_skydive,
+        on_stop=lambda: orchestrator.stop_skydive("overlay_stop_button"),
+        on_pause_toggle=orchestrator.toggle_skydive_pause,
+        on_confirm=orchestrator.resolve_skydive_confirmation,
+        on_mic=orchestrator.start_skydive_voice_input,
+        on_register_hwnd=orchestrator.skydive.register_overlay_hwnd,
+        stop_hotkey_label="Ctrl+Shift+X",
+    )
+    orchestrator.skydive.set_snapshot_callback(skydive_overlay.emit_snapshot_threadsafe)
+    skydive_holder["skydive"] = skydive_overlay
+
     hud = NuvosHUD(
         events=events,
         on_mic_click=orchestrator.toggle_listening,
@@ -269,6 +293,7 @@ def run_gui(
         on_submit_text=lambda text: orchestrator.handle_user_text(text, speak_reply=True),
         on_quit=_quit,
         on_open_center=_show_center,
+        on_open_skydive=_open_skydive,
         is_center_visible=lambda: bool("center" in center_holder and center_holder["center"].isVisible()),
         initial_provider=settings.llm_provider,
         wake_enabled=settings.wake_word_enabled,
@@ -288,6 +313,7 @@ def run_gui(
         get_dashboard_info=orchestrator.get_dashboard_info,
         on_hide_to_tray=hud.notify_background_listening,
         on_update_gemini_config=orchestrator.update_gemini_config,
+        on_open_skydive=_open_skydive,
         owner_name=settings.owner_name,
         initial_provider=settings.llm_provider,
         wake_enabled=settings.wake_word_enabled,
@@ -299,7 +325,10 @@ def run_gui(
     app.aboutToQuit.connect(orchestrator.shutdown)
     hotkeys.start()
 
-    if background:
+    if skydive_mode:
+        skydive_overlay.show()
+        skydive_overlay.raise_()
+    elif background:
         # Silent system-tray mode: wake word 'NUVOS' and hotkeys stay active.
         pass
     elif pill_only:
@@ -356,6 +385,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-mcp",
         action="store_true",
         help="Start without connecting to Windows-MCP (for offline tool testing).",
+    )
+    parser.add_argument(
+        "--skydive",
+        action="store_true",
+        help="Open Olirm Skydive v1 overlay (Notepad blank-tab scoped, Stop: Ctrl+Shift+X).",
     )
     args = parser.parse_args(argv)
 
@@ -419,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         connect_mcp=not args.no_mcp,
         pill_only=args.pill_only,
         background=args.background,
+        skydive_mode=args.skydive,
     )
 
 

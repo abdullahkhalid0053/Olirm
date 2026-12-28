@@ -125,6 +125,7 @@ class NuvosHUD(QWidget):
         on_submit_text: Callable[[str], None],
         on_quit: Callable[[], None],
         on_open_center: Callable[[], None] | None = None,
+        on_open_skydive: Callable[[], None] | None = None,
         is_center_visible: Callable[[], bool] | None = None,
         initial_provider: str = "gemini",
         wake_enabled: bool = True,
@@ -138,6 +139,7 @@ class NuvosHUD(QWidget):
         self._on_submit_text = on_submit_text
         self._on_quit = on_quit
         self._on_open_center = on_open_center
+        self._on_open_skydive = on_open_skydive
         self._is_center_visible = is_center_visible
 
         self._drag_offset: QPoint | None = None
@@ -290,6 +292,11 @@ class NuvosHUD(QWidget):
         act_listen = QAction("Toggle Listening (Ctrl+Space)", self)
         act_listen.triggered.connect(self._on_mic_click)
         menu.addAction(act_listen)
+
+        if self._on_open_skydive is not None:
+            act_sky = QAction("Skydive Mode (Notepad)...", self)
+            act_sky.triggered.connect(self._on_open_skydive)
+            menu.addAction(act_sky)
 
         act_type = QAction("Type Command...", self)
         act_type.triggered.connect(self._open_text_prompt)

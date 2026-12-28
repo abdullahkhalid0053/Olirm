@@ -453,6 +453,7 @@ class NuvosCommandCenter(QWidget):
         get_dashboard_info: Callable[[], dict[str, Any]],
         on_hide_to_tray: Callable[[], None] | None = None,
         on_update_gemini_config: Callable[[str, str], str] | None = None,
+        on_open_skydive: Callable[[], None] | None = None,
         owner_name: str = "Abdullah",
         initial_provider: str = "gemini",
         wake_enabled: bool = True,
@@ -470,6 +471,7 @@ class NuvosCommandCenter(QWidget):
         self._get_dashboard_info = get_dashboard_info
         self._on_hide_to_tray = on_hide_to_tray
         self._on_update_gemini_config = on_update_gemini_config
+        self._on_open_skydive = on_open_skydive
         self._owner_name = owner_name or "Abdullah"
         self._provider = initial_provider
         self._wake_enabled = wake_enabled
@@ -718,6 +720,31 @@ class NuvosCommandCenter(QWidget):
                 """
             )
             sb.addWidget(mbtn)
+
+        if self._on_open_skydive is not None:
+            sky_btn = QPushButton("▸  Skydive Mode (Notepad)")
+            sky_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            sky_btn.setToolTip("Launch Notepad-scoped Skydive v1 overlay (Stop: Ctrl+Shift+X)")
+            sky_btn.clicked.connect(self._on_open_skydive)
+            sky_btn.setStyleSheet(
+                """
+                QPushButton {
+                    text-align: left;
+                    color: #E0F2FE;
+                    background-color: rgba(2, 132, 199, 55);
+                    border: 1px solid rgba(56, 189, 248, 150);
+                    border-radius: 10px;
+                    padding: 7px 10px;
+                    font-family: 'Segoe UI';
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background-color: rgba(2, 132, 199, 110);
+                }
+                """
+            )
+            sb.addWidget(sky_btn)
 
         sb.addStretch(1)
 

@@ -104,6 +104,12 @@ class NuvosSettings:
         "lastpass",
     )
 
+    # Skydive v1 (Notepad blank-tab scoped, Gemini-only, overlay + global stop hotkey)
+    skydive_stop_hotkey: str = "ctrl+shift+x"
+    skydive_max_steps: int = 12
+    skydive_timeout_seconds: float = 90.0
+    skydive_save_dir: Path = DATA_DIR / "skydive_test_saves"
+
     # Windows-MCP Backend
     windows_mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     windows_mcp_http_url: str = "http://localhost:8000/mcp/"
@@ -262,6 +268,12 @@ def reload_settings() -> NuvosSettings:
         ),
         earthglide_dir=Path(
             (os.getenv("EARTHGLIDE_DIR") or str(DEFAULT_EARTHGLIDE_DIR)).strip()
+        ),
+        skydive_stop_hotkey=(os.getenv("SKYDIVE_STOP_HOTKEY") or "ctrl+shift+x").strip().lower(),
+        skydive_max_steps=max(1, min(25, _as_int(os.getenv("SKYDIVE_MAX_STEPS"), 12))),
+        skydive_timeout_seconds=max(5.0, min(300.0, _as_float(os.getenv("SKYDIVE_TIMEOUT_SECONDS"), 90.0))),
+        skydive_save_dir=Path(
+            (os.getenv("SKYDIVE_SAVE_DIR") or str(DATA_DIR / "skydive_test_saves")).strip()
         ),
         windows_mcp_transport=transport,
         windows_mcp_http_url=(os.getenv("WINDOWS_MCP_HTTP_URL") or "http://localhost:8000/mcp/").strip(),

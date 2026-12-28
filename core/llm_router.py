@@ -960,3 +960,43 @@ class LLMRouter:
             return await self._analyze_image_freellmapi(
                 image_bytes, prompt, mime_type=mime_type, system_prompt=system_prompt
             )
+
+    async def chat_turn_gemini_only(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_text_chunk: Callable[[str], None] | None = None,
+    ) -> LLMResponse:
+        """Execute a tool/chat turn strictly on Gemini — never falls back to other providers."""
+        if not (self.settings.gemini_api_key or "").strip():
+            raise RuntimeError(
+                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+            )
+        return await self._chat_gemini(
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            on_text_chunk=on_text_chunk,
+        )
+
+    async def analyze_image_gemini_only(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        mime_type: str = "image/png",
+        system_prompt: str = "",
+    ) -> str:
+        """Analyze a screen image strictly on Gemini — never falls back to other providers."""
+        if not image_bytes:
+            return "Error: No image data provided to analyze."
+        if not (self.settings.gemini_api_key or "").strip():
+            raise RuntimeError(
+                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+            )
+        return await self._analyze_image_gemini(
+            image_bytes=image_bytes,
+            prompt=prompt,
+            mime_type=mime_type,
+            system_prompt=system_prompt,
+        )
