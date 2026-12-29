@@ -12,6 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.safety import SafetyGate, SafetyTier, requires_explicit_messaging_app
+from config.system_prompt import build_system_prompt
 from tools.web_actions import attach_verified_source_links
 
 
@@ -87,6 +89,59 @@ process.stdout.write(JSON.stringify({ r1, r2 }));
         self.assertIn("https://en.wikipedia.org/wiki/Ottawa_capital_of_Canada", data["r1"])
         self.assertNotIn("Ottawa_capital_of\n_Canada", data["r1"])
         self.assertNotIn("evil-invented.example", data["r2"])
+
+
+class MessagingAppClarificationAndSafetyTests(unittest.TestCase):
+    def test_requires_explicit_messaging_app_blocks_unmentioned_whatsapp(self) -> None:
+        self.assertTrue(requires_explicit_messaging_app("whatsapp_open_chat", "Message Sana that I will be late."))
+        self.assertTrue(requires_explicit_messaging_app("whatsapp_send_message", "Text Bilal hello"))
+        self.assertTrue(requires_explicit_messaging_app("whatsapp_call", "Call Sana"))
+        self.assertTrue(requires_explicit_messaging_app("mobile_send_whatsapp", "Send a message to Ali"))
+        # Explicitly named WhatsApp -> allowed to proceed (still subject to confirmation gate for send)
+        self.assertFalse(requires_explicit_messaging_app("whatsapp_open_chat", "Open WhatsApp chat with Sana"))
+        self.assertFalse(requires_explicit_messaging_app("whatsapp_send_message", "Send a WhatsApp message to Sana"))
+        self.assertFalse(requires_explicit_messaging_app("mobile_send_whatsapp", "Message Ali on WA"))
+        # Non-messaging tools unaffected
+        self.assertFalse(requires_explicit_messaging_app("calculate", "What is 2+2?"))
+
+    def test_all_message_send_tools_always_require_confirmation(self) -> None:
+        gate = SafetyGate()
+        for tool in ("whatsapp_send_message", "mobile_send_whatsapp"):
+            for rec in ("", "me", "myself", "my phone", "Sana"):
+                decision = gate.classify(tool, {"recipient": rec, "message": "dummy"})
+                self.assertEqual(
+                    decision.tier,
+                    SafetyTier.DESTRUCTIVE,
+                    f"{tool} with recipient={rec!r} must always require confirmation",
+                )
+        sms_decision = gate.classify("mobile_dial_or_sms", {"recipient": "Sana", "mode": "sms"})
+        self.assertEqual(sms_decision.tier, SafetyTier.DESTRUCTIVE)
+
+    def test_desktop_and_worker_prompts_require_asking_which_app(self) -> None:
+        desk = build_system_prompt().lower()
+        self.assertIn("without naming a specific messaging app", desk)
+        self.assertIn("which app", desk)
+        self.assertIn("never assume whatsapp", desk)
+        self.assertIn("confirmation is always required before sending", desk)
+
+        worker_src = (ROOT / "cloudflare-worker" / "worker.js").read_text(encoding="utf-8").lower()
+        self.assertIn("without naming an app, ask which app to use", worker_src)
+        self.assertIn("never open or send through a messaging app by assumption", worker_src)
+        self.assertIn("explicit confirmation before sending", worker_src)
+
+    def test_modified_python_modules_compile_cleanly(self) -> None:
+        import py_compile
+
+        for rel in (
+            "config/system_prompt.py",
+            "core/safety.py",
+            "core/orchestrator.py",
+            "core/memory.py",
+            "core/action_verifier.py",
+            "tools/calc_tools.py",
+            "tools/web_actions.py",
+        ):
+            py_compile.compile(str(ROOT / rel), doraise=True)
 
 
 if __name__ == "__main__":

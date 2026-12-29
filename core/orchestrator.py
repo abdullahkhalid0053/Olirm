@@ -24,7 +24,7 @@ from core.mcp_bridge import WindowsMCPBridge
 from core.memory import MemoryStore, SessionCorrectionTracker
 from core.mobile_controller import MobileController
 from core.openjarvis_bridge import OpenJarvisBridge
-from core.safety import SafetyGate, SafetyTier, is_affirmative_reply
+from core.safety import SafetyGate, SafetyTier, is_affirmative_reply, requires_explicit_messaging_app
 from core.scheduler import ReminderScheduler
 from core.skydive.models import SkydiveConfig
 from core.skydive.planner import SkydivePlanner
@@ -227,10 +227,7 @@ class NuvosOrchestrator:
         ok, msg = self.unified_runtime.ensure_freellmapi_running()
         jarvis_ok = self.unified_runtime.openjarvis_ready()
         if ok or jarvis_ok:
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="system",
                     title="Unified Stack Ready",
@@ -308,10 +305,7 @@ class NuvosOrchestrator:
                 total,
                 len(mcp_tools),
             )
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="system",
                     title="Windows-MCP Ready",
@@ -321,10 +315,7 @@ class NuvosOrchestrator:
             )
         except Exception as exc:
             logger.error("Failed to connect to Windows-MCP: %s", exc)
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="system",
                     title="Windows-MCP Offline",
@@ -343,9 +334,6 @@ class NuvosOrchestrator:
         }
         label = labels.get(provider, provider.title())
         self.events.emit_log(f"Switched LLM provider to {label}.")
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(
                 kind="system",
@@ -373,10 +361,7 @@ class NuvosOrchestrator:
             " (API key updated)" if clean_key else ""
         )
         if updates:
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="system",
                     title="Gemini Settings Updated",
@@ -412,9 +397,6 @@ class NuvosOrchestrator:
             if status.get("busy")
             else "Status set to available"
         )
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(
                 kind="system",
@@ -585,10 +567,7 @@ class NuvosOrchestrator:
         if cmd:
             spoken_hint = "ur" if self.stt.last_detected_language in {"ur", "hi"} else ""
             logger.info("Executing one-breath wake command: %r", cmd)
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="system",
                     title="Wake Word Detected",
@@ -598,9 +577,6 @@ class NuvosOrchestrator:
             )
             self.handle_user_text(cmd, speak_reply=True, spoken_language_hint=spoken_hint)
             return
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(
                 kind="system",
@@ -634,10 +610,7 @@ class NuvosOrchestrator:
             if not transcript:
                 if not self._cancel_event.is_set():
                     if self.stt.last_capture_issue == "muted":
-                        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+                        self.events.emit_activity(
                             ActivityEvent(
                                 kind="system",
                                 title="Microphone Muted",
@@ -647,10 +620,7 @@ class NuvosOrchestrator:
                             )
                         )
                     else:
-                        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+                        self.events.emit_activity(
                             ActivityEvent(
                                 kind="system",
                                 title="No speech detected",
@@ -786,10 +756,7 @@ class NuvosOrchestrator:
                     f"Action '{tool_name}' was cancelled because the user "
                     "did not confirm within the safety window."
                 )
-                if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+                self.events.emit_activity(
                     ActivityEvent(
                         kind="tool_done",
                         title=tool_name,
@@ -805,9 +772,6 @@ class NuvosOrchestrator:
             detail=f"Executing: {tool_name}",
             tool_name=tool_name,
         )
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(
                 kind="tool_start",
@@ -822,9 +786,6 @@ class NuvosOrchestrator:
         preview = output.replace("\r", " ").replace("\n", " ").strip()
         if len(preview) > 220:
             preview = preview[:217] + "..."
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(
                 kind="tool_done",
@@ -842,9 +803,6 @@ class NuvosOrchestrator:
         stream_speaker: SentenceStreamSpeaker | None = None,
         spoken_language_hint: str = "",
     ) -> str:
-        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
         self.events.emit_activity(
             ActivityEvent(kind="user", title="You", body=user_text, status="ok")
         )
@@ -873,10 +831,7 @@ class NuvosOrchestrator:
                 else:
                     final_text = " ".join(o.strip() for o in outputs if o and o.strip()) or "Done."
 
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="assistant",
                     title="Olirm",
@@ -942,10 +897,7 @@ class NuvosOrchestrator:
                     if self._cancel_event.is_set() or not chunk:
                         return
                     _buf.append(chunk)
-                    if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+                    self.events.emit_activity(
                         ActivityEvent(
                             kind="assistant",
                             title="Olirm",
@@ -994,7 +946,19 @@ class NuvosOrchestrator:
                     if self._cancel_event.is_set():
                         final_text = "Cancelled."
                         break
-                    output = await self._execute_single_tool(tc.name, tc.arguments)
+                    recent_user_text = " ".join(
+                        str(m.get("content") or "")
+                        for m in turn_messages[-6:]
+                        if m.get("role") == "user"
+                    )
+                    if requires_explicit_messaging_app(tc.name, recent_user_text):
+                        output = (
+                            "[BLOCKED_AMBIGUOUS_MESSAGING_APP] The user did not specify which messaging app to use. "
+                            "Do NOT assume WhatsApp and do NOT open or send through any messaging app. "
+                            "Ask ONE short question asking which app they want to use."
+                        )
+                    else:
+                        output = await self._execute_single_tool(tc.name, tc.arguments)
                     verified = verify_tool_result(tc.name, output)
                     if tc.name == "web_search" and verified.get("ok") and verified.get("verified"):
                         for src in verified.get("sources") or []:
@@ -1024,10 +988,7 @@ class NuvosOrchestrator:
                 stream_speaker.abort()
             err_msg = _format_friendly_error(exc)
             self.events.set_state(AgentState.ERROR, detail=err_msg[:80])
-            if turn_verified_sources or "http://" in final_text or "https://" in final_text:
-            final_text = attach_verified_source_links(final_text, turn_verified_sources)
-
-        self.events.emit_activity(
+            self.events.emit_activity(
                 ActivityEvent(
                     kind="assistant",
                     title="Olirm",
