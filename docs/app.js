@@ -6329,9 +6329,13 @@
         tilt = Math.max(-0.16, Math.min(0.16, ((e.clientX - (cachedWrapRect.left + cachedWrapRect.width / 2)) / 360) * 0.18));
       }, { passive: true });
 
+      let lastRenderedMascotKey = "";
       function renderFrame(now) {
         requestAnimationFrame(renderFrame);
-        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive)) return;
+        const mascotKey = `${activeTheme || "light"}|${selectedMode || ""}`;
+        const needsRedraw = mascotKey !== lastRenderedMascotKey;
+        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive && !needsRedraw)) return;
+        lastRenderedMascotKey = mascotKey;
         const dt = lastFrameTs ? Math.min(0.05, Math.max(0.008, ((now || performance.now()) - lastFrameTs) / 1000)) : 0.016;
         lastFrameTs = now || performance.now();
         elapsed += dt;
@@ -7302,15 +7306,19 @@
       }
 
       let lastAmbTs = 0;
+      let lastRenderedAmbientTheme = "";
       function renderAmbient(now) {
         requestAnimationFrame(renderAmbient);
-        if (document.hidden || isDrawerOpen()) return;
+        const ambThemeNow = activeTheme || "light";
+        const ambNeedsRedraw = ambThemeNow !== lastRenderedAmbientTheme;
+        if (document.hidden || (isDrawerOpen() && !ambNeedsRedraw)) return;
         const authOn = authShell && !authShell.classList.contains("hidden");
         if (authOn) {
           ctx.clearRect(0, 0, w, h);
           return;
         }
-        if (now && now - lastAmbTs < 32) return;
+        if (!ambNeedsRedraw && now && now - lastAmbTs < 32) return;
+        lastRenderedAmbientTheme = ambThemeNow;
         lastAmbTs = now || performance.now();
 
         t += 0.032;

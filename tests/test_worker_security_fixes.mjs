@@ -1661,7 +1661,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=51'), "voice-app.html must load ./app.js?v=51");
+  assert.ok(htmlSrc.includes('./app.js?v=52'), "voice-app.html must load ./app.js?v=52");
   assert.ok(htmlSrc.includes("#panelAccount:not(.hidden)"), "voice-app.html must make #panelAccount scrollable");
   assert.ok(htmlSrc.includes('id="admin2faRegenBtn"'), "voice-app.html must include #admin2faRegenBtn");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
@@ -1713,10 +1713,12 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
 
   assert.ok(appSrc.includes('/api/admin/2fa/recovery-codes/regenerate'), "app.js must wire recovery code regeneration endpoint");
+  assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
+  assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v55'), "sw.js must bump CACHE_NAME to olirm-shell-v55");
+  assert.ok(swSrc.includes('olirm-shell-v56'), "sw.js must bump CACHE_NAME to olirm-shell-v56");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=51'), "sw.js must precache ./app.js?v=51");
+  assert.ok(swSrc.includes('./app.js?v=52'), "sw.js must precache ./app.js?v=52");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 }
 
