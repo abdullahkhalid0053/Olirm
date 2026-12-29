@@ -5514,7 +5514,7 @@
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 4500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== epoch) return;
           if (res.status === 401) {
@@ -5546,7 +5546,7 @@
       hydrateInFlight = fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 4500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== expectedEpoch) return;
           if (res.status === 401) {
@@ -5577,7 +5577,7 @@
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 3500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== epoch || isAuthenticated || guestMode || !res.ok) return;
           const data = await res.json();
@@ -7676,11 +7676,21 @@
       try {
         const edgeBase = await ensureAuthEdgeBase();
         if (!edgeBase) return;
-        const resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
-          credentials: "include",
-          headers: buildApiHeaders(false),
-          cache: "no-store",
-        }, 5000);
+        let resp;
+        try {
+          resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 12000);
+        } catch (_) {
+          await new Promise((res) => setTimeout(res, 400));
+          resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 12000);
+        }
         if (resp.status === 401) { handleExpiredSession(); return; }
         if (!resp.ok) throw new Error("sessions " + resp.status);
         const data = await resp.json();
@@ -8092,11 +8102,21 @@
       try {
         const edgeBase = await ensureAuthEdgeBase();
         if (!edgeBase || !isAuthenticated) return;
-        const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
-          method: "GET",
-          credentials: "include",
-          headers: buildApiHeaders(false),
-        }, 6000);
+        let r;
+        try {
+          r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+          }, 12000);
+        } catch (_) {
+          await new Promise((res) => setTimeout(res, 400));
+          r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+          }, 12000);
+        }
         const data = await r.json().catch(() => ({}));
         if (!r.ok || !data.ok) {
           if (admin2faBadge) {
