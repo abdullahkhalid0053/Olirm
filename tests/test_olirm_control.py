@@ -809,6 +809,49 @@ class OlirmControlStage1Tests(unittest.TestCase):
                     self.assertIn(field, e)
                     self.assertGreaterEqual(int(e[field]), 0)
 
+    def test_22_save_as_enter_blocked_on_filename_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            save_dir, logs_dir = Path(td) / "s", Path(td) / "l"
+            save_dir.mkdir()
+            target = save_dir / "approved_dummy.txt"
+            save_dlg_obs = ScreenObservation(
+                hwnd=3003,
+                pid=4242,
+                app_key="notepad",
+                process_name="Notepad.exe",
+                window_class="#32770",
+                window_title="Save As",
+                window_context=WindowContextKind.NOTEPAD_SAVE_DIALOG,
+                window_rect=(0, 0, 600, 400),
+                focused_element=UIAElementInfo(id=0, name="File name:", control_type="Edit", automation_id="1001", class_name="Edit", rect=(10, 10, 300, 30)),
+                controls=[UIAElementInfo(id=1, name="Save", control_type="Button", rect=(400, 300, 480, 330))],
+            )
+
+            class _SaveMismatchBackend(FakeBackend):
+                def observe_uia(self, **kwargs):
+                    return save_dlg_obs
+
+                def read_focused_text(self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"):
+                    return (True, "SomeOtherDefaultName.txt", "ok")
+
+            b = _SaveMismatchBackend()
+            r = FakeGeminiRouter([
+                {"action": "press_shortcut", "params": {"keys": "enter", "save_path": str(target)}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            mgr = ControlSessionManager(backend=b, planner=ControlPlanner(r), config=ControlConfig(save_dir=save_dir, logs_dir=logs_dir, max_steps=4))
+            mgr.start("Save dummy note", blocking=False)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and mgr.snapshot().state != ControlState.WAITING_CONFIRMATION:
+                time.sleep(0.02)
+            mgr.resolve_confirmation(True)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and mgr.is_running:
+                time.sleep(0.02)
+            self.assertNotIn("enter", b.shortcuts, "Must never press Enter in Save As when File name box mismatches validated path")
+            err_codes = [e.get("error_code") for e in mgr.snapshot().log_entries if e.get("phase") == "execute"]
+            self.assertIn("save_path_unverified", err_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

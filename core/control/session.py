@@ -1127,6 +1127,19 @@ class ControlSessionManager:
             if fg_now.process_name.lower() not in self._active_allowed_procs() or fg_now.pid != self._locked_pid:
                 extra["error_code"] = "focus_lost"
                 return (False, "focus_lost", extra)
+            if sc == "enter" and obs.window_context == WindowContextKind.NOTEPAD_SAVE_DIALOG and decision.safe_save_path:
+                # Fail-closed: never press Enter in Save As unless File name Edit matches our validated save path.
+                ok_fn, actual_fn, _ = self.backend.read_focused_text(
+                    locked_pid=self._locked_pid,
+                    locked_hwnd=self._locked_hwnd,
+                    active_app_key=self._active_app_key,
+                )
+                norm_actual = normalize_line_endings(actual_fn).strip().strip('"').lower()
+                expected_full = str(Path(decision.safe_save_path)).strip().lower()
+                expected_name = Path(decision.safe_save_path).name.strip().lower()
+                if not ok_fn or norm_actual not in {expected_full, expected_name}:
+                    extra["error_code"] = "save_path_unverified"
+                    return (False, "Blocked Save Enter: File name box does not match validated workspace path.", extra)
             self._set_state(ControlState.ACTING, f"Step {step_no}: Shortcut {sc.upper()}")
             ok, err = self.backend.execute_shortcut(sc)
             if ok:
@@ -1135,6 +1148,18 @@ class ControlSessionManager:
                     save_name = Path(decision.safe_save_path).name
                     self._allowed_saved_basenames.add(save_name)
                     extra["save_target_relpath"] = save_name
+                if self._active_app_key == "notepad" and sc in {"ctrl+s", "ctrl+shift+s"}:
+                    # With the fast persistent UIA helper, wait briefly for Save As (#32770) to appear.
+                    dl = time.monotonic() + 2.0
+                    orig_hwnd = int(self._locked_hwnd or 0)
+                    while time.monotonic() < dl and not self._stop_event.is_set():
+                        fg_s = self.backend.get_foreground_info()
+                        if fg_s.hwnd and fg_s.pid == self._locked_pid and (
+                            fg_s.window_class == "#32770" or fg_s.hwnd != orig_hwnd
+                        ):
+                            time.sleep(0.15)
+                            break
+                        self._stop_event.wait(0.08)
             else:
                 extra["error_code"] = err
             return (ok, f"Pressed {sc.upper()}" if ok else f"Shortcut failed: {err}", extra)
