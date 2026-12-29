@@ -971,7 +971,7 @@ class LLMRouter:
         """Execute a tool/chat turn strictly on Gemini — never falls back to other providers."""
         if not (self.settings.gemini_api_key or "").strip():
             raise RuntimeError(
-                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+                "Olirm Control requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
             )
         return await self._chat_gemini(
             system_prompt=system_prompt,
@@ -992,7 +992,7 @@ class LLMRouter:
             return "Error: No image data provided to analyze."
         if not (self.settings.gemini_api_key or "").strip():
             raise RuntimeError(
-                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+                "Olirm Control requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
             )
         return await self._analyze_image_gemini(
             image_bytes=image_bytes,

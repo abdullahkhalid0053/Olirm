@@ -1,4 +1,4 @@
-"""Strict redacted JSONL action log for Skydive v1 (NO screen text, NO screenshots)."""
+"""Strict redacted JSONL action log for Olirm Control (NO screen text, NO screenshots)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 
 from core.openultron_bridge import looks_secret
 
-logger = logging.getLogger("nuvos.skydive.log")
+logger = logging.getLogger("nuvos.control.log")
 
 ALLOWED_LOG_KEYS: frozenset[str] = frozenset(
     {
@@ -99,7 +99,7 @@ def _sanitize_value(val: Any) -> Any:
     return _sanitize_value(str(val))
 
 
-class SkydiveActionLog:
+class ControlActionLog:
     """Append-only JSONL action log with strict allowlist & zero screen-content guarantees."""
 
     def __init__(
@@ -121,7 +121,7 @@ class SkydiveActionLog:
         entry: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "session_id": self.session_id,
-            "target_app": "notepad.exe",
+            "target_app": str(raw_fields.get("target_app") or "olirm_control")[:40],
         }
         for key, value in raw_fields.items():
             if key in FORBIDDEN_LOG_KEYS or key not in ALLOWED_LOG_KEYS:
@@ -142,7 +142,7 @@ class SkydiveActionLog:
                 with self.file_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
             except OSError as exc:
-                logger.warning("Skydive action log write failed (code=%s)", type(exc).__name__)
+                logger.warning("Olirm Control action log write failed (code=%s)", type(exc).__name__)
         return entry
 
     def entries(self) -> list[dict[str, Any]]:

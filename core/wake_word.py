@@ -170,21 +170,21 @@ def matches_wake_phrase(transcript: str, phrase: str = "olirm") -> bool:
 
 
 class HotkeyManager:
-    """Listens globally for Ctrl+Space (toggle listen), Esc (interrupt), and Ctrl+Shift+X (Skydive stop)."""
+    """Listens globally for Ctrl+Space (toggle listen), Esc (interrupt), and Ctrl+Shift+X (Olirm Control stop)."""
 
     def __init__(
         self,
         on_toggle_listen: Callable[[], None],
         on_interrupt: Callable[[], None],
-        on_skydive_stop: Callable[[], None] | None = None,
+        on_control_stop: Callable[[], None] | None = None,
     ) -> None:
         self._on_toggle_listen = on_toggle_listen
         self._on_interrupt = on_interrupt
-        self._on_skydive_stop = on_skydive_stop
+        self._on_control_stop = on_control_stop
         self._listener: keyboard.Listener | None = None
         self._pressed: set[Any] = set()
         self._last_toggle_ts = 0.0
-        self._last_skydive_stop_ts = 0.0
+        self._last_control_stop_ts = 0.0
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -196,7 +196,7 @@ class HotkeyManager:
         )
         self._listener.daemon = True
         self._listener.start()
-        logger.info("Global hotkeys active: Ctrl+Space (listen), Esc (interrupt), Ctrl+Shift+X (Skydive stop).")
+        logger.info("Global hotkeys active: Ctrl+Space (listen), Esc (interrupt), Ctrl+Shift+X (Olirm Control stop).")
 
     def stop(self) -> None:
         if self._listener is not None:
@@ -237,17 +237,17 @@ class HotkeyManager:
                 return
 
             if (
-                self._on_skydive_stop is not None
+                self._on_control_stop is not None
                 and self._is_ctrl_pressed()
                 and self._is_shift_pressed()
                 and self._is_x_key(key)
             ):
                 now = time.monotonic()
-                if now - self._last_skydive_stop_ts > 0.25:
-                    self._last_skydive_stop_ts = now
+                if now - self._last_control_stop_ts > 0.25:
+                    self._last_control_stop_ts = now
                     threading.Thread(
-                        target=self._on_skydive_stop,
-                        name="olirm-skydive-stop-hotkey",
+                        target=self._on_control_stop,
+                        name="olirm-control-stop-hotkey",
                         daemon=True,
                     ).start()
                 return

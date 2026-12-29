@@ -25,10 +25,10 @@ from core.mobile_controller import MobileController
 from core.openjarvis_bridge import OpenJarvisBridge
 from core.safety import SafetyGate, SafetyTier, is_affirmative_reply
 from core.scheduler import ReminderScheduler
-from core.skydive.models import SkydiveConfig
-from core.skydive.planner import SkydivePlanner
-from core.skydive.session import SkydiveSessionManager
-from core.skydive.uia_backend import WindowsNotepadBackend
+from core.control.models import ControlConfig
+from core.control.planner import ControlPlanner
+from core.control.session import ControlSessionManager
+from core.control.uia_backend import WindowsControlBackend
 from core.stt import LocalSTT
 from core.tts import NeuralTTS, SentenceStreamSpeaker
 from core.unified_runtime import UnifiedRuntime
@@ -116,17 +116,18 @@ class NuvosOrchestrator:
         self.macros = MacroEngine(settings.macros_file)
         self.openjarvis = OpenJarvisBridge(settings)
         self.earthglide = EarthGlideBridge(settings)
-        self.skydive = SkydiveSessionManager(
-            backend=WindowsNotepadBackend(),
-            planner=SkydivePlanner(self.router),
-            config=SkydiveConfig(
-                stop_hotkey=settings.skydive_stop_hotkey,
-                max_steps=settings.skydive_max_steps,
-                timeout_seconds=settings.skydive_timeout_seconds,
-                save_dir=settings.skydive_save_dir,
-                logs_dir=settings.logs_dir / "skydive",
+        self.control = ControlSessionManager(
+            backend=WindowsControlBackend(),
+            planner=ControlPlanner(self.router),
+            config=ControlConfig(
+                stop_hotkey=settings.control_stop_hotkey,
+                max_steps=settings.control_max_steps,
+                timeout_seconds=settings.control_timeout_seconds,
+                save_dir=settings.control_save_dir,
+                logs_dir=settings.logs_dir / "olirm_control",
+                allowed_apps=settings.control_allowed_apps,
             ),
-            on_confirm_voice=self._skydive_voice_confirm,
+            on_confirm_voice=self._control_voice_confirm,
         )
         self.mobile_controller = MobileController(settings, self.memory)
         self.phone_bridge = PhoneBridgeManager(
@@ -434,39 +435,39 @@ class NuvosOrchestrator:
         }
 
     def stop_all(self) -> None:
-        """Immediately halt TTS playback, active recording, Skydive, and any running tool loop."""
+        """Immediately halt TTS playback, active recording, Olirm Control, and any running tool loop."""
         self._cancel_event.set()
         self.earthglide.stop()
-        self.skydive.stop(reason="stop_all")
+        self.control.stop(reason="stop_all")
         self.safety.resolve_ui_confirmation(False)
         self.stt.stop_recording()
         self.tts.stop()
         self.events.set_state(AgentState.IDLE, detail="Olirm • Idle")
 
-    def start_skydive_task(self, goal: str) -> bool:
-        """Start a new Skydive v1 task strictly inside a new blank Notepad tab."""
-        return self.skydive.start(goal)
+    def start_control_task(self, goal: str) -> bool:
+        """Start a new Olirm Control task (Stage 1 allowlisted apps: Notepad, Calculator, Paint)."""
+        return self.control.start(goal)
 
-    def redirect_skydive(self, instruction: str) -> bool:
-        """Interrupt active Skydive step and apply a trusted live redirect."""
-        return self.skydive.redirect(instruction)
+    def redirect_control(self, instruction: str) -> bool:
+        """Interrupt active Olirm Control step and apply a trusted live redirect."""
+        return self.control.redirect(instruction)
 
-    def stop_skydive(self, reason: str = "global_hotkey") -> None:
-        """Immediately halt any active Skydive session."""
-        self.skydive.stop(reason=reason)
+    def stop_control(self, reason: str = "global_hotkey") -> None:
+        """Immediately halt any active Olirm Control session."""
+        self.control.stop(reason=reason)
         self.tts.stop()
         self.stt.stop_recording()
 
-    def toggle_skydive_pause(self) -> None:
-        if self.skydive.is_paused:
-            self.skydive.resume()
+    def toggle_control_pause(self) -> None:
+        if self.control.is_paused:
+            self.control.resume()
         else:
-            self.skydive.pause()
+            self.control.pause()
 
-    def resolve_skydive_confirmation(self, approved: bool) -> None:
-        self.skydive.resolve_confirmation(approved)
+    def resolve_control_confirmation(self, approved: bool) -> None:
+        self.control.resolve_confirmation(approved)
 
-    def _skydive_voice_confirm(self, reason: str, cancel_event: threading.Event) -> bool | None:
+    def _control_voice_confirm(self, reason: str, cancel_event: threading.Event) -> bool | None:
         """Speak confirmation prompt briefly and listen for Yes/No voice reply."""
         try:
             self.tts.speak_blocking(f"Confirmation required. {reason}", cancel_event=cancel_event)
@@ -484,13 +485,13 @@ class NuvosOrchestrator:
         except Exception:
             return None
 
-    def start_skydive_voice_input(self) -> None:
-        """Capture a voice task (when idle) or a live voice redirect (when Skydive is running)."""
+    def start_control_voice_input(self) -> None:
+        """Capture a voice task (when idle) or a live voice redirect (when Olirm Control is running)."""
         if self.stt.is_recording:
             self.stt.stop_recording()
             return
-        if self.skydive.is_running:
-            self.skydive.pause()
+        if self.control.is_running:
+            self.control.pause()
 
         def _capture() -> None:
             self.wake_word.wait_mic_released(timeout=0.35)
@@ -501,15 +502,15 @@ class NuvosOrchestrator:
             )
             clean = (transcript or "").strip()
             if not clean:
-                if self.skydive.is_running and self.skydive.is_paused:
-                    self.skydive.resume()
+                if self.control.is_running and self.control.is_paused:
+                    self.control.resume()
                 return
-            if self.skydive.is_running:
-                self.skydive.redirect(clean)
+            if self.control.is_running:
+                self.control.redirect(clean)
             else:
-                self.skydive.start(clean)
+                self.control.start(clean)
 
-        threading.Thread(target=_capture, name="olirm-skydive-voice", daemon=True).start()
+        threading.Thread(target=_capture, name="olirm-control-voice", daemon=True).start()
 
     def toggle_listening(self) -> None:
         """Push-to-talk toggle bound to Ctrl+Space or HUD mic button."""
@@ -517,8 +518,8 @@ class NuvosOrchestrator:
             logger.info("Push-to-talk stopped recording; transcribing...")
             self.stt.stop_recording()
             return
-        if self.skydive.is_running:
-            self.start_skydive_voice_input()
+        if self.control.is_running:
+            self.start_control_voice_input()
             return
         if self.tts.is_speaking:
             self.tts.stop()

@@ -453,7 +453,7 @@ class NuvosCommandCenter(QWidget):
         get_dashboard_info: Callable[[], dict[str, Any]],
         on_hide_to_tray: Callable[[], None] | None = None,
         on_update_gemini_config: Callable[[str, str], str] | None = None,
-        on_open_skydive: Callable[[], None] | None = None,
+        on_open_control: Callable[[], None] | None = None,
         owner_name: str = "Abdullah",
         initial_provider: str = "gemini",
         wake_enabled: bool = True,
@@ -471,7 +471,7 @@ class NuvosCommandCenter(QWidget):
         self._get_dashboard_info = get_dashboard_info
         self._on_hide_to_tray = on_hide_to_tray
         self._on_update_gemini_config = on_update_gemini_config
-        self._on_open_skydive = on_open_skydive
+        self._on_open_control = on_open_control
         self._owner_name = owner_name or "Abdullah"
         self._provider = initial_provider
         self._wake_enabled = wake_enabled
@@ -721,12 +721,12 @@ class NuvosCommandCenter(QWidget):
             )
             sb.addWidget(mbtn)
 
-        if self._on_open_skydive is not None:
-            sky_btn = QPushButton("▸  Skydive Mode (Notepad)")
-            sky_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            sky_btn.setToolTip("Launch Notepad-scoped Skydive v1 overlay (Stop: Ctrl+Shift+X)")
-            sky_btn.clicked.connect(self._on_open_skydive)
-            sky_btn.setStyleSheet(
+        if self._on_open_control is not None:
+            ctrl_btn = QPushButton("▸  Olirm Control")
+            ctrl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ctrl_btn.setToolTip("Launch Olirm Control overlay (Notepad, Calculator, Paint · Stop: Ctrl+Shift+X)")
+            ctrl_btn.clicked.connect(self._on_open_control)
+            ctrl_btn.setStyleSheet(
                 """
                 QPushButton {
                     text-align: left;
@@ -744,7 +744,7 @@ class NuvosCommandCenter(QWidget):
                 }
                 """
             )
-            sb.addWidget(sky_btn)
+            sb.addWidget(ctrl_btn)
 
         sb.addStretch(1)
 

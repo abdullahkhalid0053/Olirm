@@ -1,4 +1,4 @@
-"""EarthGlide (Skydive-style) Windows computer-use bridge for NUVOS.
+"""EarthGlide (desktop-control) Windows computer-use bridge for NUVOS.
 
 Owner-only desktop control engine supporting:
 1. Native Rust binary discovery (`earthglide-cli.exe` / `EarthGlide.exe`) if built.
@@ -184,7 +184,7 @@ class EarthGlideObservation:
 
 
 class EarthGlideBridge:
-    """Owner-only EarthGlide / Skydive desktop automation bridge."""
+    """Owner-only EarthGlide desktop automation bridge."""
 
     REPO_URL = "https://github.com/shandilyaswagat/EarthGlide"
 
