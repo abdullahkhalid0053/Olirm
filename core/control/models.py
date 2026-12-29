@@ -185,6 +185,7 @@ class ScreenObservation:
     pid: int = 0
     app_key: str = ""
     process_name: str = ""
+    process_exe_path: str = ""
     window_class: str = ""
     window_title: str = ""
     active_tab_title: str = ""

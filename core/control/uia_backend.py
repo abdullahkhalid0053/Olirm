@@ -33,6 +33,7 @@ from core.control.policy import (
     classify_window_context,
     is_allowed_tab_label,
     is_blocked_app_or_window,
+    is_trusted_app_exe_path,
     normalize_app_key,
     normalize_shortcut,
 )
@@ -46,6 +47,7 @@ class ForegroundInfo:
     pid: int
     process_name: str
     window_class: str
+    exe_path: str = ""
 
 
 def normalize_line_endings(text: str) -> str:
@@ -80,6 +82,28 @@ class ControlBackend(Protocol):
     def verify_before_type(
         self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"
     ) -> tuple[bool, str, UIAElementInfo | None]: ...
+
+    def focus_save_filename_edit(
+        self,
+        *,
+        locked_pid: int,
+        locked_hwnd: int,
+    ) -> tuple[bool, str, str]:
+        """Focus Save As (#32770) File name Edit (aid=1001) after PID and non-password verification."""
+        if sys.platform != "win32":
+            return (False, "", "windows_only")
+        data = self._uia_worker.request(
+            {
+                "op": "focus_save_filename_edit",
+                "locked_pid": int(locked_pid),
+                "locked_hwnd": int(locked_hwnd),
+                "allowed_procs": _proc_list_env("notepad"),
+            },
+            timeout=10.0,
+        )
+        if not isinstance(data, dict) or not data.get("ok"):
+            return (False, "", str((data or {}).get("error") or "focus_filename_failed"))
+        return (True, str(data.get("text") or ""), "ok")
 
     def read_focused_text(
         self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"
@@ -160,6 +184,23 @@ public class OlirmUiaNative {
     [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int flags, StringBuilder sb, ref int size);
+    public static string GetExePath(uint pid) {
+        if (pid == 0) return "";
+        IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return "";
+        try {
+            var sb = new StringBuilder(1024);
+            int sz = sb.Capacity;
+            if (QueryFullProcessImageNameW(h, 0, sb, ref sz) && sz > 0) return sb.ToString(0, sz);
+            return "";
+        } finally {
+            CloseHandle(h);
+        }
+    }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
@@ -211,6 +252,8 @@ function Get-FgChecked($req) {
         $p = Get-Process -Id $winPid -ErrorAction SilentlyContinue
         if ($p) { $procName = [string]$p.ProcessName }
     } catch {}
+    $exePath = ''
+    try { $exePath = [OlirmUiaNative]::GetExePath($winPid) } catch {}
     $clsSb = New-Object System.Text.StringBuilder 256
     [void][OlirmUiaNative]::GetClassNameW($hwnd, $clsSb, 256)
     $winClass = $clsSb.ToString()
@@ -221,20 +264,20 @@ function Get-FgChecked($req) {
     if ($allowedProcs -notcontains $procBase) {
         return @{
             ok = $false; hwnd = [int64]$hwnd; pid = [int]$winPid
-            process_name = $procName; window_class = $winClass; window_rect = $winRect
+            process_name = $procName; exe_path = $exePath; window_class = $winClass; window_rect = $winRect
             error = 'foreign_process'
         }
     }
     if (($lockedPid -gt 0) -and ([int]$winPid -ne $lockedPid)) {
         return @{
             ok = $false; hwnd = [int64]$hwnd; pid = [int]$winPid
-            process_name = $procName; window_class = $winClass; window_rect = $winRect
+            process_name = $procName; exe_path = $exePath; window_class = $winClass; window_rect = $winRect
             error = 'pid_mismatch'
         }
     }
     return @{
         ok = $true; hwnd = $hwnd; pid = [int]$winPid; locked_pid = $lockedPid
-        process_name = $procName; window_class = $winClass; window_rect = $winRect
+        process_name = $procName; exe_path = $exePath; window_class = $winClass; window_rect = $winRect
     }
 }
 
@@ -278,6 +321,7 @@ while ($true) {
     $procName = $fg.process_name
     $winClass = $fg.window_class
     $winRect = $fg.window_rect
+    $exePath = [string]$fg.exe_path
 
     if ($op -eq 'observe' -or $op -eq 'verify_type') {
         $focusedEl = $null
@@ -288,7 +332,7 @@ while ($true) {
         if ($op -eq 'verify_type') {
             Write-Reply ([PSCustomObject]@{
                 ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
-                process_name = $procName; window_class = $winClass
+                process_name = $procName; exe_path = $exePath; window_class = $winClass
                 focused_element = $focusedEl
             })
             continue
@@ -403,11 +447,74 @@ while ($true) {
         }
         Write-Reply ([PSCustomObject]@{
             ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
-            process_name = $procName; window_class = $winClass; window_title = $winTitle
+            process_name = $procName; exe_path = $exePath; window_class = $winClass; window_title = $winTitle
             active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
             focused_element = $focusedEl; controls = $controls
             document_text_preview = $docPreview; document_is_blank = $docIsBlank; tab_blocked = $false
         })
+        continue
+    }
+
+    if ($op -eq 'focus_save_filename_edit') {
+        if ($winClass -ne '#32770') {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'not_save_dialog' })
+            continue
+        }
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'no_root' }); continue }
+        $editCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Edit
+        )
+        $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+        $targetEdit = $null
+        foreach ($ed in $edits) {
+            try {
+                if ([string]$ed.Current.AutomationId -eq '1001') { $targetEdit = $ed; break }
+            } catch {}
+        }
+        if ($targetEdit -eq $null) {
+            foreach ($ed in $edits) {
+                try {
+                    if (([string]$ed.Current.Name -match '(?i)file\s*name') -and ([string]$ed.Current.ClassName -eq 'Edit')) {
+                        $targetEdit = $ed; break
+                    }
+                } catch {}
+            }
+        }
+        if ($targetEdit -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'filename_edit_not_found' }); continue }
+        if ([bool]$targetEdit.Current.IsPassword) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' }); continue }
+        $edHwndVal = [int64]$targetEdit.Current.NativeWindowHandle
+        if ($edHwndVal -gt 0) {
+            $edHwnd = [IntPtr]$edHwndVal
+            [uint32]$edPid = 0
+            [void][OlirmUiaNative]::GetWindowThreadProcessId($edHwnd, [ref]$edPid)
+            if (($lockedPid -gt 0) -and ([int]$edPid -ne $lockedPid)) {
+                Write-Reply ([PSCustomObject]@{ ok = $false; error = 'pid_mismatch' })
+                continue
+            }
+            $edStyle = [OlirmUiaNative]::GetWindowLongW($edHwnd, -16)
+            if (($edStyle -band 0x0020) -ne 0) {
+                Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' })
+                continue
+            }
+        }
+        try { $targetEdit.SetFocus() } catch {}
+        $curTxt = ''
+        $vp = $null
+        if ($targetEdit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            $curTxt = [string]$vp.Current.Value
+        } elseif ($edHwndVal -gt 0) {
+            $edHwnd = [IntPtr]$edHwndVal
+            $len = [int][OlirmUiaNative]::SendMessageW($edHwnd, 0x000E, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ($len -ge 0 -and $len -le 4096) {
+                $cap = $len + 1
+                $sb = New-Object System.Text.StringBuilder $cap
+                [void][OlirmUiaNative]::SendMessageW($edHwnd, 0x000D, [IntPtr]$cap, $sb)
+                $curTxt = $sb.ToString()
+            }
+        }
+        Write-Reply ([PSCustomObject]@{ ok = $true; text = $curTxt; focused_element = (Convert-El $targetEdit 0) })
         continue
     }
 
@@ -496,6 +603,24 @@ while ($true) {
         }
         $vp = $null
         if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            # Safe Win32 fallback strictly for non-password Edit controls inside Save As (#32770) owned by locked_pid.
+            $teClass = ''; $teHwndVal = 0
+            try { $teClass = [string]$targetEl.Current.ClassName; $teHwndVal = [int64]$targetEl.Current.NativeWindowHandle } catch {}
+            if ((-not $appendMode) -and ($winClass -eq '#32770') -and ($teClass -eq 'Edit') -and ($teHwndVal -gt 0)) {
+                $teHwnd = [IntPtr]$teHwndVal
+                [uint32]$tePid = 0
+                [void][OlirmUiaNative]::GetWindowThreadProcessId($teHwnd, [ref]$tePid)
+                if (($lockedPid -eq 0) -or ([int]$tePid -eq $lockedPid)) {
+                    $style = [OlirmUiaNative]::GetWindowLongW($teHwnd, -16)
+                    if (($style -band 0x0020) -ne 0) {
+                        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' })
+                        continue
+                    }
+                    [void][OlirmUiaNative]::SendMessageW($teHwnd, 0x000C, [IntPtr]::Zero, $newText)
+                    Write-Reply ([PSCustomObject]@{ ok = $true; chars = $newText.Length; method = 'win32_wm_settext' })
+                    continue
+                }
+            }
             Write-Reply ([PSCustomObject]@{ ok = $false; error = 'value_pattern_unavailable' })
             continue
         }
@@ -541,12 +666,24 @@ while ($true) {
         if ($el -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'control_not_found' }); continue }
         if ([bool]$el.Current.IsPassword) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' }); continue }
         $inv = $null
-        if (-not $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
-            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'invoke_pattern_unavailable' })
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
+            $inv.Invoke()
+            Write-Reply ([PSCustomObject]@{ ok = $true; method = 'uia_invoke' })
             continue
         }
-        $inv.Invoke()
-        Write-Reply ([PSCustomObject]@{ ok = $true; method = 'uia_invoke' })
+        $tog = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tog)) {
+            $tog.Toggle()
+            Write-Reply ([PSCustomObject]@{ ok = $true; method = 'uia_toggle' })
+            continue
+        }
+        $sel = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+            $sel.Select()
+            Write-Reply ([PSCustomObject]@{ ok = $true; method = 'uia_select' })
+            continue
+        }
+        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'invoke_pattern_unavailable' })
         continue
     }
 
@@ -1353,8 +1490,36 @@ def _parse_uia_el(raw: Any) -> UIAElementInfo | None:
     )
 
 
+def _get_process_exe_path(pid: int) -> str:
+    """Resolve a process's real executable path via QueryFullProcessImageNameW (with psutil fallback)."""
+    if sys.platform != "win32" or not pid:
+        return ""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        hproc = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if hproc:
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                sz = wintypes.DWORD(1024)
+                if kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(hproc), 0, buf, ctypes.byref(sz)) and sz.value > 0:
+                    return str(buf.value)
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(hproc))
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        return str(psutil.Process(int(pid)).exe() or "")
+    except Exception:
+        return ""
+
+
 class WindowsControlBackend:
     """Real Windows UI Automation + ctypes + pynput backend scoped to allowlisted apps."""
+
+    verify_saved_file_on_disk: bool = True
 
     def __init__(self) -> None:
         self.last_locked_tab_rid: str = ""
@@ -1366,17 +1531,18 @@ class WindowsControlBackend:
 
     def get_foreground_info(self) -> ForegroundInfo:
         if sys.platform != "win32":
-            return ForegroundInfo(hwnd=0, pid=0, process_name="", window_class="")
+            return ForegroundInfo(hwnd=0, pid=0, process_name="", window_class="", exe_path="")
         user32 = ctypes.windll.user32
         hwnd = int(user32.GetForegroundWindow() or 0)
         if not hwnd:
-            return ForegroundInfo(hwnd=0, pid=0, process_name="", window_class="")
+            return ForegroundInfo(hwnd=0, pid=0, process_name="", window_class="", exe_path="")
         pid_val = ctypes.c_ulong(0)
         user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid_val))
         pid = int(pid_val.value or 0)
         cls_buf = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(ctypes.c_void_p(hwnd), cls_buf, 256)
         proc_name = ""
+        exe_path = ""
         if pid:
             try:
                 import psutil
@@ -1384,7 +1550,14 @@ class WindowsControlBackend:
                 proc_name = str(psutil.Process(pid).name() or "")
             except Exception:
                 proc_name = ""
-        return ForegroundInfo(hwnd=hwnd, pid=pid, process_name=proc_name, window_class=cls_buf.value)
+            exe_path = _get_process_exe_path(pid)
+        return ForegroundInfo(
+            hwnd=hwnd,
+            pid=pid,
+            process_name=proc_name,
+            window_class=cls_buf.value,
+            exe_path=exe_path,
+        )
 
     @staticmethod
     def _window_title(hwnd: int) -> str:
@@ -1423,12 +1596,15 @@ class WindowsControlBackend:
                 proc = str(psutil.Process(pid).name() or "").lower()
             except Exception:
                 return True
+            exe_path = _get_process_exe_path(pid)
             title = self._window_title(int(hwnd))
-            if is_blocked_app_or_window(process_name=proc, window_title=title):
+            if is_blocked_app_or_window(process_name=proc, window_title=title, resolved_path=exe_path):
                 return True
             for key in norm_allowed:
                 spec = ALLOWED_APP_SPECS.get(key)
                 if not spec or proc not in spec.process_names:
+                    continue
+                if not is_trusted_app_exe_path(key, exe_path):
                     continue
                 if spec.title_keywords and not any(kw in title.lower() for kw in spec.title_keywords):
                     continue
@@ -1506,10 +1682,29 @@ class WindowsControlBackend:
             fg = self.get_foreground_info()
             proc_low = fg.process_name.lower()
             title = self._window_title(fg.hwnd)
-            if proc_low in spec.process_names and fg.hwnd and fg.pid:
+            if (
+                proc_low in spec.process_names
+                and fg.hwnd
+                and fg.pid
+                and is_trusted_app_exe_path(key, fg.exe_path, extra_app_specs)
+            ):
                 if not spec.title_keywords or any(kw in title.lower() for kw in spec.title_keywords):
-                    self.last_locked_tab_rid = ""
-                    return (True, fg.hwnd, fg.pid, spec.display_name, "")
+                    try:
+                        ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(fg.hwnd))
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+                    fg_settled = self.get_foreground_info()
+                    title_settled = self._window_title(fg_settled.hwnd)
+                    if (
+                        fg_settled.hwnd
+                        and fg_settled.pid
+                        and fg_settled.process_name.lower() in spec.process_names
+                        and is_trusted_app_exe_path(key, fg_settled.exe_path, extra_app_specs)
+                        and (not spec.title_keywords or any(kw in title_settled.lower() for kw in spec.title_keywords))
+                    ):
+                        self.last_locked_tab_rid = ""
+                        return (True, fg_settled.hwnd, fg_settled.pid, spec.display_name, "")
             time.sleep(0.15)
         return (False, 0, 0, "", f"{spec.display_name} did not come to the foreground.")
 
@@ -1527,10 +1722,19 @@ class WindowsControlBackend:
         fg = ForegroundInfo(0, 0, "", "")
         while time.monotonic() < deadline:
             fg = self.get_foreground_info()
-            if fg.process_name.lower() in {"notepad", "notepad.exe"} and fg.hwnd and fg.pid:
+            if (
+                fg.process_name.lower() in {"notepad", "notepad.exe"}
+                and fg.hwnd
+                and fg.pid
+                and is_trusted_app_exe_path("notepad", fg.exe_path)
+            ):
                 break
             time.sleep(0.15)
-        if fg.process_name.lower() not in {"notepad", "notepad.exe"} or not fg.hwnd:
+        if (
+            fg.process_name.lower() not in {"notepad", "notepad.exe"}
+            or not fg.hwnd
+            or not is_trusted_app_exe_path("notepad", fg.exe_path)
+        ):
             return (False, 0, 0, "", "Notepad did not come to the foreground.")
 
         try:
@@ -1633,6 +1837,7 @@ class WindowsControlBackend:
         obs.hwnd = int(data.get("hwnd") or 0)
         obs.pid = int(data.get("pid") or 0)
         obs.process_name = str(data.get("process_name") or "")
+        obs.process_exe_path = str(data.get("exe_path") or "") or (_get_process_exe_path(obs.pid) if obs.pid else "")
         obs.window_class = str(data.get("window_class") or "")
         obs.window_title = str(data.get("window_title") or "")
         obs.active_tab_title = str(data.get("active_tab_title") or "")
@@ -1670,6 +1875,7 @@ class WindowsControlBackend:
             active_app_key=app_key,
             allowed_apps=allowed_apps,
             extra_app_specs=extra_app_specs,
+            require_exe_path=(sys.platform == "win32"),
         )
         return obs
 
@@ -1697,6 +1903,28 @@ class WindowsControlBackend:
         if fe.is_password:
             return (False, "password_field", fe)
         return (True, "ok", fe)
+
+    def focus_save_filename_edit(
+        self,
+        *,
+        locked_pid: int,
+        locked_hwnd: int,
+    ) -> tuple[bool, str, str]:
+        """Focus Save As (#32770) File name Edit (aid=1001) after PID and non-password verification."""
+        if sys.platform != "win32":
+            return (False, "", "windows_only")
+        data = self._uia_worker.request(
+            {
+                "op": "focus_save_filename_edit",
+                "locked_pid": int(locked_pid),
+                "locked_hwnd": int(locked_hwnd),
+                "allowed_procs": _proc_list_env("notepad"),
+            },
+            timeout=10.0,
+        )
+        if not isinstance(data, dict) or not data.get("ok"):
+            return (False, "", str((data or {}).get("error") or "focus_filename_failed"))
+        return (True, str(data.get("text") or ""), "ok")
 
     def read_focused_text(
         self,
@@ -1732,7 +1960,11 @@ class WindowsControlBackend:
         if sys.platform != "win32":
             return None
         fg = self.get_foreground_info()
-        if fg.process_name.lower() not in _allowed_procs_for_app(active_app_key) or fg.pid != locked_pid:
+        if (
+            fg.process_name.lower() not in _allowed_procs_for_app(active_app_key)
+            or fg.pid != locked_pid
+            or not is_trusted_app_exe_path(active_app_key, fg.exe_path)
+        ):
             return None
         left, top, right, bottom = window_rect
         w = max(1, right - left)
@@ -1867,7 +2099,11 @@ class WindowsControlBackend:
             if stop_event.is_set():
                 return (False, typed, "stopped")
             fg = self.get_foreground_info()
-            if fg.process_name.lower() not in allowed_procs or fg.pid != locked_pid:
+            if (
+                fg.process_name.lower() not in allowed_procs
+                or fg.pid != locked_pid
+                or not is_trusted_app_exe_path(active_app_key, fg.exe_path)
+            ):
                 return (False, typed, "focus_lost")
             if ch == "\n":
                 evs = [
@@ -1907,7 +2143,11 @@ class WindowsControlBackend:
             return (False, 0, "windows_only")
 
         fg = self.get_foreground_info()
-        if fg.process_name.lower() not in _allowed_procs_for_app(active_app_key, extra_app_specs) or fg.pid != locked_pid:
+        if (
+            fg.process_name.lower() not in _allowed_procs_for_app(active_app_key, extra_app_specs)
+            or fg.pid != locked_pid
+            or not is_trusted_app_exe_path(active_app_key, fg.exe_path, extra_app_specs)
+        ):
             return (False, 0, "focus_lost")
 
         norm = normalize_line_endings(text)

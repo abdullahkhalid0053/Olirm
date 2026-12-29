@@ -269,14 +269,18 @@ class FakeGeminiRouter:
         self.fallback_called = True
         raise AssertionError("Olirm Control MUST NOT call router.analyze_image()!")
 
-    async def chat_turn_gemini_only(self, system_prompt, messages, tools, on_text_chunk=None):
+    async def chat_turn_gemini_only(self, system_prompt, messages, tools, on_text_chunk=None, response_mime_type=None):
         self.calls.append(("uia", messages[0]["content"]))
+        self.mime_types = getattr(self, "mime_types", [])
+        self.mime_types.append(response_mime_type)
         nxt = self.replies.pop(0) if self.replies else {"action": "finish", "params": {"summary": "done"}}
         txt = nxt if isinstance(nxt, str) else json.dumps(nxt)
         return LLMResponse(text=txt)
 
-    async def analyze_image_gemini_only(self, image_bytes, prompt, mime_type="image/png", system_prompt=""):
+    async def analyze_image_gemini_only(self, image_bytes, prompt, mime_type="image/png", system_prompt="", response_mime_type=None):
         self.calls.append(("screenshot_fallback", prompt))
+        self.mime_types = getattr(self, "mime_types", [])
+        self.mime_types.append(response_mime_type)
         nxt = self.replies.pop(0) if self.replies else {"action": "finish", "params": {"summary": "done"}}
         return nxt if isinstance(nxt, str) else json.dumps(nxt)
 
@@ -851,6 +855,230 @@ class OlirmControlStage1Tests(unittest.TestCase):
             self.assertNotIn("enter", b.shortcuts, "Must never press Enter in Save As when File name box mismatches validated path")
             err_codes = [e.get("error_code") for e in mgr.snapshot().log_entries if e.get("phase") == "execute"]
             self.assertIn("save_path_unverified", err_codes)
+
+    def test_23_planner_requests_json_mime_and_handles_bad_replies(self) -> None:
+        # 1) Retry succeeds when first reply is malformed JSON, and always requests application/json
+        router_recover = FakeGeminiRouter([
+            "Sorry, here is what I think: {not valid json",
+            '{"action": "finish", "params": {"summary": "recovered"}}',
+        ])
+        planner_recover = ControlPlanner(router_recover)
+        prop, _disc, _warns = asyncio.run(
+            planner_recover.plan_next_step(
+                user_goal="Test recover",
+                user_redirects=[],
+                obs=_notepad_obs(),
+                save_dir_name="ws",
+                step_no=1,
+                max_steps=5,
+            )
+        )
+        self.assertEqual(prop.action, "finish")
+        self.assertEqual(router_recover.mime_types, ["application/json", "application/json"])
+        self.assertIn("FORMAT_CORRECTION", router_recover.calls[1][1])
+
+        # 2) Two malformed replies stop cleanly via cannot_do (never crashes session with JSONDecodeError)
+        with tempfile.TemporaryDirectory() as td:
+            router_bad = FakeGeminiRouter([
+                "not json at all",
+                '{"params": {}}',  # missing non-empty string "action"
+            ])
+            mgr = ControlSessionManager(
+                backend=FakeBackend(),
+                planner=ControlPlanner(router_bad),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=4),
+            )
+            mgr.start("Do something", blocking=True)
+            self.assertEqual(mgr.snapshot().state, ControlState.STOPPED)
+            self.assertEqual(mgr.snapshot().stop_reason, "cannot_do")
+            self.assertEqual(router_bad.mime_types, ["application/json", "application/json"])
+
+    def test_24_process_verification_rejects_spoofed_exe_paths(self) -> None:
+        from core.control.models import AllowedAppSpec
+        from core.control.policy import is_trusted_app_exe_path
+
+        # Genuine Windows system / WindowsApps paths allowed
+        self.assertTrue(is_trusted_app_exe_path("notepad", r"C:\Windows\System32\notepad.exe"))
+        self.assertTrue(
+            is_trusted_app_exe_path(
+                "notepad",
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe",
+            )
+        )
+        self.assertTrue(is_trusted_app_exe_path("calculator", r"C:\Windows\System32\ApplicationFrameHost.exe"))
+        self.assertTrue(
+            is_trusted_app_exe_path(
+                "paint",
+                r"C:\Program Files\WindowsApps\Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe\PaintApp\mspaint.exe",
+            )
+        )
+
+        # Spoofed executables with trusted filenames MUST be rejected
+        spoofs = [
+            ("notepad", r"C:\Users\Admin\Downloads\notepad.exe"),
+            ("paint", r"C:\Temp\mspaint.exe"),
+            ("calculator", r"C:\Temp\ApplicationFrameHost.exe"),
+            ("notepad", r"\\server\share\notepad.exe"),
+            ("notepad", r"C:\Windows\System32\..\Temp\notepad.exe"),
+            ("notepad", ""),
+        ]
+        for app_key, bad_exe in spoofs:
+            self.assertFalse(is_trusted_app_exe_path(app_key, bad_exe), f"Spoof must be rejected: {app_key} {bad_exe!r}")
+
+        # classify_window_context rejects spoofed exe_path even when process_name matches
+        obs_spoof = _notepad_obs()
+        obs_spoof.process_exe_path = r"C:\Users\Admin\Downloads\notepad.exe"
+        self.assertEqual(
+            classify_window_context(obs_spoof, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", require_exe_path=True),
+            WindowContextKind.FOREIGN_OR_UNKNOWN,
+        )
+        obs_empty = _notepad_obs()
+        obs_empty.process_exe_path = ""
+        self.assertEqual(
+            classify_window_context(obs_empty, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", require_exe_path=True),
+            WindowContextKind.FOREIGN_OR_UNKNOWN,
+        )
+
+        # Session-approved unlisted app only trusts its exact approved exe path
+        extra = {
+            "charmap": AllowedAppSpec(
+                key="charmap",
+                display_name="charmap",
+                launch_exe=r"C:\Windows\System32\charmap.exe",
+                process_names=frozenset({"charmap", "charmap.exe"}),
+            )
+        }
+        self.assertTrue(is_trusted_app_exe_path("charmap", r"C:\Windows\System32\charmap.exe", extra))
+        self.assertFalse(is_trusted_app_exe_path("charmap", r"C:\Temp\charmap.exe", extra))
+
+        # Focus watchdog stops immediately when foreground process uses a spoofed exe path
+        with tempfile.TemporaryDirectory() as td:
+            class _SpoofWatchdogBackend(FakeBackend):
+                def get_foreground_info(self) -> ForegroundInfo:
+                    return ForegroundInfo(
+                        hwnd=1001,
+                        pid=4242,
+                        process_name="Notepad.exe",
+                        window_class="Notepad",
+                        exe_path=r"C:\Temp\notepad.exe",
+                    )
+
+            mgr = ControlSessionManager(
+                backend=_SpoofWatchdogBackend(),
+                planner=ControlPlanner(FakeGeminiRouter([{"action": "wait", "params": {"seconds": 2.0}}])),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=4),
+            )
+            mgr.start("Wait", blocking=False)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and mgr.is_running:
+                time.sleep(0.03)
+            self.assertEqual(mgr.snapshot().state, ControlState.STOPPED)
+            self.assertEqual(mgr.snapshot().stop_reason, "focus_lost")
+
+    def test_25_save_as_code_enforced_state_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            save_dir, logs_dir = Path(td) / "s", Path(td) / "l"
+            save_dir.mkdir()
+            target = save_dir / "enforced_dummy.txt"
+            pol = ControlPolicy()
+
+            obs_ed = _notepad_obs()
+            # Out-of-workspace save_path on ctrl+s blocked immediately before opening Save As
+            d_bad_cs = pol.evaluate(
+                StepProposal("press_shortcut", {"keys": "ctrl+s", "save_path": str(Path(td) / "escape.txt")}),
+                obs_ed,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                confirmed=True,
+            )
+            self.assertEqual(d_bad_cs.outcome, PolicyOutcome.BLOCK)
+
+            save_dlg = ScreenObservation(
+                hwnd=3003,
+                pid=4242,
+                app_key="notepad",
+                process_name="Notepad.exe",
+                window_class="#32770",
+                window_title="Save As",
+                window_context=WindowContextKind.NOTEPAD_SAVE_DIALOG,
+                window_rect=(0, 0, 600, 400),
+                focused_element=UIAElementInfo(id=0, name="Items View", control_type="List", rect=(10, 10, 300, 200)),
+                controls=[UIAElementInfo(id=1, name="Save", control_type="Button", rect=(400, 300, 480, 330))],
+            )
+
+            # Policy blocks mismatched save_path vs pending_save_path
+            d_mismatch = pol.evaluate(
+                StepProposal("press_shortcut", {"keys": "enter", "save_path": str(save_dir / "other.txt")}),
+                save_dlg,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                pending_save_path=str(target),
+                confirmed=True,
+            )
+            self.assertEqual(d_mismatch.outcome, PolicyOutcome.BLOCK)
+            self.assertEqual(d_mismatch.category, "save_path_mismatch")
+
+            # Full enforced flow: focus_save_filename_edit -> type -> readback -> Enter -> verify file on disk
+            class _EnforcedSaveBackend(FakeBackend):
+                verify_saved_file_on_disk = True
+
+                def __init__(self, create_file_on_enter: bool) -> None:
+                    super().__init__(obs_queue=[save_dlg, save_dlg])
+                    self.focus_calls = 0
+                    self.create_file_on_enter = create_file_on_enter
+
+                def focus_save_filename_edit(self, *, locked_pid: int, locked_hwnd: int):
+                    self.focus_calls += 1
+                    self.fg = ForegroundInfo(hwnd=3003, pid=4242, process_name="Notepad.exe", window_class="#32770")
+                    return (True, "*.txt", "ok")
+
+                def execute_shortcut(self, keys: str):
+                    res = super().execute_shortcut(keys)
+                    if keys == "enter" and self.create_file_on_enter:
+                        target.write_text("dummy", encoding="utf-8")
+                        self.fg = ForegroundInfo(hwnd=1001, pid=4242, process_name="Notepad.exe", window_class="Notepad")
+                    return res
+
+            # Case A: File NOT written to disk -> save_verification_failed!
+            b_fail = _EnforcedSaveBackend(create_file_on_enter=False)
+            r_fail = FakeGeminiRouter([
+                {"action": "type_text", "params": {"text": str(target)}},
+                {"action": "press_shortcut", "params": {"keys": "enter", "save_path": str(target)}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            m_fail = ControlSessionManager(backend=b_fail, planner=ControlPlanner(r_fail), config=ControlConfig(save_dir=save_dir, logs_dir=logs_dir, max_steps=5))
+            m_fail.start("Save fail test", blocking=False)
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl and m_fail.is_running:
+                if m_fail.snapshot().state == ControlState.WAITING_CONFIRMATION:
+                    m_fail.resolve_confirmation(True)
+                    time.sleep(0.05)
+                time.sleep(0.02)
+            self.assertGreaterEqual(b_fail.focus_calls, 1)
+            exec_errs = [e.get("error_code") for e in m_fail.snapshot().log_entries if e.get("phase") == "execute"]
+            self.assertIn("save_verification_failed", exec_errs)
+
+            # Case B: File written inside workspace -> save_verified=True
+            b_ok = _EnforcedSaveBackend(create_file_on_enter=True)
+            r_ok = FakeGeminiRouter([
+                {"action": "type_text", "params": {"text": str(target)}},
+                {"action": "press_shortcut", "params": {"keys": "enter", "save_path": str(target)}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            m_ok = ControlSessionManager(backend=b_ok, planner=ControlPlanner(r_ok), config=ControlConfig(save_dir=save_dir, logs_dir=Path(td) / "l2", max_steps=5))
+            m_ok.start("Save ok test", blocking=False)
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl and m_ok.is_running:
+                if m_ok.snapshot().state == ControlState.WAITING_CONFIRMATION:
+                    m_ok.resolve_confirmation(True)
+                    time.sleep(0.05)
+                time.sleep(0.02)
+            self.assertEqual(m_ok.snapshot().state, ControlState.COMPLETED)
+            self.assertTrue(any(e.get("save_verified") is True for e in m_ok.snapshot().log_entries))
 
 
 if __name__ == "__main__":

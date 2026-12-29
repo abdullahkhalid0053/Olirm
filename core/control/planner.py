@@ -42,7 +42,11 @@ Strict Security Rules:
    - "cannot_do" (params: {"reason": str} — say honestly when you cannot complete the request)
    - "finish" (params: {"summary": str})
 4. Never switch Notepad tabs, never open existing files, never type passwords/codes/card numbers, never run commands, and never save outside the dedicated workspace folder.
-5. Output ONLY a single raw JSON object (no markdown fences, no commentary):
+5. App flows:
+   - Calculator: use "click_control" on digit/operator/Equals buttons, read active_text_preview (CalculatorResults), then "open_app" with {"app": "notepad"}, "type_text" the verified result, then "finish".
+   - Paint: use "click_control" on the requested tool button (e.g. Pencil, Brushes, Eraser), then "finish".
+   - Notepad Save As: (1) "press_shortcut" {"keys": "ctrl+s"} (do NOT pass save_path on ctrl+s); (2) in notepad_save_dialog, "type_text" {"text": "<full validated workspace path>"} (never navigate folders or click unexpected buttons); (3) after typing succeeds, "press_shortcut" {"keys": "enter", "save_path": "<same full workspace path>"}; (4) "finish".
+6. Output ONLY a single raw JSON object (no markdown fences, no commentary):
 {"action": "...", "params": {}, "rationale": "short reason", "expected_outcome": "short expected change", "needs_screenshot_fallback": false}
 """
 
@@ -52,19 +56,35 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     if not txt:
         raise ValueError("Empty planner response from Gemini.")
     txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+
+    def _validate(obj: Any) -> dict[str, Any] | None:
+        if isinstance(obj, dict):
+            act = obj.get("action")
+            if isinstance(act, str) and act.strip():
+                return obj
+        return None
+
     try:
         parsed = json.loads(txt)
-        if isinstance(parsed, dict):
-            return parsed
+        valid = _validate(parsed)
+        if valid is not None:
+            return valid
+        raise ValueError("Gemini planner JSON did not include a non-empty string 'action'.")
     except json.JSONDecodeError:
         pass
-    m = re.search(r"\{[\s\S]*\}", txt)
-    if not m:
-        raise ValueError("Gemini planner did not return valid JSON.")
-    parsed = json.loads(m.group(0))
-    if not isinstance(parsed, dict):
-        raise ValueError("Gemini planner JSON was not an object.")
-    return parsed
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(txt):
+        if ch != "{":
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(txt, idx)
+        except json.JSONDecodeError:
+            continue
+        valid = _validate(parsed)
+        if valid is not None:
+            return valid
+    raise ValueError("Gemini planner did not return a valid JSON action object.")
 
 
 def build_disclosure(
@@ -165,31 +185,66 @@ class ControlPlanner:
         )
 
         # Strictly Gemini-only — never calls chat_turn() or analyze_image() which allow fallbacks.
-        if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
-            raw_text = await self.router.analyze_image_gemini_only(
-                image_bytes=obs.screenshot_bytes,
-                prompt=user_msg,
-                mime_type="image/png",
-                system_prompt=_CONTROL_SYSTEM_PROMPT,
-            )
-        else:
-            resp = await self.router.chat_turn_gemini_only(
-                system_prompt=_CONTROL_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_msg}],
-                tools=[],
-            )
-            raw_text = resp.text or ""
+        # Request application/json and safely retry once if the reply is malformed.
+        data: dict[str, Any] | None = None
+        last_parse_err = ""
+        for attempt in range(2):
+            prompt_text = user_msg
+            if attempt == 1:
+                prompt_text = (
+                    user_msg
+                    + "\n\nFORMAT_CORRECTION: Your previous reply was not valid JSON with a string 'action'. "
+                    'Return EXACTLY one JSON object: {"action": "...", "params": {}, "rationale": "...", '
+                    '"expected_outcome": "...", "needs_screenshot_fallback": false}.'
+                )
+            if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
+                raw_text = await self.router.analyze_image_gemini_only(
+                    image_bytes=obs.screenshot_bytes,
+                    prompt=prompt_text,
+                    mime_type="image/png",
+                    system_prompt=_CONTROL_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                )
+            else:
+                resp = await self.router.chat_turn_gemini_only(
+                    system_prompt=_CONTROL_SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": prompt_text}],
+                    tools=[],
+                    response_mime_type="application/json",
+                )
+                raw_text = resp.text or ""
 
-        data = _extract_json_object(raw_text)
-        action_raw = str(data.get("action") or "").strip().lower()
-        params = data.get("params") if isinstance(data.get("params"), dict) else {}
-        proposal = StepProposal(
-            action=action_raw,
-            params=dict(params),
-            rationale=str(data.get("rationale") or "")[:200],
-            expected_outcome=str(data.get("expected_outcome") or "")[:200],
-            needs_screenshot_fallback=bool(data.get("needs_screenshot_fallback", False)),
-        )
+            try:
+                data = _extract_json_object(raw_text)
+                break
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_parse_err = type(exc).__name__
+                logger.warning(
+                    "Olirm Control planner returned invalid JSON (step=%d attempt=%d err=%s)",
+                    step_no,
+                    attempt + 1,
+                    last_parse_err,
+                )
+
+        if data is None:
+            proposal = StepProposal(
+                action=AllowedAction.CANNOT_DO.value,
+                params={"reason": "Planner returned an invalid JSON reply; stopping safely."},
+                rationale="planner_invalid_json",
+                expected_outcome="Safe stop on invalid planner JSON",
+                needs_screenshot_fallback=False,
+            )
+            action_raw = proposal.action
+        else:
+            action_raw = str(data.get("action") or "").strip().lower()
+            params = data.get("params") if isinstance(data.get("params"), dict) else {}
+            proposal = StepProposal(
+                action=action_raw,
+                params=dict(params),
+                rationale=str(data.get("rationale") or "")[:200],
+                expected_outcome=str(data.get("expected_outcome") or "")[:200],
+                needs_screenshot_fallback=bool(data.get("needs_screenshot_fallback", False)),
+            )
         actual_model = str(getattr(self.router, "active_gemini_model", "") or model_name)
         if actual_model != disclosure.model:
             disclosure = build_disclosure(

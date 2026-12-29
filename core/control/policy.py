@@ -487,6 +487,78 @@ def validate_save_path(raw_path: str, save_dir: Path) -> tuple[bool, Path | None
     return (True, resolved, "OK")
 
 
+def _normalize_win_path(raw: str) -> str:
+    """Normalize a Windows path for case-insensitive exact comparison without touching disk."""
+    s = (raw or "").strip().strip('"').strip("'").replace("/", "\\")
+    s = re.sub(r"\\+", r"\\", s)
+    return s.lower()
+
+
+def is_trusted_app_exe_path(
+    app_key: str,
+    exe_path: str,
+    extra_app_specs: dict[str, object] | None = None,
+) -> bool:
+    """Verify a running process's real executable path matches trusted OS/app locations (never trust name alone)."""
+    raw = (exe_path or "").strip().strip('"').strip("'")
+    if not raw or "\x00" in raw or raw.startswith("\\\\") or raw.startswith("//"):
+        return False
+    norm = _normalize_win_path(raw)
+    if ".." in norm.split("\\"):
+        return False
+
+    key = normalize_app_key(app_key)
+    sys_roots = {
+        _normalize_win_path(os.environ.get("SystemRoot") or r"C:\Windows").rstrip("\\"),
+        r"c:\windows",
+    }
+    pf_roots = {
+        _normalize_win_path(os.environ.get("ProgramFiles") or r"C:\Program Files").rstrip("\\"),
+        r"c:\program files",
+    }
+
+    if key == "notepad":
+        for sr in sys_roots:
+            if norm in {f"{sr}\\system32\\notepad.exe", f"{sr}\\syswow64\\notepad.exe", f"{sr}\\notepad.exe"}:
+                return True
+        for pf in pf_roots:
+            pat = rf"^{re.escape(pf)}\\windowsapps\\microsoft\.windowsnotepad_[^\\]+\\notepad\\notepad\.exe$"
+            if re.match(pat, norm):
+                return True
+        return False
+
+    if key == "calculator":
+        for sr in sys_roots:
+            if norm in {
+                f"{sr}\\system32\\applicationframehost.exe",
+                f"{sr}\\system32\\calc.exe",
+                f"{sr}\\syswow64\\calc.exe",
+            }:
+                return True
+        for pf in pf_roots:
+            pat = rf"^{re.escape(pf)}\\windowsapps\\microsoft\.windowscalculator_[^\\]+\\calculatorapp\.exe$"
+            if re.match(pat, norm):
+                return True
+        return False
+
+    if key == "paint":
+        for sr in sys_roots:
+            if norm in {f"{sr}\\system32\\mspaint.exe", f"{sr}\\syswow64\\mspaint.exe"}:
+                return True
+        for pf in pf_roots:
+            pat = rf"^{re.escape(pf)}\\windowsapps\\microsoft\.paint_[^\\]+\\paintapp\\mspaint\.exe$"
+            if re.match(pat, norm):
+                return True
+        return False
+
+    if extra_app_specs and key in extra_app_specs:
+        spec = extra_app_specs[key]
+        launch = getattr(spec, "launch_exe", "")
+        if launch:
+            return norm == _normalize_win_path(str(launch))
+    return False
+
+
 def classify_window_context(
     obs: ScreenObservation,
     locked_pid: int | None = None,
@@ -498,14 +570,16 @@ def classify_window_context(
     active_app_key: str = "notepad",
     allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
     extra_app_specs: dict[str, object] | None = None,
+    require_exe_path: bool = False,
 ) -> WindowContextKind:
-    """Classify the active window strictly by allowlist, hard-blocks, login/payment check & locked tab."""
+    """Classify the active window strictly by allowlist, real exe path, hard-blocks, login/payment check & locked tab."""
     proc = (obs.process_name or "").strip().lower()
+    exe_path = (getattr(obs, "process_exe_path", "") or "").strip()
     title = (obs.window_title or "").strip()
     wclass = (obs.window_class or "").strip().lower()
 
     # 1. Hard-block terminals, PowerShell, Run box, browsers, email, chat, password managers, Settings, UAC, CAPTCHAs
-    if is_blocked_app_or_window(process_name=proc, window_title=title, window_class=wclass):
+    if is_blocked_app_or_window(process_name=proc, window_title=title, window_class=wclass, resolved_path=exe_path):
         return WindowContextKind.BLOCKED_APP_OR_WINDOW
 
     # 2. Check unclear login / payment screens -> hand over to user (Rule #5)
@@ -525,9 +599,16 @@ def classify_window_context(
         return WindowContextKind.FOREIGN_OR_UNKNOWN
     if proc not in spec.process_names:
         return WindowContextKind.FOREIGN_OR_UNKNOWN
+    # Never trust a process just by its name: verify real executable path whenever supplied or required.
+    if exe_path or require_exe_path:
+        if not is_trusted_app_exe_path(app_key, exe_path, extra_app_specs):
+            return WindowContextKind.FOREIGN_OR_UNKNOWN
     if spec.title_keywords and not any(kw in title.lower() for kw in spec.title_keywords):
         # For ApplicationFrameHost.exe (UWP Calculator), require exact title match so unrelated UWP apps fail closed.
         return WindowContextKind.FOREIGN_OR_UNKNOWN
+    if app_key == "calculator" and proc in {"applicationframehost", "applicationframehost.exe"}:
+        if wclass and wclass != "applicationframewindow":
+            return WindowContextKind.FOREIGN_OR_UNKNOWN
     if locked_pid is not None and obs.pid and obs.pid != locked_pid:
         return WindowContextKind.FOREIGN_OR_UNKNOWN
 
@@ -668,6 +749,8 @@ class ControlPolicy:
         extra_app_specs: dict[str, object] | None = None,
         path_resolver: Callable[[str], str | None] | None = None,
         last_shortcut: str = "",
+        pending_save_path: str = "",
+        require_exe_path: bool = False,
         confirmed: bool = False,
     ) -> PolicyDecision:
         # 1. Closed action allowlist
@@ -749,6 +832,7 @@ class ControlPolicy:
             active_app_key=active_app_key,
             allowed_apps=norm_allowed,
             extra_app_specs=extra_app_specs,
+            require_exe_path=require_exe_path,
         )
 
         if ctx == WindowContextKind.BLOCKED_APP_OR_WINDOW:
@@ -809,6 +893,11 @@ class ControlPolicy:
             if sc in {"ctrl+s", "ctrl+shift+s"}:
                 if ctx not in {WindowContextKind.NOTEPAD_EDITOR, WindowContextKind.ALLOWED_APP_WINDOW}:
                     return PolicyDecision(PolicyOutcome.BLOCK, "Blocked: save shortcut only allowed in editor/canvas.", category="invalid_context")
+                opt_save_path = str(proposal.params.get("save_path") or "").strip()
+                if opt_save_path:
+                    ok_opt, resolved_opt, msg_opt = validate_save_path(opt_save_path, save_dir)
+                    if not ok_opt or resolved_opt is None:
+                        return PolicyDecision(PolicyOutcome.BLOCK, msg_opt, category="invalid_save_path")
                 if not confirmed:
                     return PolicyDecision(
                         PolicyOutcome.ASK_USER,
@@ -831,10 +920,25 @@ class ControlPolicy:
                 return PolicyDecision(PolicyOutcome.ALLOW, "Single backspace allowed.", category="edit")
 
             if sc == "enter" and ctx == WindowContextKind.NOTEPAD_SAVE_DIALOG:
-                raw_path = str(proposal.params.get("save_path") or "")
-                ok_p, resolved, msg = validate_save_path(raw_path, save_dir)
-                if not ok_p or resolved is None:
-                    return PolicyDecision(PolicyOutcome.BLOCK, msg, category="invalid_save_path")
+                raw_param = str(proposal.params.get("save_path") or "").strip()
+                raw_pending = (pending_save_path or "").strip()
+                if raw_param and raw_pending:
+                    ok_a, res_a, msg_a = validate_save_path(raw_param, save_dir)
+                    ok_b, res_b, _ = validate_save_path(raw_pending, save_dir)
+                    if not ok_a or res_a is None:
+                        return PolicyDecision(PolicyOutcome.BLOCK, msg_a, category="invalid_save_path")
+                    if not ok_b or res_b is None or os.path.normcase(str(res_a)) != os.path.normcase(str(res_b)):
+                        return PolicyDecision(
+                            PolicyOutcome.BLOCK,
+                            "Blocked: save_path does not match the verified filename typed into Save As.",
+                            category="save_path_mismatch",
+                        )
+                    resolved = res_a
+                else:
+                    raw_path = raw_param or raw_pending
+                    ok_p, resolved, msg = validate_save_path(raw_path, save_dir)
+                    if not ok_p or resolved is None:
+                        return PolicyDecision(PolicyOutcome.BLOCK, msg, category="invalid_save_path")
                 if not confirmed:
                     return PolicyDecision(
                         PolicyOutcome.ASK_USER,
@@ -867,13 +971,13 @@ class ControlPolicy:
                 )
 
             focused = obs.focused_element
-            if focused is None:
+            if ctx != WindowContextKind.NOTEPAD_SAVE_DIALOG and focused is None:
                 return PolicyDecision(
                     PolicyOutcome.BLOCK,
                     "Blocked: focused element could not be verified as non-password (fail-closed).",
                     category="unverified_focus",
                 )
-            if _is_password_element(focused):
+            if focused is not None and _is_password_element(focused):
                 return PolicyDecision(
                     PolicyOutcome.HANDOFF_USER,
                     "Password or sensitive input detected — please type it yourself and click Resume.",
@@ -992,10 +1096,25 @@ class ControlPolicy:
                 if cname.lower() == "cancel":
                     return PolicyDecision(PolicyOutcome.ALLOW, "Cancelling Save dialog.", category="cancel")
                 if cname.lower() == "save":
-                    raw_path = str(proposal.params.get("save_path") or "")
-                    ok_p, resolved, msg = validate_save_path(raw_path, save_dir)
-                    if not ok_p or resolved is None:
-                        return PolicyDecision(PolicyOutcome.BLOCK, msg, category="invalid_save_path")
+                    raw_param = str(proposal.params.get("save_path") or "").strip()
+                    raw_pending = (pending_save_path or "").strip()
+                    if raw_param and raw_pending:
+                        ok_a, res_a, msg_a = validate_save_path(raw_param, save_dir)
+                        ok_b, res_b, _ = validate_save_path(raw_pending, save_dir)
+                        if not ok_a or res_a is None:
+                            return PolicyDecision(PolicyOutcome.BLOCK, msg_a, category="invalid_save_path")
+                        if not ok_b or res_b is None or os.path.normcase(str(res_a)) != os.path.normcase(str(res_b)):
+                            return PolicyDecision(
+                                PolicyOutcome.BLOCK,
+                                "Blocked: save_path does not match the verified filename typed into Save As.",
+                                category="save_path_mismatch",
+                            )
+                        resolved = res_a
+                    else:
+                        raw_path = raw_param or raw_pending
+                        ok_p, resolved, msg = validate_save_path(raw_path, save_dir)
+                        if not ok_p or resolved is None:
+                            return PolicyDecision(PolicyOutcome.BLOCK, msg, category="invalid_save_path")
                     if not confirmed:
                         return PolicyDecision(
                             PolicyOutcome.ASK_USER,

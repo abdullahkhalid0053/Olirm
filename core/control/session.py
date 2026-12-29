@@ -30,11 +30,12 @@ from core.control.planner import ControlPlanner
 from core.control.policy import (
     ControlPolicy,
     is_blocked_app_or_window,
+    is_trusted_app_exe_path,
     normalize_app_key,
     normalize_shortcut,
     unsaved_tab_title_from_text,
 )
-from core.control.uia_backend import ControlBackend, normalize_line_endings
+from core.control.uia_backend import ControlBackend, WindowsControlBackend, normalize_line_endings
 
 logger = logging.getLogger("nuvos.control.session")
 
@@ -87,6 +88,7 @@ class ControlSessionManager:
         self._allowed_saved_basenames: set[str] = set()
         self._allowed_unsaved_labels: set[str] = set()
         self._last_shortcut = ""
+        self._verified_save_path: Path | None = None
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -287,6 +289,7 @@ class ControlSessionManager:
             self._pending_confirm_reason = ""
             self._pending_confirm_action = ""
             self._handoff_reason = ""
+            self._verified_save_path = None
             self._steps = []
             self._highlight_rect = None
             self._highlight_label = ""
@@ -297,6 +300,7 @@ class ControlSessionManager:
             self._allowed_saved_basenames = set()
             self._allowed_unsaved_labels = set()
             self._last_shortcut = ""
+            self._verified_save_path = None
             self._state = ControlState.OBSERVING
 
         self._action_log.append(
@@ -388,6 +392,7 @@ class ControlSessionManager:
             self._pending_confirm_reason = ""
             self._pending_confirm_action = ""
             self._handoff_reason = ""
+            self._verified_save_path = None
         self._redirect_event.set()
         self._pause_event.clear()
         self._confirm_value = False
@@ -428,7 +433,9 @@ class ControlSessionManager:
                     return
                 with self._lock:
                     locked_pid = self._locked_pid
+                    active_app_key = self._active_app_key
                     allowed_procs = self._active_allowed_procs()
+                    session_approved = dict(self._session_approved_apps)
                     overlays = set(self._overlay_hwnds)
                     state = self._state
                 if locked_pid and state not in {
@@ -441,8 +448,36 @@ class ControlSessionManager:
                     fg = self.backend.get_foreground_info()
                     if fg.hwnd and fg.hwnd not in overlays:
                         proc_ok = fg.process_name.lower() in allowed_procs
-                        if not proc_ok or fg.pid != locked_pid:
-                            logger.warning("Olirm Control focus-loss watchdog triggered stop (proc_ok=%s)", proc_ok)
+                        exe_path = str(getattr(fg, "exe_path", "") or "")
+                        check_exe = bool(exe_path) or isinstance(self.backend, WindowsControlBackend)
+                        exe_ok = (
+                            is_trusted_app_exe_path(active_app_key, exe_path, session_approved)
+                            if check_exe
+                            else True
+                        )
+                        if not proc_ok or not exe_ok or fg.pid != locked_pid:
+                            exe_parent = str(Path(exe_path).parent) if exe_path else "(empty)"
+                            logger.warning(
+                                "Olirm Control focus-loss watchdog triggered stop "
+                                "(proc=%s pid=%d expected_pid=%d class=%s proc_ok=%s exe_ok=%s exe_dir=%s)",
+                                fg.process_name,
+                                fg.pid,
+                                locked_pid,
+                                fg.window_class,
+                                proc_ok,
+                                exe_ok,
+                                exe_parent,
+                            )
+                            if self._action_log is not None:
+                                self._action_log.append(
+                                    step_no=self._step_count,
+                                    phase="watchdog_focus_lost",
+                                    target_app=active_app_key,
+                                    focus_lost_proc=Path(exe_path).name if exe_path else fg.process_name,
+                                    focus_lost_class=fg.window_class,
+                                    stop_reason="focus_lost",
+                                    result_ok=False,
+                                )
                             self.stop(reason="focus_lost")
                             return
                 self._stop_event.wait(self.config.focus_poll_interval_seconds)
@@ -558,6 +593,7 @@ class ControlSessionManager:
             self._active_app_key = app_key
             self._locked_hwnd = hwnd
             self._locked_pid = pid
+            self._verified_save_path = None
             if app_key == "notepad":
                 self._locked_tab_name = label
                 self._locked_tab_rid = str(getattr(self.backend, "last_locked_tab_rid", "") or "")
@@ -748,6 +784,8 @@ class ControlSessionManager:
                 allowed_apps=self._effective_allowed_apps(),
                 extra_app_specs=dict(self._session_approved_apps),
                 last_shortcut=self._last_shortcut,
+                pending_save_path=str(self._verified_save_path or ""),
+                require_exe_path=isinstance(self.backend, WindowsControlBackend),
                 confirmed=False,
             )
 
@@ -842,6 +880,8 @@ class ControlSessionManager:
                     allowed_apps=self._effective_allowed_apps(),
                     extra_app_specs=dict(self._session_approved_apps),
                     last_shortcut=self._last_shortcut,
+                    pending_save_path=str(self._verified_save_path or ""),
+                    require_exe_path=isinstance(self.backend, WindowsControlBackend),
                     confirmed=True,
                 )
                 if decision.outcome != PolicyOutcome.ALLOW:
@@ -980,10 +1020,21 @@ class ControlSessionManager:
 
         if action == AllowedAction.CLICK_CONTROL:
             cid = proposal.params.get("control_id")
+            is_save_commit_click = False
             if cid is not None:
                 ctrl = next((c for c in obs.controls if c.id == int(cid)), None)
                 if ctrl is None:
                     return (False, "Control missing", {"error_code": "missing_control"})
+                if (
+                    obs.window_context == WindowContextKind.NOTEPAD_SAVE_DIALOG
+                    and (ctrl.name or "").strip().lower() == "save"
+                    and decision.safe_save_path
+                ):
+                    is_save_commit_click = True
+                    ok_chk, err_chk = self._preflight_save_commit(Path(decision.safe_save_path))
+                    if not ok_chk:
+                        extra["error_code"] = err_chk
+                        return (False, "Blocked Save click: File name box does not match verified workspace path.", extra)
                 extra["control_id"] = ctrl.id
                 extra["control_type"] = ctrl.control_type
                 self._set_state(
@@ -1022,14 +1073,22 @@ class ControlSessionManager:
                     highlight_label="Click",
                 )
                 ok, err = self.backend.execute_click(cx, cy)
-            if ok and decision.safe_save_path:
-                save_name = Path(decision.safe_save_path).name
-                self._allowed_saved_basenames.add(save_name)
-                extra["save_target_relpath"] = save_name
+            if ok and decision.safe_save_path and is_save_commit_click:
+                target_p = Path(decision.safe_save_path)
+                self._allowed_saved_basenames.add(target_p.name)
+                extra["save_target_relpath"] = target_p.name
+                ok_sv, sv_msg, sv_code = self._verify_save_committed(target_p)
+                extra["save_verified"] = ok_sv
+                if not ok_sv:
+                    extra["error_code"] = sv_code
+                    return (False, sv_msg, extra)
+                self._verified_save_path = None
+                return (True, sv_msg, extra)
             return (ok, "Clicked control" if ok else f"Click failed: {err}", {} if ok else {"error_code": err})
 
         if action == AllowedAction.TYPE_TEXT:
             text = str(proposal.params.get("text") or "")
+            in_save_dlg = obs.window_context == WindowContextKind.NOTEPAD_SAVE_DIALOG
             if decision.safe_save_path:
                 save_path = Path(decision.safe_save_path)
                 save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,6 +1097,20 @@ class ControlSessionManager:
                 self._allowed_saved_basenames.add(save_path.name)
             else:
                 text_to_type = text
+
+            if in_save_dlg:
+                focus_fn = getattr(self.backend, "focus_save_filename_edit", None)
+                if callable(focus_fn):
+                    ok_f, _cur_fn, f_err = focus_fn(
+                        locked_pid=self._locked_pid,
+                        locked_hwnd=self._locked_hwnd,
+                    )
+                    if not ok_f:
+                        extra["error_code"] = f_err
+                        if f_err in {"pid_mismatch", "foreign_process"}:
+                            return (False, "focus_lost", extra)
+                        return (False, f"Could not focus Save As File name box ({f_err}).", extra)
+                    self._stop_event.wait(0.08)
 
             ok_v, v_err, fe = self.backend.verify_before_type(
                 locked_pid=self._locked_pid,
@@ -1113,6 +1186,9 @@ class ControlSessionManager:
             if not verified:
                 extra["error_code"] = "type_verification_failed"
                 return (False, "type_verification_failed", extra)
+            if decision.safe_save_path and in_save_dlg:
+                with self._lock:
+                    self._verified_save_path = Path(decision.safe_save_path)
             if self._active_app_key == "notepad" and append_mode:
                 unsaved_label = unsaved_tab_title_from_text(actual_norm)
                 if unsaved_label:
@@ -1124,33 +1200,33 @@ class ControlSessionManager:
             sc = normalize_shortcut(str(proposal.params.get("keys") or ""))
             extra["shortcut"] = sc
             fg_now = self.backend.get_foreground_info()
-            if fg_now.process_name.lower() not in self._active_allowed_procs() or fg_now.pid != self._locked_pid:
+            exe_now = str(getattr(fg_now, "exe_path", "") or "")
+            exe_now_ok = (
+                is_trusted_app_exe_path(self._active_app_key, exe_now, dict(self._session_approved_apps))
+                if (exe_now or isinstance(self.backend, WindowsControlBackend))
+                else True
+            )
+            if fg_now.process_name.lower() not in self._active_allowed_procs() or not exe_now_ok or fg_now.pid != self._locked_pid:
                 extra["error_code"] = "focus_lost"
                 return (False, "focus_lost", extra)
-            if sc == "enter" and obs.window_context == WindowContextKind.NOTEPAD_SAVE_DIALOG and decision.safe_save_path:
-                # Fail-closed: never press Enter in Save As unless File name Edit matches our validated save path.
-                ok_fn, actual_fn, _ = self.backend.read_focused_text(
-                    locked_pid=self._locked_pid,
-                    locked_hwnd=self._locked_hwnd,
-                    active_app_key=self._active_app_key,
-                )
-                norm_actual = normalize_line_endings(actual_fn).strip().strip('"').lower()
-                expected_full = str(Path(decision.safe_save_path)).strip().lower()
-                expected_name = Path(decision.safe_save_path).name.strip().lower()
-                if not ok_fn or norm_actual not in {expected_full, expected_name}:
+            is_save_commit_enter = sc == "enter" and obs.window_context == WindowContextKind.NOTEPAD_SAVE_DIALOG
+            if is_save_commit_enter:
+                if not decision.safe_save_path:
                     extra["error_code"] = "save_path_unverified"
-                    return (False, "Blocked Save Enter: File name box does not match validated workspace path.", extra)
+                    return (False, "Blocked Save Enter: no validated workspace path.", extra)
+                ok_chk, err_chk = self._preflight_save_commit(Path(decision.safe_save_path))
+                if not ok_chk:
+                    extra["error_code"] = err_chk
+                    return (False, "Blocked Save Enter: File name box does not match verified workspace path.", extra)
             self._set_state(ControlState.ACTING, f"Step {step_no}: Shortcut {sc.upper()}")
             ok, err = self.backend.execute_shortcut(sc)
             if ok:
                 self._last_shortcut = sc
-                if decision.safe_save_path:
-                    save_name = Path(decision.safe_save_path).name
-                    self._allowed_saved_basenames.add(save_name)
-                    extra["save_target_relpath"] = save_name
                 if self._active_app_key == "notepad" and sc in {"ctrl+s", "ctrl+shift+s"}:
+                    with self._lock:
+                        self._verified_save_path = None
                     # With the fast persistent UIA helper, wait briefly for Save As (#32770) to appear.
-                    dl = time.monotonic() + 2.0
+                    dl = time.monotonic() + 2.5
                     orig_hwnd = int(self._locked_hwnd or 0)
                     while time.monotonic() < dl and not self._stop_event.is_set():
                         fg_s = self.backend.get_foreground_info()
@@ -1160,6 +1236,18 @@ class ControlSessionManager:
                             time.sleep(0.15)
                             break
                         self._stop_event.wait(0.08)
+                elif is_save_commit_enter and decision.safe_save_path:
+                    target_p = Path(decision.safe_save_path)
+                    self._allowed_saved_basenames.add(target_p.name)
+                    extra["save_target_relpath"] = target_p.name
+                    ok_sv, sv_msg, sv_code = self._verify_save_committed(target_p)
+                    extra["save_verified"] = ok_sv
+                    if not ok_sv:
+                        extra["error_code"] = sv_code
+                        return (False, sv_msg, extra)
+                    with self._lock:
+                        self._verified_save_path = None
+                    return (True, sv_msg, extra)
             else:
                 extra["error_code"] = err
             return (ok, f"Pressed {sc.upper()}" if ok else f"Shortcut failed: {err}", extra)
@@ -1172,3 +1260,63 @@ class ControlSessionManager:
             return (ok, f"Scrolled {direction}" if ok else f"Scroll failed: {err}", {} if ok else {"error_code": err})
 
         return (False, "Unsupported action", {"error_code": "unsupported"})
+
+    def _preflight_save_commit(self, target_path: Path) -> tuple[bool, str]:
+        """Fail-closed gate before Enter or Save click in Notepad Save As (#32770)."""
+        assert self._locked_pid is not None and self._locked_hwnd is not None
+        if self._verified_save_path is None:
+            return (False, "save_path_unverified")
+        if str(self._verified_save_path.resolve(strict=False)).lower() != str(target_path.resolve(strict=False)).lower():
+            return (False, "save_path_mismatch")
+        ok_fn, actual_fn, _ = self.backend.read_focused_text(
+            locked_pid=self._locked_pid,
+            locked_hwnd=self._locked_hwnd,
+            active_app_key=self._active_app_key,
+        )
+        if not ok_fn:
+            focus_fn = getattr(self.backend, "focus_save_filename_edit", None)
+            if callable(focus_fn):
+                ok_fn, actual_fn, _ = focus_fn(
+                    locked_pid=self._locked_pid,
+                    locked_hwnd=self._locked_hwnd,
+                )
+        norm_actual = normalize_line_endings(actual_fn).strip().strip('"').lower()
+        expected_full = str(target_path).strip().lower()
+        expected_name = target_path.name.strip().lower()
+        if not ok_fn or norm_actual not in {expected_full, expected_name}:
+            return (False, "save_path_unverified")
+        return (True, "ok")
+
+    def _verify_save_committed(self, target_path: Path) -> tuple[bool, str, str]:
+        """Wait for Save As to close and verify target file exists strictly inside save_dir."""
+        save_root = Path(self.config.save_dir).resolve(strict=False)
+        resolved = target_path.resolve(strict=False)
+        try:
+            in_dir = resolved.is_relative_to(save_root)
+        except Exception:
+            in_dir = False
+        if not in_dir:
+            return (False, "Save verification failed: target path outside workspace.", "save_path_outside_workspace")
+
+        orig_hwnd = int(self._locked_hwnd or 0)
+        require_disk = bool(getattr(self.backend, "verify_saved_file_on_disk", False))
+        dl = time.monotonic() + 2.5
+        while time.monotonic() < dl and not self._stop_event.is_set():
+            fg = self.backend.get_foreground_info()
+            # If Confirm Save As dialog popped up, let the next policy step ask the user (never auto-overwrite).
+            if fg.hwnd and fg.pid == self._locked_pid and fg.window_class == "#32770":
+                win_title_fn = getattr(self.backend, "_window_title", None)
+                t_low = str(win_title_fn(fg.hwnd) if callable(win_title_fn) else "").lower()
+                if "confirm" in t_low or "replace" in t_low:
+                    return (True, "Overwrite confirmation dialog opened; awaiting user decision.", "confirm_overwrite_opened")
+            if resolved.exists() and (fg.hwnd == orig_hwnd or fg.window_class != "#32770"):
+                return (True, f"Saved & verified {resolved.name} in workspace folder", "ok")
+            if not require_disk and fg.window_class != "#32770":
+                return (True, f"Saved {resolved.name} (mock backend)", "ok")
+            self._stop_event.wait(0.08)
+
+        if require_disk:
+            if resolved.exists() and resolved.is_file():
+                return (True, f"Saved & verified {resolved.name} in workspace folder", "ok")
+            return (False, f"Save verification failed: '{resolved.name}' was not created in workspace folder.", "save_verification_failed")
+        return (True, f"Saved {resolved.name} (mock backend)", "ok")
