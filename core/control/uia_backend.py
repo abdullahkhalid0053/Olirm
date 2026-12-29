@@ -1557,19 +1557,27 @@ class WindowsControlBackend:
             ok_sc, sc_err = self.execute_shortcut("ctrl+n")
             if not ok_sc:
                 return (False, 0, 0, "", f"Failed to open a new blank Notepad tab: {sc_err}")
-            time.sleep(0.45)
-            fg = self.get_foreground_info()
-            if fg.process_name.lower() not in {"notepad", "notepad.exe"} or not fg.hwnd:
-                return (False, 0, 0, "", "Notepad lost focus after opening a new blank tab.")
-            obs = self.observe_uia(
-                locked_pid=fg.pid,
-                locked_hwnd=fg.hwnd,
-                locked_tab_name="",
-                allowed_saved_basenames=(),
-                active_app_key="notepad",
-            )
-            tab_cand = (obs.active_tab_title or obs.window_title or "").strip()
-            if not (is_allowed_tab_label(tab_cand, "Untitled", ()) and obs.document_is_blank):
+            # Poll briefly so the fast persistent UIA helper does not race Win11 Notepad's new-tab creation.
+            tab_deadline = time.monotonic() + 2.0
+            verified_blank = False
+            tab_cand = ""
+            while time.monotonic() < tab_deadline:
+                time.sleep(0.2)
+                fg = self.get_foreground_info()
+                if fg.process_name.lower() not in {"notepad", "notepad.exe"} or not fg.hwnd:
+                    return (False, 0, 0, "", "Notepad lost focus after opening a new blank tab.")
+                obs = self.observe_uia(
+                    locked_pid=fg.pid,
+                    locked_hwnd=fg.hwnd,
+                    locked_tab_name="",
+                    allowed_saved_basenames=(),
+                    active_app_key="notepad",
+                )
+                tab_cand = (obs.active_tab_title or obs.window_title or "").strip()
+                if is_allowed_tab_label(tab_cand, "Untitled", ()) and obs.document_is_blank:
+                    verified_blank = True
+                    break
+            if not verified_blank:
                 return (
                     False, 0, 0, "",
                     "Could not verify a brand-new blank Notepad tab. Refusing to read or modify existing tabs.",
