@@ -84,26 +84,8 @@ class ControlBackend(Protocol):
     ) -> tuple[bool, str, UIAElementInfo | None]: ...
 
     def focus_save_filename_edit(
-        self,
-        *,
-        locked_pid: int,
-        locked_hwnd: int,
-    ) -> tuple[bool, str, str]:
-        """Focus Save As (#32770) File name Edit (aid=1001) after PID and non-password verification."""
-        if sys.platform != "win32":
-            return (False, "", "windows_only")
-        data = self._uia_worker.request(
-            {
-                "op": "focus_save_filename_edit",
-                "locked_pid": int(locked_pid),
-                "locked_hwnd": int(locked_hwnd),
-                "allowed_procs": _proc_list_env("notepad"),
-            },
-            timeout=10.0,
-        )
-        if not isinstance(data, dict) or not data.get("ok"):
-            return (False, "", str((data or {}).get("error") or "focus_filename_failed"))
-        return (True, str(data.get("text") or ""), "ok")
+        self, *, locked_pid: int, locked_hwnd: int
+    ) -> tuple[bool, str, str]: ...
 
     def read_focused_text(
         self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"
@@ -415,7 +397,10 @@ while ($true) {
                 try {
                     if ($el.Current.IsOffscreen) { continue }
                     $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
-                    if ($wanted -notcontains $ct) { continue }
+                    $clsCur = [string]$el.Current.ClassName
+                    $aidCur = [string]$el.Current.AutomationId
+                    $isSaveFnEdit = ($winClass -eq '#32770') -and ($clsCur -eq 'Edit') -and ($aidCur -eq '1001')
+                    if (($wanted -notcontains $ct) -and (-not $isSaveFnEdit)) { continue }
                     $converted = Convert-El $el $idx
                     if ($converted -eq $null) { continue }
                     if (($converted.rect[2] - $converted.rect[0]) -le 0 -or ($converted.rect[3] - $converted.rect[1]) -le 0) { continue }
@@ -462,9 +447,10 @@ while ($true) {
         }
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'no_root' }); continue }
+        # Windows 11 Notepad reports #32770 File name Edit (aid=1001) as ControlType=Pane, ClassName=Edit.
         $editCond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [System.Windows.Automation.ControlType]::Edit
+            [System.Windows.Automation.AutomationElement]::ClassNameProperty,
+            'Edit'
         )
         $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
         $targetEdit = $null
@@ -603,24 +589,8 @@ while ($true) {
         }
         $vp = $null
         if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-            # Safe Win32 fallback strictly for non-password Edit controls inside Save As (#32770) owned by locked_pid.
-            $teClass = ''; $teHwndVal = 0
-            try { $teClass = [string]$targetEl.Current.ClassName; $teHwndVal = [int64]$targetEl.Current.NativeWindowHandle } catch {}
-            if ((-not $appendMode) -and ($winClass -eq '#32770') -and ($teClass -eq 'Edit') -and ($teHwndVal -gt 0)) {
-                $teHwnd = [IntPtr]$teHwndVal
-                [uint32]$tePid = 0
-                [void][OlirmUiaNative]::GetWindowThreadProcessId($teHwnd, [ref]$tePid)
-                if (($lockedPid -eq 0) -or ([int]$tePid -eq $lockedPid)) {
-                    $style = [OlirmUiaNative]::GetWindowLongW($teHwnd, -16)
-                    if (($style -band 0x0020) -ne 0) {
-                        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' })
-                        continue
-                    }
-                    [void][OlirmUiaNative]::SendMessageW($teHwnd, 0x000C, [IntPtr]::Zero, $newText)
-                    Write-Reply ([PSCustomObject]@{ ok = $true; chars = $newText.Length; method = 'win32_wm_settext' })
-                    continue
-                }
-            }
+            # Do NOT use WM_SETTEXT in Save As (#32770): IFileSaveDialog ignores WM_SETTEXT for its
+            # internal commit path unless notified via real keyboard input, which could save to the default folder!
             Write-Reply ([PSCustomObject]@{ ok = $false; error = 'value_pattern_unavailable' })
             continue
         }
@@ -2151,6 +2121,21 @@ class WindowsControlBackend:
             return (False, 0, "focus_lost")
 
         norm = normalize_line_endings(text)
+        # For Save As replace mode (append=False on #32770), NEVER rely on SetValue/WM_SETTEXT alone:
+        # Windows IFileSaveDialog updates its real commit path reliably only via real keyboard input.
+        if not append and fg.window_class == "#32770":
+            self.execute_shortcut("ctrl+a")
+            stop_event.wait(0.05)
+            self.execute_shortcut("backspace")
+            stop_event.wait(0.05)
+            return self._send_unicode_fallback(
+                norm,
+                locked_pid=locked_pid,
+                stop_event=stop_event,
+                chunk_delay=max(0.008, float(chunk_delay)),
+                active_app_key=active_app_key,
+            )
+
         data = self._uia_worker.request(
             {
                 "op": "set_value",

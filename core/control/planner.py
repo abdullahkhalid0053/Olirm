@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -137,6 +138,17 @@ def build_disclosure(
     )
 
 
+_TRANSIENT_SERVER_RE = re.compile(r"(?i)\b(503|504|unavailable|deadline_exceeded|overloaded)\b")
+_QUOTA_ERR_RE = re.compile(r"(?i)\b(429|resource_exhausted|quota)\b")
+
+
+def _is_transient_gemini_server_error(exc: Exception) -> bool:
+    msg = str(exc or "")
+    if _QUOTA_ERR_RE.search(msg):
+        return False
+    return bool(_TRANSIENT_SERVER_RE.search(msg))
+
+
 class ControlPlanner:
     """Proposes one Olirm Control step at a time strictly via Gemini (no fallback providers)."""
 
@@ -197,22 +209,36 @@ class ControlPlanner:
                     'Return EXACTLY one JSON object: {"action": "...", "params": {}, "rationale": "...", '
                     '"expected_outcome": "...", "needs_screenshot_fallback": false}.'
                 )
-            if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
-                raw_text = await self.router.analyze_image_gemini_only(
-                    image_bytes=obs.screenshot_bytes,
-                    prompt=prompt_text,
-                    mime_type="image/png",
-                    system_prompt=_CONTROL_SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                )
-            else:
-                resp = await self.router.chat_turn_gemini_only(
-                    system_prompt=_CONTROL_SYSTEM_PROMPT,
-                    messages=[{"role": "user", "content": prompt_text}],
-                    tools=[],
-                    response_mime_type="application/json",
-                )
-                raw_text = resp.text or ""
+            raw_text = ""
+            for net_attempt in range(2):
+                try:
+                    if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
+                        raw_text = await self.router.analyze_image_gemini_only(
+                            image_bytes=obs.screenshot_bytes,
+                            prompt=prompt_text,
+                            mime_type="image/png",
+                            system_prompt=_CONTROL_SYSTEM_PROMPT,
+                            response_mime_type="application/json",
+                        )
+                    else:
+                        resp = await self.router.chat_turn_gemini_only(
+                            system_prompt=_CONTROL_SYSTEM_PROMPT,
+                            messages=[{"role": "user", "content": prompt_text}],
+                            tools=[],
+                            response_mime_type="application/json",
+                        )
+                        raw_text = resp.text or ""
+                    break
+                except Exception as exc:
+                    if net_attempt == 0 and _is_transient_gemini_server_error(exc):
+                        logger.warning(
+                            "Olirm Control transient Gemini server error (step=%d err=%s); retrying once in 2s...",
+                            step_no,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(2.0)
+                        continue
+                    raise
 
             try:
                 data = _extract_json_object(raw_text)

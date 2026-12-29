@@ -1080,6 +1080,64 @@ class OlirmControlStage1Tests(unittest.TestCase):
             self.assertEqual(m_ok.snapshot().state, ControlState.COMPLETED)
             self.assertTrue(any(e.get("save_verified") is True for e in m_ok.snapshot().log_entries))
 
+    def test_26_win11_save_as_pane_edit_and_transient_503_retry(self) -> None:
+        # 1) Persistent UIA helper must detect Win11 #32770 File name Edit by ClassNameProperty='Edit' + aid='1001'
+        # while retaining #32770, IsPassword, and ES_PASSWORD (0x0020) safety checks.
+        ps = ub._UIA_PERSISTENT_WORKER_PS
+        self.assertIn("ClassNameProperty", ps)
+        self.assertIn("'1001'", ps)
+        self.assertIn("0x0020", ps)
+        self.assertIn("IsPassword", ps)
+        self.assertIn("$isSaveFnEdit", ps)
+
+        # 2) Planner retries once on transient 503 UNAVAILABLE (strictly Gemini-only)
+        class _TransientRouter(FakeGeminiRouter):
+            def __init__(self, fail_exc: Exception, fail_count: int = 1) -> None:
+                super().__init__([{"action": "finish", "params": {"summary": "ok"}}])
+                self.fail_exc = fail_exc
+                self.fail_left = fail_count
+                self.attempts = 0
+
+            async def chat_turn_gemini_only(self, *args, **kwargs):
+                self.attempts += 1
+                if self.fail_left > 0:
+                    self.fail_left -= 1
+                    raise self.fail_exc
+                return await super().chat_turn_gemini_only(*args, **kwargs)
+
+        r_503 = _TransientRouter(RuntimeError("503 UNAVAILABLE: overloaded"), fail_count=1)
+        with patch("core.control.planner.asyncio.sleep", return_value=None) as mock_sleep:
+            prop, _d, _w = asyncio.run(
+                ControlPlanner(r_503).plan_next_step(
+                    user_goal="Test",
+                    user_redirects=[],
+                    obs=_notepad_obs(),
+                    save_dir_name="ws",
+                    step_no=1,
+                    max_steps=4,
+                )
+            )
+        self.assertEqual(prop.action, "finish")
+        self.assertEqual(r_503.attempts, 2)
+        mock_sleep.assert_awaited_once_with(2.0)
+
+        # 3) Planner MUST NOT swallow/retry 429 RESOURCE_EXHAUSTED quota errors
+        r_429 = _TransientRouter(RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded"), fail_count=2)
+        with patch("core.control.planner.asyncio.sleep", return_value=None) as mock_sleep:
+            with self.assertRaisesRegex(RuntimeError, "429"):
+                asyncio.run(
+                    ControlPlanner(r_429).plan_next_step(
+                        user_goal="Test",
+                        user_redirects=[],
+                        obs=_notepad_obs(),
+                        save_dir_name="ws",
+                        step_no=1,
+                        max_steps=4,
+                    )
+                )
+        self.assertEqual(r_429.attempts, 1)
+        mock_sleep.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
