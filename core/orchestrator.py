@@ -19,8 +19,9 @@ from core.earthglide_bridge import EarthGlideBridge
 from core.events import ActivityEvent, AgentState, EventBus
 from core.fast_path import match_fast_path
 from core.llm_router import LLMRouter
+from core.action_verifier import verify_tool_result
 from core.mcp_bridge import WindowsMCPBridge
-from core.memory import MemoryStore
+from core.memory import MemoryStore, SessionCorrectionTracker
 from core.mobile_controller import MobileController
 from core.openjarvis_bridge import OpenJarvisBridge
 from core.safety import SafetyGate, SafetyTier, is_affirmative_reply
@@ -39,6 +40,7 @@ from tools.mobile_control_tools import build_mobile_control_tools
 from tools.openjarvis_tools import build_openjarvis_tools
 from tools.phone_agent import PhoneBridgeManager, build_phone_tools
 from tools.registry import ToolRegistry
+from tools.calc_tools import build_calc_tools
 from tools.clipboard_tools import build_clipboard_tools
 from tools.diagnostics_tools import build_diagnostics_tools
 from tools.earthglide_tools import build_earthglide_tools
@@ -162,6 +164,7 @@ class NuvosOrchestrator:
         self._busy_lock = threading.Lock()
         self._busy = False
         self._history: list[dict[str, Any]] = []
+        self._session_corrections = SessionCorrectionTracker()
         self._started = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_done = False
@@ -257,6 +260,7 @@ class NuvosOrchestrator:
             self._loop_thread.join(timeout=2.0)
 
     def _register_custom_tools(self) -> None:
+        self.registry.register_many(build_calc_tools())
         self.registry.register_many(build_system_tools())
         self.registry.register_many(build_diagnostics_tools())
         self.registry.register_many(build_scheduler_tools(self.memory))
@@ -715,6 +719,11 @@ class NuvosOrchestrator:
             self.tts.speak_blocking(reply, cancel_event=self._cancel_event)
         return reply
 
+    def reset_conversation(self) -> None:
+        """Clear in-memory conversation history and session-only user corrections."""
+        self._history.clear()
+        self._session_corrections.clear()
+
     def _record_turn(self, user_text: str, final_text: str) -> None:
         self._history.append({"role": "user", "content": user_text})
         self._history.append({"role": "assistant", "content": final_text})
@@ -843,10 +852,15 @@ class NuvosOrchestrator:
         if not self.mcp.is_connected:
             await self._connect_mcp_safe()
 
+        # Record explicit user corrections strictly from direct user turns (never tool outputs).
+        self._session_corrections.record_from_user_message(user_text, source="user")
+
         system_prompt = build_system_prompt(
             memory_summary=self.memory.get_context_summary(),
             macro_names=self.macros.list_macro_names(),
             spoken_language_hint=spoken_language_hint,
+            user_text=user_text,
+            session_corrections=self._session_corrections.format_for_prompt(),
         )
 
         turn_messages: list[dict[str, Any]] = list(
@@ -932,6 +946,12 @@ class NuvosOrchestrator:
                         final_text = "Cancelled."
                         break
                     output = await self._execute_single_tool(tc.name, tc.arguments)
+                    verified = verify_tool_result(tc.name, output)
+                    if not verified.get("ok") or not verified.get("verified"):
+                        output = (
+                            f"[ACTION_NOT_VERIFIED ok={verified.get('ok')} verified={verified.get('verified')}] "
+                            f"{output}"
+                        )
                     results_payload.append(
                         {"id": tc.id, "name": tc.name, "output": output}
                     )
