@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ctypes
 from ctypes import wintypes
@@ -10,7 +11,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ from typing import Any, Iterable, Protocol
 from core.control.models import (
     ALLOWED_APP_SPECS,
     DEFAULT_ALLOWED_APPS,
+    AllowedAppSpec,
     ScreenObservation,
     UIAElementInfo,
     WindowContextKind,
@@ -119,13 +123,678 @@ class ControlBackend(Protocol):
     def execute_scroll(self, direction: str, amount: int = 4) -> tuple[bool, str]: ...
 
 
-def _allowed_procs_for_app(app_key: str) -> frozenset[str]:
-    spec = ALLOWED_APP_SPECS.get(normalize_app_key(app_key or "notepad"))
+def _allowed_procs_for_app(
+    app_key: str, extra_app_specs: dict[str, AllowedAppSpec] | None = None
+) -> frozenset[str]:
+    norm = normalize_app_key(app_key or "notepad")
+    spec = ALLOWED_APP_SPECS.get(norm)
+    if spec is None and extra_app_specs:
+        spec = extra_app_specs.get(norm)
     return spec.process_names if spec else frozenset({"notepad", "notepad.exe"})
 
 
-def _proc_list_env(app_key: str) -> str:
-    return "|".join(sorted(p.removesuffix(".exe") for p in _allowed_procs_for_app(app_key)))
+def _proc_list_env(
+    app_key: str, extra_app_specs: dict[str, AllowedAppSpec] | None = None
+) -> str:
+    return "|".join(sorted(p.removesuffix(".exe") for p in _allowed_procs_for_app(app_key, extra_app_specs)))
+
+
+# Persistent private stdin/stdout JSON-lines UIA helper (ZERO network ports, token-authenticated, Job-bound).
+_UIA_PERSISTENT_WORKER_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class OlirmUiaNative {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+    [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+}
+"@
+
+$expectedToken = [string]$env:OLIRM_HELPER_TOKEN
+if (-not $expectedToken -or $expectedToken.Length -lt 16) { exit 2 }
+
+function Write-Reply($obj) {
+    $json = $obj | ConvertTo-Json -Depth 5 -Compress
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+}
+
+function Convert-El([System.Windows.Automation.AutomationElement]$el, [int]$idVal) {
+    if ($el -eq $null) { return $null }
+    try {
+        $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+        $nm = ($el.Current.Name -replace '\s+', ' ').Trim()
+        $aid = [string]$el.Current.AutomationId
+        $cls = [string]$el.Current.ClassName
+        $pwd = [bool]$el.Current.IsPassword
+        $br = $el.Current.BoundingRectangle
+        $l = 0; $t = 0; $r = 0; $b = 0
+        if (-not $br.IsEmpty -and $br.Width -gt 0 -and $br.Height -gt 0) {
+            $l = [int]$br.Left; $t = [int]$br.Top
+            $r = [int]($br.Left + $br.Width); $b = [int]($br.Top + $br.Height)
+        }
+        return [PSCustomObject]@{
+            id = $idVal; name = $nm; control_type = $ct
+            automation_id = $aid; class_name = $cls
+            is_password = $pwd; rect = @($l, $t, $r, $b)
+        }
+    } catch { return $null }
+}
+
+function Get-FgChecked($req) {
+    $lockedPid = 0
+    if ($req.locked_pid) { $lockedPid = [int]$req.locked_pid }
+    $allowedRaw = if ($req.allowed_procs) { [string]$req.allowed_procs } else { 'notepad' }
+    $allowedProcs = @($allowedRaw.Split('|') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+    $hwnd = [OlirmUiaNative]::GetForegroundWindow()
+    if ($hwnd -eq [IntPtr]::Zero) {
+        return @{ ok = $false; error = 'no_foreground_window' }
+    }
+    [uint32]$winPid = 0
+    [void][OlirmUiaNative]::GetWindowThreadProcessId($hwnd, [ref]$winPid)
+    $procName = ''
+    try {
+        $p = Get-Process -Id $winPid -ErrorAction SilentlyContinue
+        if ($p) { $procName = [string]$p.ProcessName }
+    } catch {}
+    $clsSb = New-Object System.Text.StringBuilder 256
+    [void][OlirmUiaNative]::GetClassNameW($hwnd, $clsSb, 256)
+    $winClass = $clsSb.ToString()
+    $rectObj = New-Object OlirmUiaNative+RECT
+    [void][OlirmUiaNative]::GetWindowRect($hwnd, [ref]$rectObj)
+    $winRect = @([int]$rectObj.Left, [int]$rectObj.Top, [int]$rectObj.Right, [int]$rectObj.Bottom)
+    $procBase = $procName.ToLowerInvariant() -replace '\.exe$', ''
+    if ($allowedProcs -notcontains $procBase) {
+        return @{
+            ok = $false; hwnd = [int64]$hwnd; pid = [int]$winPid
+            process_name = $procName; window_class = $winClass; window_rect = $winRect
+            error = 'foreign_process'
+        }
+    }
+    if (($lockedPid -gt 0) -and ([int]$winPid -ne $lockedPid)) {
+        return @{
+            ok = $false; hwnd = [int64]$hwnd; pid = [int]$winPid
+            process_name = $procName; window_class = $winClass; window_rect = $winRect
+            error = 'pid_mismatch'
+        }
+    }
+    return @{
+        ok = $true; hwnd = $hwnd; pid = [int]$winPid; locked_pid = $lockedPid
+        process_name = $procName; window_class = $winClass; window_rect = $winRect
+    }
+}
+
+Write-Reply ([PSCustomObject]@{ ready = $true; pid = [int]$PID })
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $trimmed = $line.Trim()
+    if (-not $trimmed) { continue }
+    $req = $null
+    try {
+        $req = $trimmed | ConvertFrom-Json
+    } catch {
+        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'invalid_json' })
+        continue
+    }
+    $tok = [string]$req.token
+    if ($tok -ne $expectedToken) {
+        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'unauthorized' })
+        continue
+    }
+    $op = [string]$req.op
+    if ($op -eq 'shutdown') {
+        Write-Reply ([PSCustomObject]@{ ok = $true; shutting_down = $true })
+        break
+    }
+    if ($op -eq 'ping') {
+        Write-Reply ([PSCustomObject]@{ ok = $true; pid = [int]$PID; pong = $true })
+        continue
+    }
+
+    $fg = Get-FgChecked $req
+    if (-not $fg.ok) {
+        Write-Reply ([PSCustomObject]$fg)
+        continue
+    }
+    $hwnd = $fg.hwnd
+    $winPid = $fg.pid
+    $lockedPid = $fg.locked_pid
+    $procName = $fg.process_name
+    $winClass = $fg.window_class
+    $winRect = $fg.window_rect
+
+    if ($op -eq 'observe' -or $op -eq 'verify_type') {
+        $focusedEl = $null
+        try {
+            $fe = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($fe -ne $null) { $focusedEl = Convert-El $fe 0 }
+        } catch {}
+        if ($op -eq 'verify_type') {
+            Write-Reply ([PSCustomObject]@{
+                ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
+                process_name = $procName; window_class = $winClass
+                focused_element = $focusedEl
+            })
+            continue
+        }
+        $lockedHwnd = [int64]0
+        if ($req.locked_hwnd) { $lockedHwnd = [int64]$req.locked_hwnd }
+        $skipTabCheck = [bool]$req.skip_tab_check
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        $winTitle = ''
+        if ($root -ne $null) { $winTitle = [string]$root.Current.Name }
+        $activeTab = ''
+        $activeTabRid = ''
+        if (-not $skipTabCheck -and $root -ne $null) {
+            try {
+                $tabCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::TabItem
+                )
+                $tabs = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+                foreach ($ti in $tabs) {
+                    try {
+                        $selPat = $null
+                        if ($ti.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+                            if ($selPat.Current.IsSelected) {
+                                $activeTab = ([string]$ti.Current.Name -replace '\s+', ' ').Trim()
+                                try { $activeTabRid = ($ti.GetRuntimeId() -join '.') } catch {}
+                                break
+                            }
+                        }
+                    } catch {}
+                }
+            } catch {}
+            $isDialogWin = ($winClass -eq '#32770') -or ($winClass -eq 'ApplicationFrameWindow_Dialog') -or (($lockedHwnd -gt 0) -and ([int64]$hwnd -ne $lockedHwnd))
+            $lockedTabRid = [string]$req.locked_tab_rid
+            if (-not $isDialogWin -and $lockedTabRid -and $activeTabRid -and ($activeTabRid -ne $lockedTabRid)) {
+                Write-Reply ([PSCustomObject]@{
+                    ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
+                    process_name = $procName; window_class = $winClass; window_title = $winTitle
+                    active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
+                    focused_element = $focusedEl; controls = @()
+                    document_text_preview = ''; document_is_blank = $false; tab_blocked = $true
+                })
+                continue
+            }
+            $allowedRaw = [string]$req.allowed_tabs
+            if ($allowedRaw -and -not $isDialogWin) {
+                $allowedList = @($allowedRaw.Split('|') | ForEach-Object { (($_ -replace '[\\/:*?"<>|]+', ' ') -replace '\s+', ' ').Trim().ToLowerInvariant() } | Where-Object { $_ })
+                $cand = if ($activeTab) { $activeTab } else { ($winTitle -replace '\s*[-\u2013\u2014]\s*Notepad\s*$', '') }
+                $cand = ($cand -replace '\.\s*(Unmodified|Modified)\.?$', '')
+                $candNorm = (($cand.Trim().TrimStart('*') -replace '[\\/:*?"<>|]+', ' ') -replace '\s+', ' ').Trim().ToLowerInvariant()
+                $candNoEll = $candNorm.TrimEnd([char]0x2026).TrimEnd('.').Trim()
+                $tabMatched = ($allowedList -contains $candNorm)
+                if (-not $tabMatched -and $candNoEll.Length -ge 4 -and ($candNorm.EndsWith([string][char]0x2026) -or $candNorm.EndsWith('...'))) {
+                    foreach ($al in $allowedList) {
+                        if ($al.StartsWith($candNoEll)) { $tabMatched = $true; break }
+                    }
+                }
+                if ($allowedList.Count -gt 0 -and -not $tabMatched) {
+                    Write-Reply ([PSCustomObject]@{
+                        ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
+                        process_name = $procName; window_class = $winClass; window_title = $winTitle
+                        active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
+                        focused_element = $focusedEl; controls = @()
+                        document_text_preview = ''; document_is_blank = $false; tab_blocked = $true
+                    })
+                    continue
+                }
+            }
+        }
+        $controls = @()
+        $docPreview = ''
+        $docIsBlank = $false
+        $foundDoc = $false
+        if ($root -ne $null) {
+            $wanted = @('Document','Edit','Button','CheckBox','RadioButton','ComboBox','ListItem','SplitButton','Text')
+            $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $idx = 1
+            foreach ($el in $all) {
+                if ($idx -gt 80) { break }
+                try {
+                    if ($el.Current.IsOffscreen) { continue }
+                    $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+                    if ($wanted -notcontains $ct) { continue }
+                    $converted = Convert-El $el $idx
+                    if ($converted -eq $null) { continue }
+                    if (($converted.rect[2] - $converted.rect[0]) -le 0 -or ($converted.rect[3] - $converted.rect[1]) -le 0) { continue }
+                    $controls += $converted
+                    $idx++
+                    if (-not $foundDoc -and ($ct -eq 'Document' -or ($ct -eq 'Edit' -and $converted.class_name -match 'RichEdit|Edit'))) {
+                        $foundDoc = $true
+                        $tp = $null
+                        if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+                            $rawDoc = [string]$tp.DocumentRange.GetText(1500)
+                            $docIsBlank = ([string]::IsNullOrWhiteSpace($rawDoc))
+                            $docPreview = $rawDoc
+                        } else {
+                            $vp = $null
+                            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                                $rawDoc = [string]$vp.Current.Value
+                                if ($rawDoc.Length -gt 1500) { $rawDoc = $rawDoc.Substring(0, 1500) }
+                                $docIsBlank = ([string]::IsNullOrWhiteSpace($rawDoc))
+                                $docPreview = $rawDoc
+                            }
+                        }
+                    } elseif (-not $foundDoc -and $converted.automation_id -eq 'CalculatorResults') {
+                        $docPreview = $converted.name
+                        $docIsBlank = ([string]::IsNullOrWhiteSpace($docPreview))
+                        $foundDoc = $true
+                    }
+                } catch {}
+            }
+        }
+        Write-Reply ([PSCustomObject]@{
+            ok = $true; hwnd = [int64]$hwnd; pid = [int]$winPid
+            process_name = $procName; window_class = $winClass; window_title = $winTitle
+            active_tab_title = $activeTab; active_tab_rid = $activeTabRid; window_rect = $winRect
+            focused_element = $focusedEl; controls = $controls
+            document_text_preview = $docPreview; document_is_blank = $docIsBlank; tab_blocked = $false
+        })
+        continue
+    }
+
+    if ($op -eq 'read_focused_text') {
+        $fe = $null
+        try { $fe = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}
+        if ($fe -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'focused_element_unknown' }); continue }
+        if ([bool]$fe.Current.IsPassword) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' }); continue }
+        $targetEl = $fe
+        $tp = $null; $vp = $null
+        if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp) -and
+            -not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            if ($root -ne $null) {
+                $docCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::Document
+                )
+                $docEl = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+                if ($docEl -ne $null -and -not [bool]$docEl.Current.IsPassword) { $targetEl = $docEl }
+            }
+        }
+        $tp = $null
+        if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            Write-Reply ([PSCustomObject]@{ ok = $true; text = [string]$tp.DocumentRange.GetText(100000); source = 'text_pattern' })
+            continue
+        }
+        $vp = $null
+        if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            Write-Reply ([PSCustomObject]@{ ok = $true; text = [string]$vp.Current.Value; source = 'value_pattern' })
+            continue
+        }
+        $feClass = ''; $feHwndVal = 0
+        try { $feClass = [string]$fe.Current.ClassName; $feHwndVal = [int64]$fe.Current.NativeWindowHandle } catch {}
+        if (($feClass -eq 'Edit') -and ($feHwndVal -gt 0)) {
+            $feHwnd = [IntPtr]$feHwndVal
+            [uint32]$fePid = 0
+            [void][OlirmUiaNative]::GetWindowThreadProcessId($feHwnd, [ref]$fePid)
+            if (($lockedPid -eq 0) -or ([int]$fePid -eq $lockedPid)) {
+                $style = [OlirmUiaNative]::GetWindowLongW($feHwnd, -16)
+                if (($style -band 0x0020) -ne 0) {
+                    Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' })
+                    continue
+                }
+                $len = [int][OlirmUiaNative]::SendMessageW($feHwnd, 0x000E, [IntPtr]::Zero, [IntPtr]::Zero)
+                if ($len -ge 0 -and $len -le 4096) {
+                    $cap = $len + 1
+                    $sb = New-Object System.Text.StringBuilder $cap
+                    [void][OlirmUiaNative]::SendMessageW($feHwnd, 0x000D, [IntPtr]$cap, $sb)
+                    Write-Reply ([PSCustomObject]@{ ok = $true; text = $sb.ToString(); source = 'win32_wm_gettext' })
+                    continue
+                }
+            }
+        }
+        Write-Reply ([PSCustomObject]@{ ok = $false; error = 'uia_unreadable' })
+        continue
+    }
+
+    if ($op -eq 'set_value') {
+        $appendMode = [bool]$req.append_mode
+        $b64 = [string]$req.text_b64
+        $newText = ''
+        try {
+            $bytes = [System.Convert]::FromBase64String($b64)
+            $newText = [System.Text.Encoding]::UTF8.GetString($bytes)
+        } catch {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'invalid_text_payload' })
+            continue
+        }
+        $fe = $null
+        try { $fe = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}
+        if ($fe -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'focused_element_unknown' }); continue }
+        if ([bool]$fe.Current.IsPassword) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' }); continue }
+        $targetEl = $fe
+        $vp = $null
+        if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and $appendMode) {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            if ($root -ne $null) {
+                $docCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::Document
+                )
+                $docEl = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+                if ($docEl -ne $null -and -not [bool]$docEl.Current.IsPassword) { $targetEl = $docEl }
+            }
+        }
+        $vp = $null
+        if (-not $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'value_pattern_unavailable' })
+            continue
+        }
+        if ([bool]$vp.Current.IsReadOnly) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'control_read_only' }); continue }
+        $targetVal = $newText
+        if ($appendMode) {
+            $existing = ''
+            $tp = $null
+            if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+                $existing = [string]$tp.DocumentRange.GetText(100000)
+            } else {
+                $existing = [string]$vp.Current.Value
+            }
+            $targetVal = $existing + $newText
+        }
+        try {
+            $vp.SetValue($targetVal)
+            Write-Reply ([PSCustomObject]@{ ok = $true; chars = $newText.Length; method = 'uia_value_pattern' })
+        } catch {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'set_value_failed' })
+        }
+        continue
+    }
+
+    if ($op -eq 'invoke_control') {
+        $targetName = [string]$req.name
+        $targetAid = [string]$req.automation_id
+        if (-not $targetName -and -not $targetAid) {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'missing_target_name' })
+            continue
+        }
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'no_root' }); continue }
+        $conds = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
+        if ($targetName) {
+            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetName)))
+        }
+        if ($targetAid) {
+            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetAid)))
+        }
+        $searchCond = if ($conds.Count -eq 1) { $conds[0] } else { New-Object System.Windows.Automation.AndCondition($conds.ToArray()) }
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $searchCond)
+        if ($el -eq $null) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'control_not_found' }); continue }
+        if ([bool]$el.Current.IsPassword) { Write-Reply ([PSCustomObject]@{ ok = $false; error = 'password_field' }); continue }
+        $inv = $null
+        if (-not $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
+            Write-Reply ([PSCustomObject]@{ ok = $false; error = 'invoke_pattern_unavailable' })
+            continue
+        }
+        $inv.Invoke()
+        Write-Reply ([PSCustomObject]@{ ok = $true; method = 'uia_invoke' })
+        continue
+    }
+
+    Write-Reply ([PSCustomObject]@{ ok = $false; error = 'unknown_op' })
+}
+"""
+
+
+def _bind_process_to_kill_on_close_job(proc_pid: int) -> int:
+    """Bind child process to a Windows Job Object with KILL_ON_JOB_CLOSE so it always exits with Olirm."""
+    if sys.platform != "win32" or not proc_pid:
+        return 0
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return 0
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok_set = kernel32.SetInformationJobObject(
+            ctypes.c_void_p(job),
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok_set:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return 0
+        hproc = kernel32.OpenProcess(0x0101, False, int(proc_pid))  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        if not hproc:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return 0
+        ok_assign = kernel32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(hproc))
+        kernel32.CloseHandle(ctypes.c_void_p(hproc))
+        if not ok_assign:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return 0
+        return int(job)
+    except Exception:
+        return 0
+
+
+class PersistentUIAWorker:
+    """Private anonymous-pipe persistent UIA helper (zero network ports, token-checked, Job-bound)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._job_handle: int = 0
+        self._token: str = ""
+        self._reply_q: queue.Queue[str | None] = queue.Queue()
+        self._reader_thread: threading.Thread | None = None
+        self._closed = False
+        atexit.register(self.close)
+
+    @property
+    def pid(self) -> int:
+        p = self._proc
+        return int(p.pid) if (p is not None and p.poll() is None) else 0
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _start_locked(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        if self.is_alive():
+            return True
+        self._cleanup_locked()
+        self._token = secrets.token_hex(32)
+        env = os.environ.copy()
+        env["OLIRM_HELPER_TOKEN"] = self._token
+        self._reply_q = queue.Queue()
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_PERSISTENT_WORKER_PS],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            logger.debug("PersistentUIAWorker spawn failed (%s)", type(exc).__name__)
+            return False
+
+        self._proc = proc
+        self._job_handle = _bind_process_to_kill_on_close_job(proc.pid)
+
+        def _reader(stream: Any, q: queue.Queue[str | None]) -> None:
+            try:
+                for line in stream:
+                    q.put(line)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        rt = threading.Thread(
+            target=_reader,
+            args=(proc.stdout, self._reply_q),
+            name="olirm-uia-helper-reader",
+            daemon=True,
+        )
+        rt.start()
+        self._reader_thread = rt
+
+        try:
+            ready_line = self._reply_q.get(timeout=15.0)
+            if not ready_line:
+                self._cleanup_locked()
+                return False
+            ready_data = json.loads(ready_line.strip())
+            if not isinstance(ready_data, dict) or not ready_data.get("ready"):
+                self._cleanup_locked()
+                return False
+        except Exception:
+            self._cleanup_locked()
+            return False
+        self._closed = False
+        return True
+
+    def request(self, payload: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"ok": False, "error": "windows_only"}
+        with self._lock:
+            for attempt in range(2):
+                if not self._start_locked():
+                    return {"ok": False, "error": "uia_helper_start_failed"}
+                proc = self._proc
+                if proc is None or proc.stdin is None:
+                    return {"ok": False, "error": "uia_helper_pipe_closed"}
+                msg = dict(payload)
+                msg.setdefault("token", self._token)
+                try:
+                    # Drain any stale line before sending
+                    while not self._reply_q.empty():
+                        try:
+                            self._reply_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    reply_line = self._reply_q.get(timeout=timeout)
+                    if reply_line is None:
+                        self._cleanup_locked()
+                        if attempt == 0:
+                            continue
+                        return {"ok": False, "error": "uia_helper_exited"}
+                    raw = reply_line.strip()
+                    if not raw:
+                        return {"ok": False, "error": "uia_empty_output"}
+                    data = json.loads(raw)
+                    return data if isinstance(data, dict) else {"ok": False, "error": "uia_invalid_json"}
+                except queue.Empty:
+                    self._cleanup_locked()
+                    return {"ok": False, "error": "uia_helper_timeout"}
+                except Exception as exc:
+                    self._cleanup_locked()
+                    if attempt == 0:
+                        continue
+                    return {"ok": False, "error": type(exc).__name__}
+            return {"ok": False, "error": "uia_helper_failed"}
+
+    def _cleanup_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    try:
+                        proc.stdin.write(json.dumps({"op": "shutdown", "token": self._token}) + "\n")
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.8)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                if proc.stdout and not proc.stdout.closed:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        if self._job_handle and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._job_handle))
+            except Exception:
+                pass
+        self._job_handle = 0
+        self._token = ""
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cleanup_locked()
 
 
 _UIA_READ_FOCUSED_TEXT_PS = r"""
@@ -689,6 +1358,11 @@ class WindowsControlBackend:
 
     def __init__(self) -> None:
         self.last_locked_tab_rid: str = ""
+        self._uia_worker = PersistentUIAWorker()
+
+    def close(self) -> None:
+        """Shut down the persistent private-pipe UIA helper cleanly."""
+        self._uia_worker.close()
 
     def get_foreground_info(self) -> ForegroundInfo:
         if sys.platform != "win32":
@@ -774,18 +1448,12 @@ class WindowsControlBackend:
         allowed_tabs: Iterable[str] = (),
         locked_tab_rid: str = "",
         active_app_key: str = "notepad",
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
         timeout: float = 12.0,
     ) -> dict[str, Any]:
         if sys.platform != "win32":
             return {"ok": False, "error": "windows_only"}
         app_key = normalize_app_key(active_app_key or "notepad")
-        env = os.environ.copy()
-        env["OLIRM_MODE"] = mode
-        env["OLIRM_LOCKED_PID"] = str(int(locked_pid)) if locked_pid else "0"
-        env["OLIRM_LOCKED_HWND"] = str(int(locked_hwnd)) if locked_hwnd else "0"
-        env["OLIRM_LOCKED_TAB_RID"] = str(locked_tab_rid or "").strip()
-        env["OLIRM_ALLOWED_PROCS"] = _proc_list_env(app_key)
-        env["OLIRM_SKIP_TAB_CHECK"] = "0" if app_key == "notepad" else "1"
         cleaned_tabs = [
             re.sub(
                 r"\.\s*(?:Unmodified|Modified)\.?$",
@@ -798,31 +1466,30 @@ class WindowsControlBackend:
             .lower()
             for t in allowed_tabs
         ]
-        env["OLIRM_ALLOWED_TABS"] = "|".join(t for t in cleaned_tabs if t)
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_OBSERVE_PS],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            raw = (proc.stdout or "").strip()
-            if not raw:
-                return {"ok": False, "error": "uia_empty_output"}
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else {"ok": False, "error": "uia_invalid_json"}
-        except Exception as exc:
-            logger.debug("Olirm Control UIA call failed (%s)", type(exc).__name__)
-            return {"ok": False, "error": type(exc).__name__}
+        return self._uia_worker.request(
+            {
+                "op": "verify_type" if mode == "verify_type" else "observe",
+                "locked_pid": int(locked_pid) if locked_pid else 0,
+                "locked_hwnd": int(locked_hwnd) if locked_hwnd else 0,
+                "locked_tab_rid": str(locked_tab_rid or "").strip(),
+                "allowed_procs": _proc_list_env(app_key, extra_app_specs),
+                "skip_tab_check": app_key != "notepad",
+                "allowed_tabs": "|".join(t for t in cleaned_tabs if t),
+            },
+            timeout=timeout,
+        )
 
-    def open_allowed_app(self, app_key: str) -> tuple[bool, int, int, str, str]:
-        """Launch or focus an allowlisted Stage 1 app (notepad, calculator, paint)."""
+    def open_allowed_app(
+        self,
+        app_key: str,
+        *,
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
+    ) -> tuple[bool, int, int, str, str]:
+        """Launch or focus an allowlisted Stage 1 app (or session-approved unlisted app)."""
         key = normalize_app_key(app_key)
         if key == "notepad":
             return self.open_fresh_blank_notepad_tab()
-        spec = ALLOWED_APP_SPECS.get(key)
+        spec = ALLOWED_APP_SPECS.get(key) or (extra_app_specs.get(key) if extra_app_specs else None)
         if spec is None:
             return (False, 0, 0, "", f"Unsupported app '{app_key}'.")
         if sys.platform != "win32":
@@ -928,6 +1595,7 @@ class WindowsControlBackend:
         locked_tab_rid: str = "",
         active_app_key: str = "notepad",
         allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> ScreenObservation:
         app_key = normalize_app_key(active_app_key or "notepad")
         allowed_list: list[str] = []
@@ -950,6 +1618,7 @@ class WindowsControlBackend:
             allowed_tabs=allowed_list if (app_key == "notepad" and locked_tab_name) else (),
             locked_tab_rid=locked_tab_rid if app_key == "notepad" else "",
             active_app_key=app_key,
+            extra_app_specs=extra_app_specs,
             timeout=12.0,
         )
         obs = ScreenObservation(observed_at=time.time(), observation_mode="uia", app_key=app_key)
@@ -992,17 +1661,24 @@ class WindowsControlBackend:
             locked_tab_rid=locked_tab_rid,
             active_app_key=app_key,
             allowed_apps=allowed_apps,
+            extra_app_specs=extra_app_specs,
         )
         return obs
 
     def verify_before_type(
-        self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"
+        self,
+        *,
+        locked_pid: int,
+        locked_hwnd: int,
+        active_app_key: str = "notepad",
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> tuple[bool, str, UIAElementInfo | None]:
         data = self._run_uia_ps(
             mode="verify_type",
             locked_pid=locked_pid,
             locked_hwnd=locked_hwnd,
             active_app_key=active_app_key,
+            extra_app_specs=extra_app_specs,
             timeout=10.0,
         )
         if not data.get("ok"):
@@ -1015,33 +1691,27 @@ class WindowsControlBackend:
         return (True, "ok", fe)
 
     def read_focused_text(
-        self, *, locked_pid: int, locked_hwnd: int, active_app_key: str = "notepad"
+        self,
+        *,
+        locked_pid: int,
+        locked_hwnd: int,
+        active_app_key: str = "notepad",
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> tuple[bool, str, str]:
-        """Read text strictly from the focused non-password element for verification."""
+        """Read text strictly from the focused non-password element via persistent private-pipe helper."""
         if sys.platform != "win32":
             return (False, "", "windows_only")
-        env = os.environ.copy()
-        env["OLIRM_LOCKED_PID"] = str(int(locked_pid))
-        env["OLIRM_ALLOWED_PROCS"] = _proc_list_env(active_app_key)
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_READ_FOCUSED_TEXT_PS],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=12.0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            raw = (proc.stdout or "").strip()
-            if not raw:
-                return (False, "", "uia_empty_output")
-            data = json.loads(raw)
-            if not isinstance(data, dict) or not data.get("ok"):
-                return (False, "", str((data or {}).get("error") or "uia_unreadable"))
-            return (True, str(data.get("text") or ""), "ok")
-        except Exception as exc:
-            logger.debug("Olirm Control read_focused_text failed (%s)", type(exc).__name__)
-            return (False, "", type(exc).__name__)
+        data = self._uia_worker.request(
+            {
+                "op": "read_focused_text",
+                "locked_pid": int(locked_pid),
+                "allowed_procs": _proc_list_env(active_app_key, extra_app_specs),
+            },
+            timeout=10.0,
+        )
+        if not isinstance(data, dict) or not data.get("ok"):
+            return (False, "", str((data or {}).get("error") or "uia_unreadable"))
+        return (True, str(data.get("text") or ""), "ok")
 
     def capture_window_screenshot_fallback(
         self,
@@ -1098,37 +1768,27 @@ class WindowsControlBackend:
         automation_id: str = "",
         locked_pid: int,
         active_app_key: str = "notepad",
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> tuple[bool, str]:
-        """Invoke a UIA control directly via InvokePattern (DPI-independent, fail-closed)."""
+        """Invoke a UIA control directly via persistent private-pipe helper (DPI-independent, fail-closed)."""
         if sys.platform != "win32":
             return (False, "windows_only")
         if not name and not automation_id:
             return (False, "missing_target_name")
-        env = os.environ.copy()
-        env["OLIRM_LOCKED_PID"] = str(int(locked_pid))
-        env["OLIRM_ALLOWED_PROCS"] = _proc_list_env(active_app_key)
-        env["OLIRM_TARGET_NAME"] = str(name or "")
-        env["OLIRM_TARGET_TYPE"] = str(control_type or "")
-        env["OLIRM_TARGET_AID"] = str(automation_id or "")
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_INVOKE_CONTROL_PS],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=12.0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            raw = (proc.stdout or "").strip()
-            if not raw:
-                return (False, "uia_empty_output")
-            data = json.loads(raw)
-            if isinstance(data, dict) and data.get("ok"):
-                return (True, "ok")
-            return (False, str((data or {}).get("error") or "invoke_failed"))
-        except Exception as exc:
-            logger.debug("Olirm Control UIA Invoke failed (%s)", type(exc).__name__)
-            return (False, type(exc).__name__)
+        data = self._uia_worker.request(
+            {
+                "op": "invoke_control",
+                "locked_pid": int(locked_pid),
+                "allowed_procs": _proc_list_env(active_app_key, extra_app_specs),
+                "name": str(name or ""),
+                "control_type": str(control_type or ""),
+                "automation_id": str(automation_id or ""),
+            },
+            timeout=10.0,
+        )
+        if isinstance(data, dict) and data.get("ok"):
+            return (True, "ok")
+        return (False, str((data or {}).get("error") or "invoke_failed"))
 
     def execute_click(self, x: int, y: int) -> tuple[bool, str]:
         try:
@@ -1230,42 +1890,34 @@ class WindowsControlBackend:
         chunk_delay: float = 0.02,
         append: bool = True,
         active_app_key: str = "notepad",
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> tuple[bool, int, str]:
-        """Type via UIA ValuePattern.SetValue first (exact, layout-independent), with SendInput fallback."""
+        """Type via persistent helper ValuePattern.SetValue first (exact, layout-independent), with SendInput fallback."""
         if stop_event.is_set():
             return (False, 0, "stopped")
         if sys.platform != "win32":
             return (False, 0, "windows_only")
 
         fg = self.get_foreground_info()
-        if fg.process_name.lower() not in _allowed_procs_for_app(active_app_key) or fg.pid != locked_pid:
+        if fg.process_name.lower() not in _allowed_procs_for_app(active_app_key, extra_app_specs) or fg.pid != locked_pid:
             return (False, 0, "focus_lost")
 
         norm = normalize_line_endings(text)
-        env = os.environ.copy()
-        env["OLIRM_LOCKED_PID"] = str(int(locked_pid))
-        env["OLIRM_ALLOWED_PROCS"] = _proc_list_env(active_app_key)
-        env["OLIRM_APPEND_MODE"] = "1" if append else "0"
-        env["OLIRM_TEXT_B64"] = base64.b64encode(norm.encode("utf-8")).decode("ascii")
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _UIA_SET_VALUE_PS],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=12.0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            raw = (proc.stdout or "").strip()
-            if raw:
-                data = json.loads(raw)
-                if isinstance(data, dict) and data.get("ok"):
-                    return (True, len(norm), "ok")
-                err_code = str((data or {}).get("error") or "set_value_failed")
-                if err_code in {"foreign_process", "pid_mismatch", "password_field", "focused_element_unknown"}:
-                    return (False, 0, "focus_lost" if err_code in {"foreign_process", "pid_mismatch"} else err_code)
-        except Exception as exc:
-            logger.debug("UIA SetValue exception (%s); trying SendInput fallback", type(exc).__name__)
+        data = self._uia_worker.request(
+            {
+                "op": "set_value",
+                "locked_pid": int(locked_pid),
+                "allowed_procs": _proc_list_env(active_app_key, extra_app_specs),
+                "append_mode": bool(append),
+                "text_b64": base64.b64encode(norm.encode("utf-8")).decode("ascii"),
+            },
+            timeout=10.0,
+        )
+        if isinstance(data, dict) and data.get("ok"):
+            return (True, len(norm), "ok")
+        err_code = str((data or {}).get("error") or "set_value_failed")
+        if err_code in {"foreign_process", "pid_mismatch", "password_field", "focused_element_unknown"}:
+            return (False, 0, "focus_lost" if err_code in {"foreign_process", "pid_mismatch"} else err_code)
 
         return self._send_unicode_fallback(
             norm,

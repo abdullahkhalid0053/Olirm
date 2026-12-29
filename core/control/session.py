@@ -15,6 +15,7 @@ from core.control.action_log import ControlActionLog
 from core.control.models import (
     ALLOWED_APP_SPECS,
     AllowedAction,
+    AllowedAppSpec,
     ControlConfig,
     ControlSnapshot,
     ControlState,
@@ -28,6 +29,7 @@ from core.control.models import (
 from core.control.planner import ControlPlanner
 from core.control.policy import (
     ControlPolicy,
+    is_blocked_app_or_window,
     normalize_app_key,
     normalize_shortcut,
     unsaved_tab_title_from_text,
@@ -77,6 +79,7 @@ class ControlSessionManager:
         self._highlight_label = ""
 
         self._active_app_key = "notepad"
+        self._session_approved_apps: dict[str, AllowedAppSpec] = {}
         self._locked_pid: int | None = None
         self._locked_hwnd: int | None = None
         self._locked_tab_name = ""
@@ -131,12 +134,15 @@ class ControlSessionManager:
             with self._lock:
                 self._overlay_hwnds.discard(h)
 
+    def _effective_allowed_apps(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.config.allowed_apps, *self._session_approved_apps.keys())))
+
     def _active_target_label(self) -> str:
-        spec = ALLOWED_APP_SPECS.get(self._active_app_key)
+        spec = ALLOWED_APP_SPECS.get(self._active_app_key) or self._session_approved_apps.get(self._active_app_key)
         return spec.display_name if spec else (self._active_app_key or "Olirm Control")
 
     def _active_allowed_procs(self) -> frozenset[str]:
-        spec = ALLOWED_APP_SPECS.get(self._active_app_key)
+        spec = ALLOWED_APP_SPECS.get(self._active_app_key) or self._session_approved_apps.get(self._active_app_key)
         return spec.process_names if spec else frozenset({"notepad", "notepad.exe"})
 
     def snapshot(self) -> ControlSnapshot:
@@ -274,6 +280,7 @@ class ControlSessionManager:
             self._started_monotonic = time.monotonic()
             self._stop_reason = ""
             self._active_app_key = chosen_app
+            self._session_approved_apps.clear()
             self._status_detail = f"Opening {chosen_app}..."
             self._observation_mode = "uia"
             self._last_disclosure = None
@@ -341,6 +348,8 @@ class ControlSessionManager:
                 self._handoff_reason = ""
                 self._highlight_rect = None
                 self._highlight_label = ""
+            # Session-approved unlisted apps ALWAYS expire immediately when the session stops.
+            self._session_approved_apps.clear()
         if was_running and self._action_log is not None:
             self._action_log.append(
                 step_no=self._step_count,
@@ -523,19 +532,26 @@ class ControlSessionManager:
                 )
         finally:
             self._stop_event.set()
+            with self._lock:
+                self._session_approved_apps.clear()
             try:
                 loop.close()
             except Exception:
                 pass
 
     def _open_and_lock_app(self, app_key: str) -> tuple[bool, str]:
-        """Open/focus an allowlisted app and update lock state atomically."""
-        if app_key not in self.config.allowed_apps:
+        """Open/focus an allowlisted app (or current-session approved app) and update lock state atomically."""
+        if app_key not in self._effective_allowed_apps():
             return (False, f"'{app_key}' is not in the approved apps list.")
         # Temporarily clear locked_pid so watchdog does not kill us during an approved switch
         with self._lock:
             self._locked_pid = None
-        ok, hwnd, pid, label, err = self.backend.open_allowed_app(app_key)
+        if app_key in self._session_approved_apps:
+            ok, hwnd, pid, label, err = self.backend.open_allowed_app(
+                app_key, extra_app_specs=dict(self._session_approved_apps)
+            )
+        else:
+            ok, hwnd, pid, label, err = self.backend.open_allowed_app(app_key)
         if not ok or not pid or not hwnd:
             return (False, err or f"Unable to open {app_key}.")
         with self._lock:
@@ -605,16 +621,22 @@ class ControlSessionManager:
                 self._step_count = step_no
             self._set_state(ControlState.OBSERVING, f"Step {step_no}/{self.config.max_steps}: Observing {self._active_target_label()} via UIA...")
 
-            obs = self.backend.observe_uia(
-                locked_pid=self._locked_pid,
-                locked_hwnd=self._locked_hwnd,
-                locked_tab_name=self._locked_tab_name,
-                allowed_saved_basenames=self._allowed_saved_basenames,
-                allowed_unsaved_labels=self._allowed_unsaved_labels,
-                locked_tab_rid=self._locked_tab_rid,
-                active_app_key=self._active_app_key,
-                allowed_apps=self.config.allowed_apps,
-            )
+            step_t0 = time.monotonic()
+            t_obs0 = time.monotonic()
+            obs_kwargs: dict[str, Any] = {
+                "locked_pid": self._locked_pid,
+                "locked_hwnd": self._locked_hwnd,
+                "locked_tab_name": self._locked_tab_name,
+                "allowed_saved_basenames": self._allowed_saved_basenames,
+                "allowed_unsaved_labels": self._allowed_unsaved_labels,
+                "locked_tab_rid": self._locked_tab_rid,
+                "active_app_key": self._active_app_key,
+                "allowed_apps": self._effective_allowed_apps(),
+            }
+            if self._session_approved_apps:
+                obs_kwargs["extra_app_specs"] = dict(self._session_approved_apps)
+            obs = self.backend.observe_uia(**obs_kwargs)
+            observe_ms = int((time.monotonic() - t_obs0) * 1000)
             if self._stop_event.is_set():
                 return
             if self._redirect_event.is_set():
@@ -723,7 +745,8 @@ class ControlSessionManager:
                 allowed_unsaved_labels=self._allowed_unsaved_labels,
                 locked_tab_rid=self._locked_tab_rid,
                 active_app_key=self._active_app_key,
-                allowed_apps=self.config.allowed_apps,
+                allowed_apps=self._effective_allowed_apps(),
+                extra_app_specs=dict(self._session_approved_apps),
                 last_shortcut=self._last_shortcut,
                 confirmed=False,
             )
@@ -742,6 +765,8 @@ class ControlSessionManager:
                 "policy_reason": decision.reason,
                 "policy_category": decision.category,
                 "duration_ms": plan_ms,
+                "observe_ms": observe_ms,
+                "plan_ms": plan_ms,
             }
             if inj_warnings:
                 base_log_fields["injection_warning"] = ",".join(inj_warnings)
@@ -814,13 +839,28 @@ class ControlSessionManager:
                     allowed_unsaved_labels=self._allowed_unsaved_labels,
                     locked_tab_rid=self._locked_tab_rid,
                     active_app_key=self._active_app_key,
-                    allowed_apps=self.config.allowed_apps,
+                    allowed_apps=self._effective_allowed_apps(),
+                    extra_app_specs=dict(self._session_approved_apps),
                     last_shortcut=self._last_shortcut,
                     confirmed=True,
                 )
                 if decision.outcome != PolicyOutcome.ALLOW:
                     log.append(**base_log_fields, phase="policy_block_after_confirm", user_confirmed=True, result_ok=False)
                     continue
+                if decision.category == "approve_new_app" and decision.resolved_app_path:
+                    raw_target = str(proposal.params.get("app") or "").strip()
+                    if is_blocked_app_or_window(app_name=raw_target, resolved_path=decision.resolved_app_path):
+                        log.append(**base_log_fields, phase="policy_block_after_confirm", user_confirmed=True, result_ok=False)
+                        continue
+                    exe_base = Path(decision.resolved_app_path).name.lower()
+                    app_key = normalize_app_key(exe_base)
+                    with self._lock:
+                        self._session_approved_apps[app_key] = AllowedAppSpec(
+                            key=app_key,
+                            display_name=Path(decision.resolved_app_path).stem,
+                            launch_exe=decision.resolved_app_path,
+                            process_names=frozenset({exe_base, exe_base.removesuffix(".exe")}),
+                        )
 
             action_enum = AllowedAction(proposal.action)
             if action_enum == AllowedAction.FINISH:
@@ -881,7 +921,12 @@ class ControlSessionManager:
             if self._redirect_event.is_set():
                 continue
 
+            t_exec0 = time.monotonic()
             ok_exec, exec_summary, extra_log = self._execute_action(action_enum, proposal, obs, decision, step_no)
+            exec_ms = int((time.monotonic() - t_exec0) * 1000)
+            step_duration_ms = int((time.monotonic() - step_t0) * 1000)
+            extra_log["exec_ms"] = exec_ms
+            extra_log["step_duration_ms"] = step_duration_ms
             log.append(**base_log_fields, **extra_log, phase="execute", user_confirmed=user_confirmed, result_ok=ok_exec)
             self._record_step(
                 step_no=step_no,

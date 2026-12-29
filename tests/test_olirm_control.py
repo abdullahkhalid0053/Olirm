@@ -515,10 +515,20 @@ class OlirmControlStage1Tests(unittest.TestCase):
                 d = pol.evaluate(StepProposal("open_app", {"app": app}), obs, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", save_dir=save_dir)
                 self.assertEqual(d.outcome, PolicyOutcome.ALLOW, f"Expected ALLOW for {app}, got {d}")
 
-            # Unlisted ordinary app -> ASK_USER (requires approval)
-            d_other = pol.evaluate(StepProposal("open_app", {"app": "WordPad"}), obs, locked_pid=4242, locked_hwnd=1001, locked_tab_name="Untitled", save_dir=save_dir)
+            # Unlisted ordinary app -> ASK_USER with real executable path & session-only prompt
+            d_other = pol.evaluate(
+                StepProposal("open_app", {"app": "charmap"}),
+                obs,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                path_resolver=lambda _name: r"C:\Windows\System32\charmap.exe",
+            )
             self.assertEqual(d_other.outcome, PolicyOutcome.ASK_USER)
             self.assertEqual(d_other.category, "approve_new_app")
+            self.assertIn(r"C:\Windows\System32\charmap.exe", d_other.reason)
+            self.assertIn("session only", d_other.reason.lower())
 
             # Hard-blocked apps (Rule #2) -> BLOCK even when confirmed=True!
             for blocked in ("powershell", "cmd", "Windows Terminal", "bash", "Run box", "chrome", "msedge", "firefox", "outlook", "gmail", "whatsapp", "telegram", "discord", "slack", "teams", "1password", "bitwarden", "Windows Settings", "regedit"):
@@ -603,6 +613,201 @@ class OlirmControlStage1Tests(unittest.TestCase):
             if "skydive" in text.lower():
                 bad_hits.append(str(path.relative_to(ROOT)))
         self.assertEqual(bad_hits, [], f"Found leftover 'skydive' references in: {bad_hits}")
+
+    def test_18_unlisted_app_shows_real_path_and_never_overrides_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pol = ControlPolicy()
+            obs = _notepad_obs()
+            save_dir = Path(td)
+
+            # Unresolvable unlisted app -> fail-closed BLOCK
+            d_missing = pol.evaluate(
+                StepProposal("open_app", {"app": "NoSuchDemoApp999"}),
+                obs,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                path_resolver=lambda _name: None,
+            )
+            self.assertEqual(d_missing.outcome, PolicyOutcome.BLOCK)
+            self.assertEqual(d_missing.category, "unverified_app_path")
+
+            # Valid unlisted app -> ASK_USER showing real path + session-only notice
+            fake_real_path = r"C:\Windows\System32\charmap.exe"
+            d_ask = pol.evaluate(
+                StepProposal("open_app", {"app": "charmap"}),
+                obs,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                path_resolver=lambda _name: fake_real_path,
+            )
+            self.assertEqual(d_ask.outcome, PolicyOutcome.ASK_USER)
+            self.assertEqual(d_ask.category, "approve_new_app")
+            self.assertEqual(d_ask.resolved_app_path, fake_real_path)
+            self.assertIn(fake_real_path, d_ask.reason)
+            self.assertIn("session only", d_ask.reason.lower())
+
+            # Hard-blocked apps (including full paths & disguised alias resolving to blocked exe)
+            # can NEVER be overridden even with confirmed=True or if injected into allowed_apps!
+            for blocked in (
+                "powershell",
+                "cmd.exe",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r"C:\Windows\System32\cmd.exe",
+                "chrome",
+                "outlook",
+                "whatsapp",
+            ):
+                d_blk = pol.evaluate(
+                    StepProposal("open_app", {"app": blocked}),
+                    obs,
+                    locked_pid=4242,
+                    locked_hwnd=1001,
+                    locked_tab_name="Untitled",
+                    save_dir=save_dir,
+                    allowed_apps=("notepad", "calculator", "paint", blocked),
+                    confirmed=True,
+                )
+                self.assertEqual(d_blk.outcome, PolicyOutcome.BLOCK, f"Blocked app {blocked} must never be allowed")
+
+            # Disguised friendly name resolving to powershell.exe -> STILL BLOCK even with confirmed=True
+            d_disguised = pol.evaluate(
+                StepProposal("open_app", {"app": "TotallyHarmlessTool"}),
+                obs,
+                locked_pid=4242,
+                locked_hwnd=1001,
+                locked_tab_name="Untitled",
+                save_dir=save_dir,
+                path_resolver=lambda _name: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                confirmed=True,
+            )
+            self.assertEqual(d_disguised.outcome, PolicyOutcome.BLOCK)
+            self.assertEqual(d_disguised.category, "blocked_app")
+
+    def test_19_unlisted_app_approval_is_session_only(self) -> None:
+        from unittest.mock import patch
+        from core.control.policy import ControlPolicy
+
+        with tempfile.TemporaryDirectory() as td:
+            save_dir, logs_dir = Path(td) / "s", Path(td) / "l"
+            fake_exe = r"C:\Windows\System32\charmap.exe"
+
+            class _ApproveBackend(FakeBackend):
+                def open_allowed_app(self, app_key: str, *, extra_app_specs=None):
+                    if app_key == "charmap" and extra_app_specs and "charmap" in extra_app_specs:
+                        self.opened_apps.append(app_key)
+                        self.fg = ForegroundInfo(hwnd=2002, pid=5151, process_name="charmap.exe", window_class="CharmapWnd")
+                        return (True, 2002, 5151, "charmap", "")
+                    return super().open_allowed_app(app_key)
+
+                def observe_uia(self, **kwargs):
+                    if kwargs.get("active_app_key") == "charmap":
+                        return ScreenObservation(
+                            hwnd=2002,
+                            pid=5151,
+                            app_key="charmap",
+                            process_name="charmap.exe",
+                            window_class="CharmapWnd",
+                            window_title="Character Map",
+                            window_context=WindowContextKind.ALLOWED_APP_WINDOW,
+                            window_rect=(0, 0, 500, 400),
+                            controls=[UIAElementInfo(id=1, name="Cancel", control_type="Button", rect=(10, 10, 80, 40))],
+                        )
+                    return super().observe_uia(**kwargs)
+
+            backend = _ApproveBackend()
+            router = FakeGeminiRouter([
+                {"action": "open_app", "params": {"app": "charmap"}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            cfg = ControlConfig(save_dir=save_dir, logs_dir=logs_dir, max_steps=6)
+            mgr = ControlSessionManager(backend=backend, planner=ControlPlanner(router), config=cfg, policy=ControlPolicy())
+
+            with patch("core.control.policy.resolve_program_real_path", return_value=fake_exe):
+                mgr.start("Open charmap", blocking=False)
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and mgr.snapshot().state != ControlState.WAITING_CONFIRMATION:
+                    time.sleep(0.02)
+                snap = mgr.snapshot()
+                self.assertEqual(snap.state, ControlState.WAITING_CONFIRMATION)
+                self.assertIn(fake_exe, snap.pending_confirm_reason)
+                self.assertIn("session only", snap.pending_confirm_reason.lower())
+
+                mgr.resolve_confirmation(True)
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and mgr.is_running:
+                    time.sleep(0.02)
+
+            # Session ended -> approval MUST be cleared, config.allowed_apps untouched!
+            self.assertEqual(mgr.snapshot().state, ControlState.COMPLETED)
+            self.assertEqual(mgr._session_approved_apps, {})
+            self.assertNotIn("charmap", mgr.config.allowed_apps)
+            self.assertIn("charmap", backend.opened_apps)
+
+            # Starting a new session must ask again (approval did NOT persist)
+            mgr.stop("reset")
+            self.assertEqual(mgr._session_approved_apps, {})
+
+    def test_20_persistent_uia_helper_auth_no_ports_and_shutdown(self) -> None:
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("Windows-only live persistent UIA helper test")
+        import psutil
+        from core.control.uia_backend import PersistentUIAWorker
+
+        worker = PersistentUIAWorker()
+        try:
+            # 1) Valid authenticated ping starts helper
+            pong = worker.request({"op": "ping"}, timeout=15.0)
+            self.assertTrue(pong.get("ok"), f"Expected ok ping, got {pong}")
+            helper_pid = worker.pid
+            self.assertGreater(helper_pid, 0)
+
+            # 2) Missing/wrong token MUST be rejected
+            bad = worker.request({"op": "ping", "token": "wrong-token"}, timeout=5.0)
+            self.assertFalse(bad.get("ok"))
+            self.assertEqual(bad.get("error"), "unauthorized")
+
+            # 3) Zero listening network ports on helper process
+            proc = psutil.Process(helper_pid)
+            conns = [c for c in proc.net_connections(kind="inet") if c.status == psutil.CONN_LISTEN or c.laddr]
+            self.assertEqual(conns, [], f"Persistent UIA helper must not open network ports: {conns}")
+
+            # 4) Safety check preserved: nonexistent/foreign allowed_procs must fail closed
+            obs_chk = worker.request(
+                {"op": "verify_type", "locked_pid": 999999, "allowed_procs": "totally_nonexistent_app"},
+                timeout=5.0,
+            )
+            self.assertFalse(obs_chk.get("ok"))
+            self.assertIn(obs_chk.get("error"), {"foreign_process", "pid_mismatch", "no_foreground_window"})
+
+            # 5) Shutdown cleanly terminates helper with zero orphan
+            worker.close()
+            time.sleep(0.2)
+            self.assertFalse(psutil.pid_exists(helper_pid), f"Helper PID {helper_pid} still running after close()")
+        finally:
+            worker.close()
+
+    def test_21_session_logs_per_step_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            save_dir, logs_dir = Path(td) / "s", Path(td) / "l"
+            b = FakeBackend()
+            r = FakeGeminiRouter([
+                {"action": "type_text", "params": {"text": "timing test"}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            mgr = ControlSessionManager(backend=b, planner=ControlPlanner(r), config=ControlConfig(save_dir=save_dir, logs_dir=logs_dir, max_steps=5))
+            mgr.start("Type timing test", blocking=True)
+            entries = mgr.snapshot().log_entries
+            exec_entries = [e for e in entries if e.get("phase") == "execute"]
+            self.assertTrue(exec_entries)
+            for e in exec_entries:
+                for field in ("observe_ms", "plan_ms", "exec_ms", "step_duration_ms"):
+                    self.assertIn(field, e)
+                    self.assertGreaterEqual(int(e[field]), 0)
 
 
 if __name__ == "__main__":

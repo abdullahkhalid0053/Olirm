@@ -44,6 +44,10 @@ ALLOWED_LOG_KEYS: frozenset[str] = frozenset(
         "error_code",
         "stop_reason",
         "duration_ms",
+        "observe_ms",
+        "plan_ms",
+        "exec_ms",
+        "step_duration_ms",
     }
 )
 

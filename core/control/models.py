@@ -220,6 +220,7 @@ class PolicyDecision:
     reason: str
     category: str = "policy"
     safe_save_path: str = ""
+    resolved_app_path: str = ""
 
 
 @dataclass(frozen=True)

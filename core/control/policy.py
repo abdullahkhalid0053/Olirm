@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import re
 import secrets
-from typing import Iterable
+import shutil
+import sys
+from typing import Callable, Iterable
 
 from core.control.models import (
     ALLOWED_APP_SPECS,
@@ -236,25 +238,104 @@ _OFF_LIMITS_TITLE_RE = re.compile(
 )
 
 
+def _extract_exe_basename(raw: str) -> str:
+    """Return normalized basename from a name or full path (handles both Windows and POSIX separators)."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    return re.split(r"[\\/]", s)[-1].strip().lower()
+
+
+def resolve_program_real_path(app_name: str) -> str | None:
+    """Resolve an executable's real absolute path on disk (fail-closed -> None if unverified)."""
+    raw = (app_name or "").strip().strip('"').strip("'")
+    if not raw or "\x00" in raw:
+        return None
+    # Explicit path (absolute or containing separator)
+    if re.match(r"^[a-zA-Z]:[\\/]", raw) or raw.startswith("\\\\") or "/" in raw or "\\" in raw:
+        p = Path(raw)
+        try:
+            if p.exists() and p.is_file():
+                return str(p.resolve(strict=False))
+        except OSError:
+            return None
+        return None
+
+    # Check PATH via shutil.which (tries .exe/.com etc. via PATHEXT on Windows)
+    candidates = [raw]
+    if not raw.lower().endswith(".exe"):
+        candidates.append(f"{raw}.exe")
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            try:
+                return str(Path(found).resolve(strict=False))
+            except OSError:
+                return found
+
+    if sys.platform == "win32":
+        # Check Windows App Paths registry (HKLM / HKCU)
+        try:
+            import winreg
+
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for cand in candidates:
+                    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{cand}"
+                    try:
+                        with winreg.OpenKey(root, subkey) as k:
+                            val, _ = winreg.QueryValueEx(k, "")
+                            if val:
+                                p = Path(str(val).strip().strip('"'))
+                                if p.exists() and p.is_file():
+                                    return str(p.resolve(strict=False))
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+        # Check running processes by name (psutil)
+        try:
+            import psutil
+
+            want = {c.lower() for c in candidates}
+            for proc in psutil.process_iter(["name", "exe"]):
+                pname = str(proc.info.get("name") or "").lower()
+                pexe = str(proc.info.get("exe") or "")
+                if pname in want and pexe:
+                    p = Path(pexe)
+                    if p.exists() and p.is_file():
+                        return str(p.resolve(strict=False))
+        except Exception:
+            pass
+    return None
+
+
 def is_blocked_app_or_window(
     process_name: str = "",
     window_title: str = "",
     window_class: str = "",
     app_name: str = "",
+    resolved_path: str = "",
 ) -> bool:
-    """Return True if process, title, class, or requested app name is hard-blocked (Rule #2)."""
-    proc = (process_name or "").strip().lower()
+    """Return True if process, title, class, requested app name, or real exe path is hard-blocked (Rule #2)."""
+    proc = _extract_exe_basename(process_name)
     title = (window_title or "").strip()
     title_low = title.lower()
     wclass = (window_class or "").strip().lower()
     req = (app_name or "").strip()
+    req_base = _extract_exe_basename(req)
+    res_base = _extract_exe_basename(resolved_path)
 
-    if proc in HARD_BLOCKED_PROCESSES:
+    if proc in HARD_BLOCKED_PROCESSES or req_base in HARD_BLOCKED_PROCESSES or res_base in HARD_BLOCKED_PROCESSES:
+        return True
+    if req_base and req_base.removesuffix(".exe") in HARD_BLOCKED_PROCESSES:
+        return True
+    if res_base and res_base.removesuffix(".exe") in HARD_BLOCKED_PROCESSES:
         return True
     # Windows Run dialog: explorer.exe / #32770 with title "Run"
     if wclass == "#32770" and title_low == "run":
         return True
-    hay = f"{proc} {title_low} {req.lower()}"
+    hay = f"{proc} {req_base} {res_base} {title_low} {req.lower()}"
     if any(m in hay for m in _UAC_MARKERS):
         return True
     if any(m in hay for m in _CAPTCHA_MARKERS):
@@ -416,6 +497,7 @@ def classify_window_context(
     locked_tab_rid: str = "",
     active_app_key: str = "notepad",
     allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
+    extra_app_specs: dict[str, object] | None = None,
 ) -> WindowContextKind:
     """Classify the active window strictly by allowlist, hard-blocks, login/payment check & locked tab."""
     proc = (obs.process_name or "").strip().lower()
@@ -437,6 +519,8 @@ def classify_window_context(
         return WindowContextKind.FOREIGN_OR_UNKNOWN
 
     spec = ALLOWED_APP_SPECS.get(app_key)
+    if spec is None and extra_app_specs:
+        spec = extra_app_specs.get(app_key)  # type: ignore[assignment]
     if spec is None:
         return WindowContextKind.FOREIGN_OR_UNKNOWN
     if proc not in spec.process_names:
@@ -581,6 +665,8 @@ class ControlPolicy:
         locked_tab_rid: str = "",
         active_app_key: str = "notepad",
         allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
+        extra_app_specs: dict[str, object] | None = None,
+        path_resolver: Callable[[str], str | None] | None = None,
         last_shortcut: str = "",
         confirmed: bool = False,
     ) -> PolicyDecision:
@@ -603,31 +689,53 @@ class ControlPolicy:
 
         norm_allowed = {normalize_app_key(a) for a in allowed_apps if a}
 
-        # 2. App opening / switching (Rule #1 strict allowlist + Rule #2 hard-blocks)
+        # 2. App opening / switching (Rule #1 strict allowlist + Rule #2 non-overridable hard-blocks)
         if action in {AllowedAction.OPEN_APP, AllowedAction.FOCUS_APP}:
             raw_target = str(proposal.params.get("app") or "").strip()
             if not raw_target:
                 return PolicyDecision(PolicyOutcome.BLOCK, "Blocked: app name is required.", category="missing_app")
+            # Hard-blocked apps can NEVER be overridden (not even via confirmed=True or allowed_apps).
             if is_blocked_app_or_window(app_name=raw_target):
                 return PolicyDecision(
                     PolicyOutcome.BLOCK,
-                    f"Blocked: '{raw_target}' is off-limits (terminals, Run box, browsers, email, chat, settings, or password managers).",
+                    f"Blocked: '{raw_target}' is off-limits (terminals, Run box, browsers, email, chat, settings, or password managers) and can never be approved.",
                     category="blocked_app",
                 )
-            app_key = normalize_app_key(raw_target)
-            if app_key not in norm_allowed:
-                return PolicyDecision(
-                    PolicyOutcome.ASK_USER,
-                    f"'{raw_target}' is not in the approved apps list (Notepad, Calculator, Paint). Approve adding/opening it?",
-                    category="approve_new_app",
-                )
-            if app_key not in ALLOWED_APP_SPECS:
+            resolver = path_resolver or resolve_program_real_path
+            app_key = normalize_app_key(_extract_exe_basename(raw_target) or raw_target)
+            spec = ALLOWED_APP_SPECS.get(app_key) or (extra_app_specs.get(app_key) if extra_app_specs else None)
+
+            if app_key in norm_allowed and spec is not None:
+                return PolicyDecision(PolicyOutcome.ALLOW, f"Allowlisted app '{app_key}'.", category=action.value)
+
+            # Unlisted app: always resolve & verify its real program path before asking.
+            real_path = resolver(raw_target)
+            if not real_path:
                 return PolicyDecision(
                     PolicyOutcome.BLOCK,
-                    f"Blocked: '{raw_target}' has no verified Stage 1 app specification yet.",
-                    category="unsupported_app",
+                    f"Blocked: could not verify the real executable path for unlisted app '{raw_target}'.",
+                    category="unverified_app_path",
                 )
-            return PolicyDecision(PolicyOutcome.ALLOW, f"Allowlisted app '{app_key}'.", category=action.value)
+            if is_blocked_app_or_window(app_name=raw_target, resolved_path=real_path):
+                return PolicyDecision(
+                    PolicyOutcome.BLOCK,
+                    f"Blocked: '{raw_target}' resolves to off-limits program '{real_path}' and can never be approved.",
+                    category="blocked_app",
+                    resolved_app_path=real_path,
+                )
+            if not confirmed:
+                return PolicyDecision(
+                    PolicyOutcome.ASK_USER,
+                    f"Approve unlisted app '{raw_target}' for this session only? Program path: {real_path}",
+                    category="approve_new_app",
+                    resolved_app_path=real_path,
+                )
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                f"User approved '{raw_target}' for this session only ({real_path}).",
+                category="approve_new_app",
+                resolved_app_path=real_path,
+            )
 
         # 3. Classify foreground window context structurally
         ctx = classify_window_context(
@@ -640,6 +748,7 @@ class ControlPolicy:
             locked_tab_rid=locked_tab_rid,
             active_app_key=active_app_key,
             allowed_apps=norm_allowed,
+            extra_app_specs=extra_app_specs,
         )
 
         if ctx == WindowContextKind.BLOCKED_APP_OR_WINDOW:

@@ -244,6 +244,12 @@ class NuvosOrchestrator:
             self._shutdown_done = True
         logger.info("Shutting down NUVOS orchestrator...")
         self.stop_all()
+        close_backend = getattr(self.control.backend, "close", None)
+        if callable(close_backend):
+            try:
+                close_backend()
+            except Exception:
+                pass
         self.scheduler.stop()
         self.clipboard_monitor.stop()
         self.wake_word.stop()
