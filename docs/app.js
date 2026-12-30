@@ -292,6 +292,7 @@
     const railResourcesBtn = document.getElementById("railResourcesBtn");
     const resSearchInput = document.getElementById("resSearchInput");
     const resCampusHead = document.getElementById("resCampusHead");
+    const resOpenBadge = document.getElementById("resOpenBadge");
     const resCampusTitle = document.getElementById("resCampusTitle");
     const resFolderView = document.getElementById("resFolderView");
     const resFilesView = document.getElementById("resFilesView");
@@ -2009,6 +2010,17 @@
       return "past papers";
     }
 
+    function resSectionTitle(type = resTypeFilter) {
+      if (type === "mid") return "Mid Papers";
+      if (type === "final") return "Final Papers";
+      if (type === "quiz") return "Quizzes";
+      if (type === "lab") return "Lab Papers";
+      if (type === "solution") return "Solutions";
+      if (type === "book") return "Books";
+      if (type === "other") return "Other Papers";
+      return "";
+    }
+
     function classifyPaperCategory(fileItem) {
       if (!fileItem) return "other";
       const explicit = String(fileItem.category || "").toLowerCase();
@@ -2126,8 +2138,53 @@
     }
 
     function currentResourceContextName(folder = activeResourceFolder) {
+      if (resTypeFilter === "book") {
+        return (folder && folder.name) || "Books";
+      }
       const campus = getResourceCampus();
       return [campus && campus.name, folder && folder.name].filter(Boolean).join(" / ") || "Past Papers";
+    }
+
+    function updateResourceLocationUi() {
+      if (!resCampusHead) return;
+      const isBooksMode = resTypeFilter === "book";
+      const secTitle = resSectionTitle(resTypeFilter);
+      const campus = getResourceCampus();
+      let badge = "Opened";
+      let title = "All Campuses";
+      if (resViewTab === "bookmarked") {
+        badge = "Opened";
+        title = secTitle ? `Bookmarked · ${secTitle}` : "Bookmarked Papers";
+      } else if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
+        badge = "Opened";
+        title = resourcesLoading ? "Loading Library..." : "Past Papers Library";
+      } else if (activeResourceFolder) {
+        const fname = String(activeResourceFolder.name || "Folder");
+        badge = "Opened Folder";
+        if (isBooksMode) {
+          title = `${fname} · Books`;
+        } else {
+          title = [fname, campus && campus.name, secTitle].filter(Boolean).join(" · ");
+        }
+        if (resFolderTitle) {
+          resFolderTitle.textContent = secTitle ? `${fname} · ${secTitle}` : fname;
+          resFolderTitle.title = title;
+        }
+        if (resBackBtn) resBackBtn.textContent = isBooksMode ? "\u2190 All Books" : "\u2190 Courses";
+        if (resCampusHomeBtn) resCampusHomeBtn.classList.toggle("hidden", isBooksMode);
+      } else if (isBooksMode) {
+        badge = "Opened";
+        title = "Books · All Campuses";
+      } else if (campus) {
+        badge = "Opened";
+        title = secTitle ? `${campus.name} · ${secTitle}` : `${campus.name} · Courses`;
+      } else {
+        badge = "Opened";
+        title = secTitle ? `All Campuses · ${secTitle}` : "All Campuses";
+      }
+      resCampusHead.classList.remove("hidden");
+      if (resOpenBadge) resOpenBadge.textContent = badge;
+      if (resCampusTitle) resCampusTitle.textContent = title;
     }
 
     function appendResourceCard(container, name, subtitle, count, onClick, iconType = "folder") {
@@ -2183,8 +2240,8 @@
       if (!resFolderView || !resFilesHost) return;
       updateBookmarkCountUi();
       updateBookmarkBulkBar();
+      updateResourceLocationUi();
       if (resViewTab === "bookmarked") {
-        if (resCampusHead) resCampusHead.classList.add("hidden");
         resFilesView.classList.add("hidden");
         resFolderView.classList.remove("hidden");
         resFolderView.textContent = "";
@@ -2221,7 +2278,6 @@
         return;
       }
       if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
-        if (resCampusHead) resCampusHead.classList.add("hidden");
         resFolderView.textContent = "";
         if (resourcesLoading) {
           appendResourceEmpty(resFolderView, "Loading past papers...");
@@ -2247,11 +2303,15 @@
       }
       const campuses = Array.isArray(resourcesManifest.campuses) ? resourcesManifest.campuses : [];
       const campus = getResourceCampus();
-      if (resCampusHead) resCampusHead.classList.toggle("hidden", !campus || Boolean(activeResourceFolder));
-      if (resCampusTitle && campus) resCampusTitle.textContent = campus.name;
+      const isBooksMode = resTypeFilter === "book";
       if (resSearchInput) {
-        resSearchInput.placeholder = activeCampusId ? "Filter courses & PDFs..." : "Filter campuses...";
-        resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
+        if (isBooksMode) {
+          resSearchInput.placeholder = "Filter books...";
+          resSearchInput.setAttribute("aria-label", "Filter books");
+        } else {
+          resSearchInput.placeholder = activeCampusId ? "Filter courses & PDFs..." : "Filter campuses...";
+          resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
+        }
       }
       const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
       const sectionLabel = resSectionLabel(resTypeFilter);
@@ -2259,10 +2319,12 @@
       if (activeResourceFolder) {
         resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
         resFilesHost.scrollTop = 0;
-        if (resBackBtn) resBackBtn.textContent = "\u2190 Courses";
         const fname = String(activeResourceFolder.name || "");
         const folderMatch = !q || (fname + " " + String(activeResourceFolder.subtitle || "")).toLowerCase().includes(q);
-        const files = resourceFilesForCampus(activeResourceFolder).filter((f) => {
+        const baseFiles = isBooksMode
+          ? (Array.isArray(activeResourceFolder.files) ? activeResourceFolder.files : [])
+          : resourceFilesForCampus(activeResourceFolder);
+        const files = baseFiles.filter((f) => {
           if (!matchesResourceFilters(f)) return false;
           if (!q || folderMatch) return true;
           const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
@@ -2286,6 +2348,24 @@
         resFolderView.scrollTop = 0;
         const frag = document.createDocumentFragment();
         let matches = 0;
+        if (isBooksMode) {
+          for (const folder of resourcesManifest.folders) {
+            const fname = String(folder.name || "");
+            const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const candidateFiles = Array.isArray(folder.files) ? folder.files : [];
+            for (const f of candidateFiles) {
+              if (!matchesResourceFilters(f)) continue;
+              const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
+              if (folderMatch || hay.includes(q)) {
+                frag.appendChild(buildPdfCard(f, fname));
+                matches += 1;
+              }
+            }
+          }
+          if (!matches) appendResourceEmpty(frag, "No books match that filter.");
+          resFolderView.appendChild(frag);
+          return;
+        }
         if (!activeCampusId && !hasPaperFilter) {
           for (const campusOption of campuses) {
             if (!String(campusOption.name || "").toLowerCase().includes(q)) continue;
@@ -2337,6 +2417,23 @@
       resFilesView.classList.add("hidden"); resFolderView.classList.remove("hidden"); resFolderView.textContent = "";
       resFolderView.scrollTop = 0;
       const frag = document.createDocumentFragment();
+      if (isBooksMode) {
+        const hint = document.createElement("div"); hint.className = "res-folder-hint";
+        hint.textContent = "All campuses included · Free open-access textbooks. Double-click any book to ask Olirm AI.";
+        frag.appendChild(hint);
+        let bookCount = 0;
+        for (const folder of resourcesManifest.folders) {
+          const fname = String(folder.name || "Books");
+          const files = (Array.isArray(folder.files) ? folder.files : []).filter((f) => matchesResourceFilters(f));
+          for (const f of files) {
+            frag.appendChild(buildPdfCard(f, fname));
+            bookCount += 1;
+          }
+        }
+        if (!bookCount) appendResourceEmpty(frag, "No books are available yet.");
+        resFolderView.appendChild(frag);
+        return;
+      }
       if (!activeCampusId) {
         const hint = document.createElement("div"); hint.className = "res-folder-hint";
         hint.textContent = hasPaperFilter
@@ -9232,6 +9329,12 @@
         const btn = e.target.closest("[data-res-type]");
         if (!btn) return;
         resTypeFilter = btn.getAttribute("data-res-type") || "all";
+        if (resTypeFilter === "book" && activeResourceFolder) {
+          const folderFiles = Array.isArray(activeResourceFolder.files) ? activeResourceFolder.files : [];
+          if (!folderFiles.some((f) => matchesResourceFilters(f))) {
+            activeResourceFolder = null;
+          }
+        }
         resFilterBar.querySelectorAll("[data-res-type]").forEach((b) => {
           b.classList.toggle("is-active", b === btn);
         });
