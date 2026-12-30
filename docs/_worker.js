@@ -17,6 +17,7 @@ export const RESOURCE_SHARD_REPOS = {
   p6: "abdullahkhalid0053/olirm-papers-6",
   p7: "abdullahkhalid0053/olirm-papers-7",
   p8: "abdullahkhalid0053/olirm-papers-8",
+  p9: "abdullahkhalid0053/olirm-papers-9",
 };
 
 export function resolveResourceUpstream(pathname = "") {

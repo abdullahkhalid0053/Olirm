@@ -1996,7 +1996,7 @@
       });
     }
 
-    const VALID_PAPER_CATEGORIES = new Set(["mid", "final", "quiz", "lab", "solution", "other"]);
+    const VALID_PAPER_CATEGORIES = new Set(["mid", "final", "quiz", "lab", "solution", "book", "other"]);
 
     function resSectionLabel(type = resTypeFilter) {
       if (type === "mid") return "mid papers";
@@ -2004,6 +2004,7 @@
       if (type === "quiz") return "quizzes";
       if (type === "lab") return "lab papers";
       if (type === "solution") return "solutions";
+      if (type === "book") return "books";
       if (type === "other") return "other papers";
       return "past papers";
     }
@@ -2019,6 +2020,7 @@
       if (/(?:^|[^a-z])(quiz|quizzes)(?:$|\d|[^a-z])/i.test(raw)) return "quiz";
       if (/(?:^|[^a-z])(mid|mids|midterm|midterms|sessional|sessionals|s[12])(?:$|\d|[^a-z])/i.test(raw)) return "mid";
       if (/(?:final|finals)/i.test(raw)) return "final";
+      if (/(?:^|[^a-z])(book|books|textbook|textbooks|handbook)(?:$|[^a-z])/i.test(raw)) return "book";
       return "other";
     }
 

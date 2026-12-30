@@ -1484,6 +1484,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(RESOURCE_SHARD_REPOS.p6, "abdullahkhalid0053/olirm-papers-6");
   assert.equal(RESOURCE_SHARD_REPOS.p7, "abdullahkhalid0053/olirm-papers-7");
   assert.equal(RESOURCE_SHARD_REPOS.p8, "abdullahkhalid0053/olirm-papers-8");
+  assert.equal(RESOURCE_SHARD_REPOS.p9, "abdullahkhalid0053/olirm-papers-9");
 
   const legRes = resolveResourceUpstream("/resources/pf-exams/sample.pdf");
   assert.equal(legRes.type, "legacy");
@@ -1509,13 +1510,17 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(p8Res.type, "shard");
   assert.equal(p8Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-8/main/resources/algo-exams/sample.pdf");
 
+  const p9Res = resolveResourceUpstream("/resources/p9/algo-exams/sample.pdf");
+  assert.equal(p9Res.type, "shard");
+  assert.equal(p9Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-9/main/resources/algo-exams/sample.pdf");
+
   const manRes = resolveResourceUpstream("/resources/manifest.json");
   assert.equal(manRes.type, "manifest");
   assert.equal(manRes.url, "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
 
-  assert.equal(resolveResourceUpstream("/resources/p9/pf-exams/missing.pdf"), null, "Unknown shard must resolve to null (404)");
-  const p9Http = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p9/test.pdf"), { ASSETS: mockAssets }, {});
-  assert.equal(p9Http.status, 404, "Unknown resource shard must return 404");
+  assert.equal(resolveResourceUpstream("/resources/p99/pf-exams/missing.pdf"), null, "Unknown shard must resolve to null (404)");
+  const p99Http = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p99/test.pdf"), { ASSETS: mockAssets }, {});
+  assert.equal(p99Http.status, 404, "Unknown resource shard must return 404");
 
   const travWaf = pCtx.__p.checkEdgeWaf(new Request("https://olirm.pages.dev/"), { pathname: "/resources/p2/%2e%2e/secret.pdf", search: "" });
   assert.equal(travWaf.blocked, true, "Path traversal on resource shard must be blocked by Edge WAF");
@@ -1777,7 +1782,10 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=59'), "voice-app.html must load ./app.js?v=59");
+  assert.ok(htmlSrc.includes('./app.js?v=60'), "voice-app.html must load ./app.js?v=60");
+  const bookChipPos = htmlSrc.indexOf('data-res-type="book"');
+  const otherChipPos = htmlSrc.indexOf('data-res-type="other"');
+  assert.ok(bookChipPos > 0 && otherChipPos > bookChipPos, "voice-app.html must place Books chip before Other chip");
   assert.ok(htmlSrc.includes('id="auroraTrailCanvas"'), "voice-app.html must include #auroraTrailCanvas");
   assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
   assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
@@ -1836,9 +1844,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v63'), "sw.js must bump CACHE_NAME to olirm-shell-v63");
+  assert.ok(swSrc.includes('olirm-shell-v64'), "sw.js must bump CACHE_NAME to olirm-shell-v64");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=59'), "sw.js must precache ./app.js?v=59");
+  assert.ok(swSrc.includes('./app.js?v=60'), "sw.js must precache ./app.js?v=60");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
   assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
   assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
@@ -1865,8 +1873,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const countCampusBody = appSrc.slice(countCampusIdx, countCampusIdx + 400);
   assert.ok(countCampusBody.includes("matchesResourceFilters("), "countCampusPapers must filter counts by active section");
   const manifestData = JSON.parse(fs.readFileSync(path.resolve("docs/resources/manifest.json"), "utf8"));
-  const validCats = new Set(["mid", "final", "quiz", "lab", "solution", "other"]);
-  const catCounts = { mid: 0, final: 0, quiz: 0, lab: 0, solution: 0, other: 0 };
+  const validCats = new Set(["mid", "final", "quiz", "lab", "solution", "book", "other"]);
+  const catCounts = { mid: 0, final: 0, quiz: 0, lab: 0, solution: 0, book: 0, other: 0 };
   let totalManifestFiles = 0;
   for (const folder of manifestData.folders || []) {
     for (const item of folder.files || []) {
@@ -1878,6 +1886,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const sumCatCounts = Object.values(catCounts).reduce((a, b) => a + b, 0);
   assert.equal(sumCatCounts, totalManifestFiles, "manifest category counts must partition all entries exactly");
   assert.ok(totalManifestFiles > 0, "manifest.json must contain past paper entries");
+  assert.ok(catCounts.book > 0, "manifest.json must contain open-access book entries");
 }
 
 // ===== Cold-Start Batched Schema Init, Single-Flight Concurrency, Retry & Real SQLite Migration Tests =====
