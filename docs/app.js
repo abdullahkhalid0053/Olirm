@@ -7752,16 +7752,16 @@
       if (!glowCtx) return;
 
       const AURORA_TRAIL_PALETTES = {
-        light: { core: [255, 255, 255], mid: [186, 245, 255], outer: [37, 99, 235], shadow: [16, 50, 153] },
-        sunset: { core: [255, 255, 235], mid: [255, 230, 110], outer: [220, 76, 16], shadow: [130, 38, 8] },
-        mint: { core: [245, 255, 245], mid: [150, 255, 140], outer: [21, 128, 61], shadow: [10, 79, 36] },
-        aurora: { core: [255, 248, 255], mid: [232, 160, 255], outer: [91, 33, 182], shadow: [45, 15, 94] },
-        pink: { core: [255, 248, 250], mid: [255, 190, 210], outer: [190, 18, 60], shadow: [127, 11, 39] },
-        ocean: { core: [245, 255, 253], mid: [165, 255, 242], outer: [15, 118, 110], shadow: [8, 76, 71] },
-        cosmic: { core: [255, 248, 255], mid: [216, 180, 254], outer: [91, 33, 182], shadow: [46, 16, 101] },
-        midnight: { core: [236, 253, 245], mid: [110, 231, 183], outer: [4, 120, 87], shadow: [6, 78, 59] },
-        gold: { core: [255, 252, 224], mid: [253, 224, 71], outer: [180, 83, 9], shadow: [120, 53, 15] },
-        wine: { core: [255, 241, 242], mid: [253, 164, 175], outer: [190, 18, 60], shadow: [136, 19, 55] },
+        light: { core: [165, 224, 255], mid: [96, 178, 250], outer: [37, 99, 235], shadow: [26, 78, 216] },
+        sunset: { core: [255, 214, 130], mid: [245, 158, 56], outer: [217, 95, 26], shadow: [168, 59, 20] },
+        mint: { core: [186, 248, 120], mid: [104, 212, 68], outer: [34, 158, 66], shadow: [21, 128, 61] },
+        aurora: { core: [214, 190, 255], mid: [168, 122, 248], outer: [118, 66, 218], shadow: [76, 29, 149] },
+        pink: { core: [255, 196, 210], mid: [244, 114, 152], outer: [215, 58, 98], shadow: [190, 18, 60] },
+        ocean: { core: [164, 242, 224], mid: [72, 206, 182], outer: [20, 148, 136], shadow: [15, 118, 110] },
+        cosmic: { core: [208, 184, 255], mid: [156, 112, 242], outer: [109, 40, 217], shadow: [76, 29, 149] },
+        midnight: { core: [154, 238, 206], mid: [64, 196, 152], outer: [16, 148, 108], shadow: [6, 95, 70] },
+        gold: { core: [255, 226, 138], mid: [242, 184, 62], outer: [202, 118, 18], shadow: [154, 52, 18] },
+        wine: { core: [255, 196, 210], mid: [244, 114, 152], outer: [215, 58, 98], shadow: [190, 18, 60] },
       };
 
       const GLOW_SCALE = 0.5;
@@ -7805,7 +7805,7 @@
           vx,
           vy,
           age: 0,
-          life: 1.45 + Math.random() * 0.35,
+          life: 1.05 + Math.random() * 0.25,
           baseR,
           seed: Math.random() * Math.PI * 2,
           strokeId,
@@ -7834,8 +7834,8 @@
           lastPtrTs = now;
           headX = x;
           headY = y;
-          headGlow = Math.min(1, headGlow + (isDown ? 0.72 : 0.48));
-          addNode(x, y, (Math.random() - 0.5) * 14, -18 - Math.random() * 10, isDown ? 20 : 14);
+          headGlow = Math.min(1, headGlow + (isDown ? 0.5 : 0.35));
+          addNode(x, y, (Math.random() - 0.5) * 14, -18 - Math.random() * 10, isDown ? 14 : 10);
           startLoop();
           return;
         }
@@ -7846,7 +7846,7 @@
         const dt = Math.max(0.008, (now - lastPtrTs) / 1000);
         const rawVx = Math.max(-220, Math.min(220, (dx / dt) * 0.16));
         const rawVy = Math.max(-220, Math.min(220, (dy / dt) * 0.16));
-        const speedBoost = Math.min(11, dist * 0.14);
+        const speedBoost = Math.min(7, dist * 0.10);
         const steps = Math.min(14, Math.max(1, Math.floor(dist / 10)));
         for (let i = 1; i <= steps; i++) {
           const frac = i / steps;
@@ -7855,7 +7855,7 @@
             lastPtrY + dy * frac,
             rawVx * (0.72 + Math.random() * 0.34),
             rawVy * (0.72 + Math.random() * 0.34) - 10,
-            11 + speedBoost
+            8 + speedBoost
           );
         }
         lastPtrX = x;
@@ -7863,7 +7863,7 @@
         lastPtrTs = now;
         headX = x;
         headY = y;
-        headGlow = Math.min(1, headGlow + Math.min(0.6, dist * 0.018));
+        headGlow = Math.min(1, headGlow + Math.min(0.4, dist * 0.012));
         startLoop();
       }
 
@@ -7880,8 +7880,8 @@
           if (p0.strokeId !== p1.strokeId) continue;
           const lifeFrac = Math.min(1 - p0.age / p0.life, 1 - p1.age / p1.life);
           if (lifeFrac <= 0) continue;
-          const fade = Math.pow(lifeFrac, 1.25);
-          const growth = 1 + (1 - lifeFrac) * 1.15;
+          const fade = Math.pow(lifeFrac, 1.4);
+          const growth = 1 + (1 - lifeFrac) * 0.85;
           const segW = Math.max(2, ((p0.baseR + p1.baseR) * 0.5) * widthScale * growth * Math.max(0.28, lifeFrac));
           const mx = (p0.x + p1.x) * 0.5;
           const my = (p0.y + p1.y) * 0.5;
@@ -7918,15 +7918,15 @@
           const nx = n.x * 0.0048;
           const ny = n.y * 0.0048;
           const angle = Math.sin(nx + flowT + n.seed * 0.35) * 2.25 + Math.cos(ny - flowT * 0.9) * 2.25;
-          n.vx += Math.cos(angle) * 34 * dt;
-          n.vy += (Math.sin(angle) * 34 - 22) * dt;
+          n.vx += Math.cos(angle) * 18 * dt;
+          n.vy += (Math.sin(angle) * 18 - 10) * dt;
           n.vx *= Math.pow(0.24, dt);
           n.vy *= Math.pow(0.24, dt);
           n.x += n.vx * dt;
           n.y += n.vy * dt;
         }
 
-        headGlow = Math.max(0, headGlow - dt * 1.5);
+        headGlow = Math.max(0, headGlow - dt * 2.0);
 
         if (nodes.length === 0 && headGlow <= 0.01) {
           ctx.clearRect(0, 0, w, h);
@@ -7939,36 +7939,18 @@
         const pal = AURORA_TRAIL_PALETTES[th] || AURORA_TRAIL_PALETTES.light;
         const pulse = 0.88 + 0.12 * Math.sin(now * 0.009);
 
-        // Pass 1 (glowCanvas, normal blend): Deep contrast theme mist & outer aurora puffs
+        // Pass 1 (glowCanvas, source-over): Subtle monochromatic theme-colored mist & soft cursor aura
         glowCtx.globalCompositeOperation = "source-over";
-        drawRibbonOn(glowCtx, nodes, 1.85, 0.18, pal.shadow);
-        drawRibbonOn(glowCtx, nodes, 1.35, 0.22, pal.outer);
+        drawRibbonOn(glowCtx, nodes, 1.35, 0.11, pal.outer);
+        drawRibbonOn(glowCtx, nodes, 0.78, 0.15, pal.mid);
         for (let i = 0; i < nodes.length; i += 2) {
           const n = nodes[i];
           const lifeFrac = 1 - n.age / n.life;
           if (lifeFrac <= 0) continue;
-          const r = n.baseR * (1.55 + (1 - lifeFrac) * 1.35);
+          const r = n.baseR * (1.25 + (1 - lifeFrac) * 0.9);
           const g = glowCtx.createRadialGradient(n.x, n.y, 0, n.x, n.y, r);
-          g.addColorStop(0, rgba(pal.outer, lifeFrac * 0.18));
-          g.addColorStop(0.55, rgba(pal.shadow, lifeFrac * 0.10));
-          g.addColorStop(1, rgba(pal.shadow, 0));
-          glowCtx.fillStyle = g;
-          glowCtx.beginPath();
-          glowCtx.arc(n.x, n.y, r, 0, Math.PI * 2);
-          glowCtx.fill();
-        }
-
-        // Pass 2 (glowCanvas, additive lighter): Luminous mid aurora curtain + cursor spotlight orb
-        glowCtx.globalCompositeOperation = "lighter";
-        drawRibbonOn(glowCtx, nodes, 0.85, 0.28, pal.mid);
-        for (let i = 0; i < nodes.length; i += 3) {
-          const n = nodes[i];
-          const lifeFrac = 1 - n.age / n.life;
-          if (lifeFrac <= 0.1) continue;
-          const r = n.baseR * (0.95 + (1 - lifeFrac) * 0.8);
-          const g = glowCtx.createRadialGradient(n.x, n.y, 0, n.x, n.y, r);
-          g.addColorStop(0, rgba(pal.mid, lifeFrac * 0.22));
-          g.addColorStop(0.55, rgba(pal.outer, lifeFrac * 0.09));
+          g.addColorStop(0, rgba(pal.mid, lifeFrac * 0.11));
+          g.addColorStop(0.55, rgba(pal.outer, lifeFrac * 0.05));
           g.addColorStop(1, rgba(pal.outer, 0));
           glowCtx.fillStyle = g;
           glowCtx.beginPath();
@@ -7976,11 +7958,10 @@
           glowCtx.fill();
         }
         if (headGlow > 0.01 && !document.hidden && !isDrawerOpen()) {
-          const hr = (32 + headGlow * 22) * pulse;
+          const hr = (22 + headGlow * 14) * pulse;
           const hg = glowCtx.createRadialGradient(headX, headY, 0, headX, headY, hr);
-          hg.addColorStop(0, rgba(pal.core, headGlow * 0.48));
-          hg.addColorStop(0.28, rgba(pal.mid, headGlow * 0.30));
-          hg.addColorStop(0.68, rgba(pal.outer, headGlow * 0.12));
+          hg.addColorStop(0, rgba(pal.core, headGlow * 0.18));
+          hg.addColorStop(0.45, rgba(pal.mid, headGlow * 0.10));
           hg.addColorStop(1, rgba(pal.outer, 0));
           glowCtx.fillStyle = hg;
           glowCtx.beginPath();
@@ -7988,36 +7969,26 @@
           glowCtx.fill();
         }
 
-        // Pass 3: Composite volumetric half-res glow onto full-res canvas (blurred bloom + crisp halo)
+        // Pass 2: Composite soft blurred theme mist onto full-res canvas (no additive burnout)
         ctx.save();
         ctx.globalCompositeOperation = "source-over";
         ctx.imageSmoothingEnabled = true;
         if (supportsFilter) {
-          ctx.filter = "blur(5px)";
-          ctx.globalAlpha = 0.44;
+          ctx.filter = "blur(6px)";
+          ctx.globalAlpha = 0.56;
           ctx.drawImage(glowCanvas, 0, 0, gw, gh, 0, 0, w, h);
           ctx.filter = "none";
+        } else {
+          ctx.globalAlpha = 0.45;
+          ctx.drawImage(glowCanvas, 0, 0, gw, gh, 0, 0, w, h);
         }
-        ctx.globalAlpha = 0.62;
-        ctx.drawImage(glowCanvas, 0, 0, gw, gh, 0, 0, w, h);
         ctx.restore();
 
-        // Pass 4 (full-res additive lighter): Crisp silky inner light filament + pinpoint cursor core
+        // Pass 3 (full-res source-over): Delicate theme-tinted silk ribbon (no white lightning bolt)
         ctx.save();
-        ctx.globalCompositeOperation = "lighter";
-        const freshNodes = nodes.filter((n) => n.age / n.life < 0.7);
-        drawRibbonOn(ctx, freshNodes, 0.28, 0.52, pal.core);
-        if (headGlow > 0.01 && !document.hidden && !isDrawerOpen()) {
-          const cr = (10 + headGlow * 8) * pulse;
-          const cg = ctx.createRadialGradient(headX, headY, 0, headX, headY, cr);
-          cg.addColorStop(0, rgba(pal.core, headGlow * 0.56));
-          cg.addColorStop(0.5, rgba(pal.mid, headGlow * 0.26));
-          cg.addColorStop(1, rgba(pal.mid, 0));
-          ctx.fillStyle = cg;
-          ctx.beginPath();
-          ctx.arc(headX, headY, cr, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        ctx.globalCompositeOperation = "source-over";
+        const freshNodes = nodes.filter((n) => n.age / n.life < 0.55);
+        drawRibbonOn(ctx, freshNodes, 0.26, 0.18, pal.core);
         ctx.restore();
 
         rafId = requestAnimationFrame(render);
