@@ -1463,6 +1463,74 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
   const envBlocked = await pagesW.fetch(new Request("https://olirm.pages.dev/.env"), { ASSETS: mockAssets }, {});
   assert.equal(envBlocked.status, 403);
+
+  // Sharded resource proxy routing tests (legacy GitHub Pages + dedicated GitHub data repos + manifest)
+  vm.runInContext("globalThis.__r = { resolveResourceUpstream, RESOURCE_SHARD_REPOS };", pCtx);
+  const { resolveResourceUpstream, RESOURCE_SHARD_REPOS } = pCtx.__r;
+  assert.equal(RESOURCE_SHARD_REPOS.p2, "abdullahkhalid0053/olirm-papers-2");
+  assert.equal(RESOURCE_SHARD_REPOS.p3, "abdullahkhalid0053/olirm-papers-3");
+  assert.equal(RESOURCE_SHARD_REPOS.p4, "abdullahkhalid0053/olirm-papers-4");
+
+  const legRes = resolveResourceUpstream("/resources/pf-exams/sample.pdf");
+  assert.equal(legRes.type, "legacy");
+  assert.equal(legRes.url, "https://abdullahkhalid0053.github.io/Olirm/resources/pf-exams/sample.pdf");
+
+  const p2Res = resolveResourceUpstream("/resources/p2/pf-exams/PF_FINAL_LAB_EXAM.pdf");
+  assert.equal(p2Res.type, "shard");
+  assert.equal(p2Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-2/main/resources/pf-exams/PF_FINAL_LAB_EXAM.pdf");
+
+  const manRes = resolveResourceUpstream("/resources/manifest.json");
+  assert.equal(manRes.type, "manifest");
+  assert.equal(manRes.url, "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
+
+  assert.equal(resolveResourceUpstream("/resources/p9/pf-exams/missing.pdf"), null, "Unknown shard must resolve to null (404)");
+  const p9Http = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p9/test.pdf"), { ASSETS: mockAssets }, {});
+  assert.equal(p9Http.status, 404, "Unknown resource shard must return 404");
+
+  const travWaf = pCtx.__p.checkEdgeWaf(new Request("https://olirm.pages.dev/"), { pathname: "/resources/p2/%2e%2e/secret.pdf", search: "" });
+  assert.equal(travWaf.blocked, true, "Path traversal on resource shard must be blocked by Edge WAF");
+  assert.equal(travWaf.status, 403);
+  assert.equal(resolveResourceUpstream("/resources/p2/../secret.pdf"), null, "Direct resolver call must reject '..' traversal");
+
+  // Shard PDF response must set inline PDF headers & cache-control
+  const origPFetch = pCtx.fetch;
+  try {
+    pCtx.fetch = async (u) => {
+      assert.equal(String(u), "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-2/main/resources/pf-exams/test.pdf");
+      return new Response("%PDF-1.4 mock", { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+    };
+    const shardResp = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p2/pf-exams/test.pdf"), { ASSETS: mockAssets }, {});
+    assert.equal(shardResp.status, 200);
+    assert.equal(shardResp.headers.get("Content-Type"), "application/pdf");
+    assert.equal(shardResp.headers.get("Content-Disposition"), "inline");
+    assert.equal(shardResp.headers.get("Cache-Control"), "public, max-age=86400");
+    assert.equal(shardResp.headers.get("X-Content-Type-Options"), "nosniff");
+  } finally {
+    pCtx.fetch = origPFetch;
+  }
+
+  // Manifest integrity check
+  const manifestObj = JSON.parse(fs.readFileSync(path.resolve("docs/resources/manifest.json"), "utf8"));
+  assert.ok(Array.isArray(manifestObj.folders) && manifestObj.folders.length >= 102, "manifest.json must have folders");
+  assert.ok(Array.isArray(manifestObj.campuses) && manifestObj.campuses.length === 6, "manifest.json must list 6 campuses");
+  const validCampusIds = new Set(manifestObj.campuses.map((c) => c.id));
+  const seenManifestPaths = new Set();
+  const manifestPathRe = /^resources\/[A-Za-z0-9._()\-\/ %+]+\.pdf$/i;
+  for (const folder of manifestObj.folders) {
+    assert.ok(Array.isArray(folder.files), `Folder ${folder.id} must have files array`);
+    for (const item of folder.files) {
+      const cleaned = String(item.path || "").replace(/^\.\//, "");
+      if (/^resources\/p[2-9][0-9]*\//.test(cleaned)) {
+        assert.ok(manifestPathRe.test(cleaned), `New shard manifest path violates SIGNED_URL_PATH_RE: ${cleaned}`);
+      }
+      assert.ok(!seenManifestPaths.has(cleaned), `Duplicate manifest path: ${cleaned}`);
+      seenManifestPaths.add(cleaned);
+      assert.ok(Array.isArray(item.campuses) && item.campuses.length >= 1, `Missing campuses on ${cleaned}`);
+      for (const cid of item.campuses) {
+        assert.ok(validCampusIds.has(cid), `Invalid campus ${cid} on ${cleaned}`);
+      }
+    }
+  }
 }
 
 // ===== Static Frontend Checks: Zero innerHTML & Zero Token/Secret Persistence in localStorage =====
