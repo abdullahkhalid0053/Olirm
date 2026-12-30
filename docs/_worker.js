@@ -216,8 +216,21 @@ export default {
       });
     }
 
+    // Canonical redirect: /app/ -> /app so relative asset paths resolve from root
+    if (url.pathname === "/app/") {
+      const dest = "https://" + url.host + "/app" + url.search;
+      return new Response(null, {
+        status: 301,
+        headers: {
+          Location: dest,
+          "Cache-Control": "public, max-age=300",
+          ...PAGES_SECURITY_HEADERS,
+        },
+      });
+    }
+
     // Clean /app route serves /voice-app.html from Pages ASSETS
-    if (url.pathname === "/app" || url.pathname === "/app/") {
+    if (url.pathname === "/app") {
       const assetUrl = new URL("/voice-app.html", url.origin);
       const assetReq = new Request(assetUrl.toString(), {
         method: request.method === "HEAD" ? "HEAD" : "GET",
@@ -253,7 +266,8 @@ export default {
       if (target.type === "manifest") {
         if (env && env.ASSETS && typeof env.ASSETS.fetch === "function") {
           const assetResp = await env.ASSETS.fetch(request);
-          if (assetResp && assetResp.status === 200) {
+          const assetCt = String((assetResp && assetResp.headers && assetResp.headers.get("content-type")) || "").toLowerCase();
+          if (assetResp && assetResp.status === 200 && assetCt.includes("json")) {
             return applyPagesHeaders(assetResp, {
               pathname: url.pathname,
               extra: {
