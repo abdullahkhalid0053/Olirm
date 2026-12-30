@@ -13,6 +13,8 @@ export const RESOURCE_SHARD_REPOS = {
   p2: "abdullahkhalid0053/olirm-papers-2",
   p3: "abdullahkhalid0053/olirm-papers-3",
   p4: "abdullahkhalid0053/olirm-papers-4",
+  p5: "abdullahkhalid0053/olirm-papers-5",
+  p6: "abdullahkhalid0053/olirm-papers-6",
 };
 
 export function resolveResourceUpstream(pathname = "") {
@@ -280,12 +282,15 @@ export default {
         if (val) fwdHeaders.set(h, val);
       }
       const upstreamUrl = target.type === "legacy" ? target.url + url.search : target.url;
-      const cacheTtl = target.type === "shard" ? 86400 : 3600;
+      const cfOpts =
+        target.type === "shard"
+          ? { cacheEverything: true, cacheTtlByStatus: { "200-299": 86400, "404": 5, "500-599": 0 } }
+          : { cacheEverything: true, cacheTtl: 3600 };
       const upstreamResp = await fetch(upstreamUrl, {
         method: request.method,
         headers: fwdHeaders,
         redirect: "follow",
-        cf: { cacheEverything: true, cacheTtl },
+        cf: cfOpts,
       });
       const isOkPdf =
         target.type === "shard" &&
