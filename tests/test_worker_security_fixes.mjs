@@ -1478,6 +1478,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(RESOURCE_SHARD_REPOS.p4, "abdullahkhalid0053/olirm-papers-4");
   assert.equal(RESOURCE_SHARD_REPOS.p5, "abdullahkhalid0053/olirm-papers-5");
   assert.equal(RESOURCE_SHARD_REPOS.p6, "abdullahkhalid0053/olirm-papers-6");
+  assert.equal(RESOURCE_SHARD_REPOS.p7, "abdullahkhalid0053/olirm-papers-7");
+  assert.equal(RESOURCE_SHARD_REPOS.p8, "abdullahkhalid0053/olirm-papers-8");
 
   const legRes = resolveResourceUpstream("/resources/pf-exams/sample.pdf");
   assert.equal(legRes.type, "legacy");
@@ -1494,6 +1496,14 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const p6Res = resolveResourceUpstream("/resources/p6/pf-exams/sample.pdf");
   assert.equal(p6Res.type, "shard");
   assert.equal(p6Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-6/main/resources/pf-exams/sample.pdf");
+
+  const p7Res = resolveResourceUpstream("/resources/p7/os-exams/sample.pdf");
+  assert.equal(p7Res.type, "shard");
+  assert.equal(p7Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-7/main/resources/os-exams/sample.pdf");
+
+  const p8Res = resolveResourceUpstream("/resources/p8/algo-exams/sample.pdf");
+  assert.equal(p8Res.type, "shard");
+  assert.equal(p8Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-8/main/resources/algo-exams/sample.pdf");
 
   const manRes = resolveResourceUpstream("/resources/manifest.json");
   assert.equal(manRes.type, "manifest");
