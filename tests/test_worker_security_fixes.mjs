@@ -43,7 +43,7 @@ vm.runInContext(
   stripped +
     "\nglobalThis.__resetSecuritySchemaState = () => { securitySchemaReady = false; securitySchemaPromise = null; };" +
     "\nglobalThis.__getSecuritySchemaState = () => ({ ready: securitySchemaReady, inFlight: Boolean(securitySchemaPromise) });" +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, looksLikeRomanUrdu, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, looksLikeRomanUrdu, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk, normalizeUsername, handleUpdateProfile, handleResendVerificationAuth, handleExportAccountData, handleDeleteAccount, handleChangePassword };",
   ctx,
   { filename: "worker.js" }
 );
@@ -110,6 +110,12 @@ const {
   buildPublicPrompt,
   lookupLiveInfo,
   handlePaperAiAsk,
+  normalizeUsername,
+  handleUpdateProfile,
+  handleResendVerificationAuth,
+  handleExportAccountData,
+  handleDeleteAccount,
+  handleChangePassword,
 } = ctx.__exports;
 const workerDefault = ctx.__workerDefault;
 
@@ -1745,7 +1751,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=56'), "voice-app.html must load ./app.js?v=56");
+  assert.ok(htmlSrc.includes('./app.js?v=57'), "voice-app.html must load ./app.js?v=57");
   assert.ok(htmlSrc.includes('id="auroraTrailCanvas"'), "voice-app.html must include #auroraTrailCanvas");
   assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
   assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
@@ -1804,9 +1810,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v60'), "sw.js must bump CACHE_NAME to olirm-shell-v60");
+  assert.ok(swSrc.includes('olirm-shell-v61'), "sw.js must bump CACHE_NAME to olirm-shell-v61");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=56'), "sw.js must precache ./app.js?v=56");
+  assert.ok(swSrc.includes('./app.js?v=57'), "sw.js must precache ./app.js?v=57");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 
   // Aurora volumetric cursor/touch lighting structural checks
@@ -2079,7 +2085,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     let failFirst = true;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const mockSchemaCols = {
-      users: ["id", "login_id", "role", "email_verified", "email_verification_required"],
+      users: ["id", "login_id", "username", "role", "email_verified", "email_verification_required"],
       sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
       security_events: ["id", "seq", "prev_hash", "entry_hash"],
       admin_totp: ["user_id", "pending_secret_enc"],
@@ -2471,4 +2477,224 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection+QuotaCountedRewrite).");
+// ===== Account Profile, Username, Export, and Delete Account Tests =====
+{
+  // 1. normalizeUsername validation
+  const uEmpty = normalizeUsername("");
+  assert.equal(uEmpty.ok, true);
+  assert.equal(uEmpty.value, "");
+  const uSpace = normalizeUsername("   ");
+  assert.equal(uSpace.ok, true);
+  assert.equal(uSpace.value, "");
+  const uValid = normalizeUsername("@Alice.Dev_1");
+  assert.equal(uValid.ok, true);
+  assert.equal(uValid.value, "alice.dev_1");
+  assert.equal(normalizeUsername("ab").ok, false, "2-char username must be rejected");
+  assert.equal(normalizeUsername("a".repeat(31)).ok, false, "31-char username must be rejected");
+  assert.equal(normalizeUsername("alice@bob").ok, false, "embedded @ must be rejected");
+  assert.equal(normalizeUsername("alice..bob").ok, false, "consecutive dots must be rejected");
+  assert.equal(normalizeUsername(".alice").ok, false, "leading dot must be rejected");
+  assert.equal(normalizeUsername("alice_").ok, false, "trailing underscore must be rejected");
+  assert.equal(normalizeUsername("admin").ok, false, "reserved username admin must be rejected");
+  assert.equal(normalizeUsername("@Olirm").ok, false, "reserved username olirm must be rejected");
+
+  // 2. Frontend structure checks for Account & Devices panel
+  const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
+  const panelVoiceStart = htmlSrc.indexOf('id="panelVoice"');
+  const panelModeStart = htmlSrc.indexOf('id="panelMode"');
+  const panelAccountStart = htmlSrc.indexOf('id="panelAccount"');
+  assert.ok(panelVoiceStart > 0 && panelModeStart > panelVoiceStart && panelAccountStart > panelModeStart);
+  const panelVoiceHtml = htmlSrc.slice(panelVoiceStart, panelModeStart);
+  const panelAccountHtml = htmlSrc.slice(panelAccountStart);
+  assert.ok(!panelVoiceHtml.includes('id="changePwSection"'), "#panelVoice must not contain #changePwSection");
+  for (const id of [
+    "accountProfileCard",
+    "accFullNameInput",
+    "accUsernameInput",
+    "saveProfileBtn",
+    "changePwSection",
+    "confirmNewPwInput",
+    "toggleChangePwVisBtn",
+    "exportAccountDataBtn",
+    "deleteAccountBtn",
+    "deleteAcctConfirmInput",
+    "logoutAllBtn",
+  ]) {
+    assert.ok(panelAccountHtml.includes(`id="${id}"`), `#panelAccount must include #${id}`);
+  }
+  const appSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(!/\.innerHTML\s*=/.test(appSrc), "docs/app.js must not assign innerHTML");
+  assert.ok(appSrc.includes('"/api/auth/profile"') || appSrc.includes("/api/auth/profile"), "app.js must call /api/auth/profile");
+  assert.ok(appSrc.includes("/api/auth/export"), "app.js must call /api/auth/export");
+  assert.ok(appSrc.includes("/api/auth/delete-account"), "app.js must call /api/auth/delete-account");
+  assert.ok(appSrc.includes("/api/auth/resend-verification"), "app.js must call /api/auth/resend-verification");
+
+  // 3. End-to-end SQLite D1 tests (profile update, collision, privilege escalation, username login, export, delete)
+  let sqliteMod = null;
+  try { sqliteMod = await import("node:sqlite"); } catch {}
+  if (sqliteMod && sqliteMod.DatabaseSync) {
+    const { DatabaseSync } = sqliteMod;
+    const schemaSql = fs.readFileSync(path.resolve("cloudflare-worker/schema.sql"), "utf8");
+    const db = new DatabaseSync(":memory:");
+    db.exec(schemaSql);
+    const makeAdapter = (sqlite) => ({
+      prepare(sql) {
+        let bound = [];
+        return {
+          bind(...args) { bound = args; return this; },
+          async first() { return sqlite.prepare(sql).get(...bound) || null; },
+          async all() { return { results: sqlite.prepare(sql).all(...bound) }; },
+          async run() {
+            const info = sqlite.prepare(sql).run(...bound);
+            return { success: true, meta: { changes: Number(info.changes || 0) } };
+          },
+        };
+      },
+      async batch(stmts) {
+        const out = [];
+        for (const s of stmts) out.push(await s.all());
+        return out;
+      },
+    });
+    const env = {
+      DB: makeAdapter(db),
+      PASSWORD_PEPPER: "unit-test-pepper-123456",
+      DATA_ENCRYPTION_KEY: Buffer.from("0123456789abcdef0123456789abcdef").toString("base64"),
+      CSRF_SECRET: "unit-test-csrf-secret-1234567890",
+      ADMIN_EMAILS: "adm@olirm.test",
+    };
+    ctx.__resetSecuritySchemaState();
+    await ensureSecuritySchema(env);
+
+    const now = Date.now();
+    const pwA = await hashPassword("StrongPass!1", undefined, env.PASSWORD_PEPPER);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, 'password', 'user', 0, ?, ?)"
+    ).run("uA", "alice@test.example", "alice@test.example", "Alice Old", pwA.hashHex, pwA.saltHex, now - 86400000, now - 86400000);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'google', 'user', 1, ?, ?)"
+    ).run("uB", "bob@test.example", "bob_handle", "bob@test.example", "Bob", now - 86400000, now - 86400000);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, NULL, NULL, 'google', 'user', 1, ?, ?)"
+    ).run("uAdm", "adm@olirm.test", "adm@olirm.test", "Admin User", now, now);
+
+    const reqA = (method, pathStr, bodyObj, tok) =>
+      new Request("https://api.olirm.test" + pathStr, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + tok,
+          "CF-Connecting-IP": "198.51.100.10",
+        },
+        body: method === "GET" ? undefined : JSON.stringify(bodyObj || {}),
+      });
+
+    const tokA = await createSession(env, "uA", reqA("GET", "/api/auth/me", null, "init"));
+    const tokB = await createSession(env, "uB", reqA("GET", "/api/auth/me", null, "init"));
+    const tokAdm = await createSession(env, "uAdm", reqA("GET", "/api/auth/me", null, "init"));
+
+    // Update profile: name + username + ignore privilege escalation fields
+    const rUpd = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", {
+        full_name: "Alice New",
+        username: "@Alice.New",
+        role: "admin",
+        email_verified: true,
+        email: "evil@test.example",
+        is_admin: true,
+      }, tokA),
+      env
+    );
+    assert.equal(rUpd.status, 200);
+    const jUpd = await rUpd.json();
+    assert.equal(jUpd.ok, true);
+    assert.equal(jUpd.user.full_name, "Alice New");
+    assert.equal(jUpd.user.username, "alice.new");
+    assert.equal(jUpd.user.role, "user", "role must ignore escalation attempt");
+    assert.equal(jUpd.user.email, "alice@test.example", "email must not be mutable via profile endpoint");
+    assert.equal(jUpd.user.email_verified, false, "email_verified must not be mutable via profile endpoint");
+    assert.equal(jUpd.user.is_admin, false);
+
+    // Duplicate username conflict -> 409
+    const rDup = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", { username: "bob_handle" }, tokA),
+      env
+    );
+    assert.equal(rDup.status, 409);
+
+    // Username colliding with another user's login_id -> 409
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, 'password', 'user', 0, ?, ?)"
+    ).run("uC", "taken_id", "Carol", now, now);
+    const rLoginIdCol = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", { username: "taken_id" }, tokA),
+      env
+    );
+    assert.equal(rLoginIdCol.status, 409);
+
+    // Password login using username works
+    const rLoginU = await handleLogin(
+      new Request("https://api.olirm.test/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+        body: JSON.stringify({ login_id: "alice.new", password: "StrongPass!1" }),
+      }),
+      env
+    );
+    assert.equal(rLoginU.status, 200);
+    const jLoginU = await rLoginU.json();
+    assert.equal(jLoginU.user.username, "alice.new");
+
+    // Seed encrypted memory & chat for export check
+    const encMem = await encryptField("Alice likes tea", env);
+    const encTitle = await encryptField("Morning chat", env);
+    const encMsg = await encryptField("Hello Olirm", env);
+    db.prepare("INSERT INTO user_memories (id, user_id, category, fact_key, fact_text, source, created_at, updated_at) VALUES (?, ?, 'personal', 'tea', ?, 'call', ?, ?)").run("m1", "uA", encMem, now, now);
+    db.prepare("INSERT INTO chat_conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run("c1", "uA", encTitle, now, now);
+    db.prepare("INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)").run("msg1", "c1", "uA", encMsg, now);
+
+    // Export returns decrypted data & strips secrets
+    const rExp = await handleExportAccountData(reqA("GET", "/api/auth/export", null, tokA), env);
+    assert.equal(rExp.status, 200);
+    assert.ok((rExp.headers.get("Content-Disposition") || "").includes("olirm-account-data.json"));
+    const expText = await rExp.text();
+    for (const forbidden of ["password_hash", "password_salt", "token_hash", "ip_hash", "secret_enc"]) {
+      assert.ok(!expText.includes(forbidden), `Export must not expose ${forbidden}`);
+    }
+    const expJson = JSON.parse(expText);
+    assert.equal(expJson.account.username, "alice.new");
+    assert.ok(expJson.memories.some((m) => m.fact_text === "Alice likes tea"));
+    assert.equal(expJson.conversations[0].title, "Morning chat");
+    assert.equal(expJson.conversations[0].messages[0].content, "Hello Olirm");
+
+    // Delete account guardrails
+    const rDelNoText = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { current_password: "StrongPass!1" }, tokA), env);
+    assert.equal(rDelNoText.status, 400);
+    const rDelWrongPw = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", current_password: "Wrong!1" }, tokA), env);
+    assert.equal(rDelWrongPw.status, 401);
+    const rDelWrongEmail = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", confirm_email: "wrong@test.example" }, tokB), env);
+    assert.equal(rDelWrongEmail.status, 400);
+
+    // Admin with 2FA enabled cannot delete without verified MFA session
+    db.prepare("INSERT INTO admin_totp (user_id, secret_enc, enabled, created_at, updated_at) VALUES (?, 'enc', 1, ?, ?)").run("uAdm", now, now);
+    const rDelAdmNoMfa = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", confirm_email: "adm@olirm.test" }, tokAdm), env);
+    assert.equal(rDelAdmNoMfa.status, 403);
+
+    // Successful delete of password user removes user + sessions + memories + chats and clears cookies
+    const rDelOk = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", current_password: "StrongPass!1" }, tokA), env);
+    assert.equal(rDelOk.status, 200);
+    const setCookies = rDelOk.headers.getSetCookie ? rDelOk.headers.getSetCookie().join(";") : (rDelOk.headers.get("Set-Cookie") || "");
+    assert.ok(setCookies.includes("Max-Age=0"), "Delete must clear session cookies");
+    assert.equal(db.prepare("SELECT id FROM users WHERE id = 'uA'").get(), undefined);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM user_memories WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM chat_messages WHERE user_id = 'uA'").get().c, 0);
+
+    // Verify resend auth rejects Google OAuth user cleanly
+    const rResendOauth = await handleResendVerificationAuth(reqA("POST", "/api/auth/resend-verification", {}, tokB), env);
+    assert.equal(rResendOauth.status, 400);
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection+QuotaCountedRewrite+AccountProfileSettings).");

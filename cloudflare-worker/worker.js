@@ -989,6 +989,46 @@ async function hashPassword(password, saltHex, pepper = "") {
   };
 }
 
+const RESERVED_USERNAMES = new Set([
+  "admin",
+  "administrator",
+  "root",
+  "support",
+  "olirm",
+  "system",
+  "security",
+  "moderator",
+  "staff",
+  "null",
+  "undefined",
+]);
+const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._]{1,28}[a-z0-9])?$/;
+
+function normalizeUsername(raw) {
+  let cleaned = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (cleaned.startsWith("@")) cleaned = cleaned.slice(1);
+  if (!cleaned) return { ok: true, value: "" };
+  if (cleaned.includes("@")) {
+    return { ok: false, error: "Username cannot contain '@' inside." };
+  }
+  if (cleaned.length < 3 || cleaned.length > 30) {
+    return { ok: false, error: "Username must be 3 to 30 characters." };
+  }
+  if (cleaned.includes("..")) {
+    return { ok: false, error: "Username cannot contain consecutive dots ('..')." };
+  }
+  if (!USERNAME_RE.test(cleaned)) {
+    return {
+      ok: false,
+      error: "Username may use lowercase letters, numbers, dots, and underscores only (start/end with letter or number).",
+    };
+  }
+  if (RESERVED_USERNAMES.has(cleaned)) {
+    return { ok: false, error: "That username is reserved. Please pick another." };
+  }
+  return { ok: true, value: cleaned };
+}
+
 function normalizeLoginId(raw) {
   const cleaned = String(raw || "").trim().toLowerCase();
   if (!LOGIN_ID_RE.test(cleaned)) return "";
@@ -1021,11 +1061,13 @@ function publicUserShape(row, env = null) {
   const base = {
     id: row.id,
     login_id: row.login_id,
+    username: String(row.username || "").trim(),
     email: emailVal,
     email_verified: Boolean(Number(row.email_verified) === 1 || row.email_verified === true),
     full_name: row.full_name || "",
     provider: row.provider || "password",
     role: row.role === "admin" ? "admin" : "user",
+    created_at: row.created_at ? Number(row.created_at) : null,
   };
   base.is_admin = env ? isAdminUser(base, env) : base.role === "admin";
   base.can_use_owner_voice = env ? isOwnerVoiceAllowed(base, env) : false;
@@ -1120,6 +1162,7 @@ const SECURITY_SCHEMA_COLUMNS = [
   {
     table: "users",
     columns: [
+      { name: "username", sql: "ALTER TABLE users ADD COLUMN username TEXT" },
       { name: "role", sql: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
       { name: "email_verified", sql: "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0" },
       { name: "email_verification_required", sql: "ALTER TABLE users ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0" },
@@ -1186,6 +1229,11 @@ async function runSchemaInitBatched(db) {
       if (!existingCols.has(col.name.toLowerCase())) {
         missingAlters.push(col.sql);
       }
+    }
+    if (spec.table === "users" && !existingCols.has("username")) {
+      missingAlters.push(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(LOWER(username)) WHERE username IS NOT NULL AND username != ''"
+      );
     }
   }
 
@@ -2449,7 +2497,7 @@ async function requireAuth(request, env) {
   let row = null;
   try {
     row = await env.DB.prepare(
-      "SELECT u.id AS id, u.login_id AS login_id, u.email AS email, u.full_name AS full_name, u.provider AS provider, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at, COALESCE(s.mfa_verified_at, 0) AS mfa_verified_at " +
+      "SELECT u.id AS id, u.login_id AS login_id, u.username AS username, u.email AS email, u.full_name AS full_name, u.provider AS provider, u.created_at AS created_at, COALESCE(u.role, 'user') AS role, COALESCE(u.email_verified, 0) AS email_verified, COALESCE(u.email_verification_required, 0) AS email_verification_required, s.token_hash AS token_hash, s.expires_at AS expires_at, COALESCE(s.mfa_verified_at, 0) AS mfa_verified_at " +
         "FROM sessions s INNER JOIN users u ON u.id = s.user_id " +
         "WHERE s.token_hash = ? AND s.expires_at > ?"
     )
@@ -2583,11 +2631,20 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
   const preferredLoginId = cleanEmail || fallbackId;
   const displayName = String(fullName || "").trim().slice(0, 80);
 
-  let user = await env.DB.prepare(
-    "SELECT id, login_id, email, full_name, provider, provider_sub, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE provider = ? AND provider_sub = ?"
-  )
-    .bind(provider, String(sub))
-    .first();
+  let user = null;
+  try {
+    user = await env.DB.prepare(
+      "SELECT id, login_id, username, email, full_name, provider, provider_sub, created_at, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE provider = ? AND provider_sub = ?"
+    )
+      .bind(provider, String(sub))
+      .first();
+  } catch {
+    user = await env.DB.prepare(
+      "SELECT id, login_id, email, full_name, provider, provider_sub, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE provider = ? AND provider_sub = ?"
+    )
+      .bind(provider, String(sub))
+      .first();
+  }
 
   if (user && emailVerified && Number(user.email_verified) !== 1) {
     try {
@@ -2628,11 +2685,19 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
       await env.DB.prepare("DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?")
         .bind(cleanEmail, cleanEmail + "#%")
         .run();
-      user = await env.DB.prepare(
-        "SELECT id, login_id, email, full_name, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE id = ?"
-      )
-        .bind(user.id)
-        .first();
+      try {
+        user = await env.DB.prepare(
+          "SELECT id, login_id, username, email, full_name, provider, created_at, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE id = ?"
+        )
+          .bind(user.id)
+          .first();
+      } catch {
+        user = await env.DB.prepare(
+          "SELECT id, login_id, email, full_name, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE id = ?"
+        )
+          .bind(user.id)
+          .first();
+      }
     }
   }
 
@@ -2658,11 +2723,13 @@ async function upsertOAuthUser(env, { provider, sub, email, fullName, emailVerif
     user = {
       id: userId,
       login_id: preferredLoginId,
+      username: "",
       email: cleanEmail || "",
       full_name: displayName || "Olirm User",
       provider,
       role: "user",
       email_verified: verifiedFlag,
+      created_at: now,
     };
   }
 
@@ -3388,9 +3455,18 @@ async function handleSignup(request, env, ctx = null) {
   }
 
   await ensureSecuritySchema(env);
-  const existing = await env.DB.prepare("SELECT id FROM users WHERE login_id = ?")
-    .bind(loginId)
-    .first();
+  let existing = null;
+  try {
+    existing = await env.DB.prepare(
+      "SELECT id FROM users WHERE login_id = ? OR (username IS NOT NULL AND LOWER(username) = ?)"
+    )
+      .bind(loginId, loginId)
+      .first();
+  } catch {
+    existing = await env.DB.prepare("SELECT id FROM users WHERE login_id = ?")
+      .bind(loginId)
+      .first();
+  }
   if (existing) {
     return jsonResponse(
       {
@@ -3422,11 +3498,13 @@ async function handleSignup(request, env, ctx = null) {
   const createdUser = {
     id: userId,
     login_id: loginId,
+    username: "",
     email: email || "",
     email_verified: false,
     full_name: fullName,
     provider: "password",
     role: "user",
+    created_at: now,
   };
   await ensureEmailAccountIdentityMemory(env, createdUser);
 
@@ -3548,23 +3626,31 @@ async function handleLogin(request, env, ctx = null) {
   let user = null;
   try {
     user = await env.DB.prepare(
-      "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified, COALESCE(email_verification_required, 0) AS email_verification_required FROM users WHERE login_id = ?"
+      "SELECT id, login_id, username, email, full_name, password_hash, password_salt, provider, created_at, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified, COALESCE(email_verification_required, 0) AS email_verification_required FROM users WHERE login_id = ? OR (username IS NOT NULL AND LOWER(username) = ?)"
     )
-      .bind(loginId)
+      .bind(loginId, loginId)
       .first();
   } catch {
     try {
       user = await env.DB.prepare(
-        "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role FROM users WHERE login_id = ?"
+        "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified, COALESCE(email_verification_required, 0) AS email_verification_required FROM users WHERE login_id = ?"
       )
         .bind(loginId)
         .first();
     } catch {
-      user = await env.DB.prepare(
-        "SELECT id, login_id, email, full_name, password_hash, password_salt, provider FROM users WHERE login_id = ?"
-      )
-        .bind(loginId)
-        .first();
+      try {
+        user = await env.DB.prepare(
+          "SELECT id, login_id, email, full_name, password_hash, password_salt, provider, COALESCE(role, 'user') AS role FROM users WHERE login_id = ?"
+        )
+          .bind(loginId)
+          .first();
+      } catch {
+        user = await env.DB.prepare(
+          "SELECT id, login_id, email, full_name, password_hash, password_salt, provider FROM users WHERE login_id = ?"
+        )
+          .bind(loginId)
+          .first();
+      }
     }
   }
 
@@ -4579,6 +4665,376 @@ async function handleChangePassword(request, env) {
     chpwPayload,
     200,
     buildSessionCookieHeaders(newToken, newCsrf, { sameSite: resolveCookieSameSite(request) })
+  );
+}
+
+async function handleUpdateProfile(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Please log in to update your profile." }, 401);
+  }
+  const ipHash = await getClientIpHash(request);
+  const [rlUser, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:profile:u:" + auth.user.id, 20, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:profile:ip:" + ipHash, 40, 15 * 60 * 1000),
+  ]);
+  if (!rlUser.allowed) return rateLimitResponse(rlUser.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+
+  const hasName = Object.prototype.hasOwnProperty.call(body, "full_name");
+  const hasUsername = Object.prototype.hasOwnProperty.call(body, "username");
+  if (!hasName && !hasUsername) {
+    return jsonResponse({ ok: false, error: "Provide a name or username to update." }, 400);
+  }
+
+  let nextName = auth.user.full_name || "";
+  let nextUsername = auth.user.username || "";
+  const changedFields = [];
+
+  if (hasName) {
+    const cleanedName = sanitizePromptText(body.full_name, 80);
+    if (cleanedName.length < 1 || cleanedName.length > 80) {
+      return jsonResponse({ ok: false, error: "Display name must be 1 to 80 characters." }, 400);
+    }
+    if (cleanedName !== nextName) changedFields.push("full_name");
+    nextName = cleanedName;
+  }
+
+  if (hasUsername) {
+    const norm = normalizeUsername(body.username);
+    if (!norm.ok) {
+      return jsonResponse({ ok: false, error: norm.error }, 400);
+    }
+    if (norm.value) {
+      const taken = await env.DB.prepare(
+        "SELECT id FROM users WHERE id != ? AND (LOWER(login_id) = ? OR (username IS NOT NULL AND LOWER(username) = ?))"
+      )
+        .bind(auth.user.id, norm.value, norm.value)
+        .first();
+      if (taken) {
+        return jsonResponse({ ok: false, error: "That username is already taken. Try another." }, 409);
+      }
+    }
+    if (norm.value !== nextUsername) changedFields.push("username");
+    nextUsername = norm.value;
+  }
+
+  const now = Date.now();
+  try {
+    await env.DB.prepare(
+      "UPDATE users SET full_name = ?, username = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(nextName, nextUsername || null, now, auth.user.id)
+      .run();
+  } catch (err) {
+    const msg = String((err && err.message) || err || "");
+    if (/unique|constraint/i.test(msg)) {
+      return jsonResponse({ ok: false, error: "That username is already taken. Try another." }, 409);
+    }
+    throw err;
+  }
+
+  if (changedFields.includes("full_name") && nextName && nextName !== "Olirm User" && nextName !== "NUVOS User") {
+    try {
+      await saveUserMemory(env, auth.user.id, {
+        category: "identity",
+        fact_key: "account_holder_name",
+        fact_text: "User's name is " + nextName,
+        source: "profile_settings",
+      });
+    } catch {
+      // Non-fatal memory sync
+    }
+  }
+
+  const updatedRow = await env.DB.prepare(
+    "SELECT id, login_id, username, email, full_name, provider, created_at, COALESCE(role, 'user') AS role, COALESCE(email_verified, 0) AS email_verified FROM users WHERE id = ?"
+  )
+    .bind(auth.user.id)
+    .first();
+
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: auth.user.id,
+      loginId: auth.user.login_id,
+      eventType: "profile_updated",
+      severity: "info",
+      details: changedFields.length ? "Updated fields: " + changedFields.join(", ") : "Profile saved without changes",
+    },
+    ctx
+  );
+
+  return jsonResponse({
+    ok: true,
+    user: publicUserShape(updatedRow || { ...auth.user, full_name: nextName, username: nextUsername }, env),
+    message: "Profile updated.",
+  });
+}
+
+async function handleResendVerificationAuth(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Please log in first." }, 401);
+  }
+  const rl = await enforceRateLimit(env, "rl:verify:resend:auth:u:" + auth.user.id, 3, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+
+  if (auth.user.provider !== "password") {
+    return jsonResponse({ ok: false, error: "Email is already managed by your sign-in provider." }, 400);
+  }
+  if (!auth.user.email || !String(auth.user.email).includes("@")) {
+    return jsonResponse({ ok: false, error: "This account does not have an email address to verify." }, 400);
+  }
+  if (auth.user.email_verified) {
+    return jsonResponse({ ok: false, error: "Your email address is already verified." }, 400);
+  }
+  await createAndSendEmailVerification(env, auth.user.id, auth.user.email, ctx);
+  return jsonResponse({ ok: true, message: "Verification email sent. Check your inbox." });
+}
+
+async function handleExportAccountData(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Please log in to export your data." }, 401);
+  }
+  const rl = await enforceRateLimit(env, "rl:export:u:" + auth.user.id, 5, 15 * 60 * 1000);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+
+  const preferences = await loadUserPreferences(env, auth.user.id, auth.user);
+  let activeSessions = [];
+  try {
+    const sessRes = await env.DB.prepare(
+      "SELECT device_label, country, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY COALESCE(last_seen_at, created_at) DESC LIMIT 50"
+    )
+      .bind(auth.user.id, Date.now())
+      .all();
+    activeSessions = (sessRes && Array.isArray(sessRes.results) ? sessRes.results : []).map((s) => ({
+      device_label: s.device_label || "Browser Session",
+      country: s.country || "",
+      created_at: s.created_at ? Number(s.created_at) : null,
+      last_seen_at: s.last_seen_at ? Number(s.last_seen_at) : null,
+      expires_at: s.expires_at ? Number(s.expires_at) : null,
+    }));
+  } catch {
+    activeSessions = [];
+  }
+
+  let memories = [];
+  try {
+    memories = (await loadUserMemories(env, auth.user.id, 100)).map((m) => ({
+      category: m.category || "",
+      fact_key: m.fact_key || "",
+      fact_text: m.fact_text || "",
+      source: m.source || "",
+      created_at: m.created_at ? Number(m.created_at) : null,
+      updated_at: m.updated_at ? Number(m.updated_at) : null,
+    }));
+  } catch {
+    memories = [];
+  }
+
+  const conversations = [];
+  try {
+    const convRes = await env.DB.prepare(
+      "SELECT id, title, created_at, updated_at FROM chat_conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50"
+    )
+      .bind(auth.user.id)
+      .all();
+    const convRows = convRes && Array.isArray(convRes.results) ? convRes.results : [];
+    for (const c of convRows) {
+      const decTitle = await decryptField(c.title, env);
+      const msgRes = await env.DB.prepare(
+        "SELECT role, content, created_at FROM chat_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC LIMIT 200"
+      )
+        .bind(c.id, auth.user.id)
+        .all();
+      const msgRows = msgRes && Array.isArray(msgRes.results) ? msgRes.results : [];
+      const messages = [];
+      for (const m of msgRows) {
+        messages.push({
+          role: m.role || "",
+          content: await decryptField(m.content, env),
+          created_at: m.created_at ? Number(m.created_at) : null,
+        });
+      }
+      conversations.push({
+        title: decTitle || "Conversation",
+        created_at: c.created_at ? Number(c.created_at) : null,
+        updated_at: c.updated_at ? Number(c.updated_at) : null,
+        messages,
+      });
+    }
+  } catch {
+    // Continue with empty conversations if unavailable
+  }
+
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: auth.user.id,
+      loginId: auth.user.login_id,
+      eventType: "account_data_exported",
+      severity: "info",
+      details: "User exported account data archive",
+    },
+    ctx
+  );
+
+  const exportPayload = {
+    exported_at: new Date().toISOString(),
+    account: {
+      id: auth.user.id,
+      login_id: auth.user.login_id,
+      username: auth.user.username || "",
+      email: auth.user.email || "",
+      email_verified: Boolean(auth.user.email_verified),
+      full_name: auth.user.full_name || "",
+      provider: auth.user.provider || "password",
+      role: auth.user.role || "user",
+      created_at: auth.user.created_at || null,
+    },
+    preferences,
+    active_sessions: activeSessions,
+    memories,
+    conversations,
+  };
+
+  return new Response(JSON.stringify(exportPayload, null, 2), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="olirm-account-data.json"',
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+async function handleDeleteAccount(request, env, ctx = null) {
+  if (!env.DB) {
+    return jsonResponse({ ok: false, error: "Database binding missing." }, 500);
+  }
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ ok: false, error: "Please log in to delete your account." }, 401);
+  }
+  const ipHash = await getClientIpHash(request);
+  const [rlUser, rlIp] = await Promise.all([
+    enforceRateLimit(env, "rl:delacct:u:" + auth.user.id, 5, 15 * 60 * 1000),
+    enforceRateLimit(env, "rl:delacct:ip:" + ipHash, 10, 15 * 60 * 1000),
+  ]);
+  if (!rlUser.allowed) return rateLimitResponse(rlUser.retryAfterSec);
+  if (!rlIp.allowed) return rateLimitResponse(rlIp.retryAfterSec);
+
+  const { data: body, errorResponse } = await parseJsonOrError(request);
+  if (errorResponse) return errorResponse;
+
+  if (String(body.confirm_text || "").trim() !== "DELETE") {
+    return jsonResponse({ ok: false, error: "Type DELETE to confirm permanent account deletion." }, 400);
+  }
+
+  if (isAdminUser(auth.user, env)) {
+    let mfaEnabled = false;
+    try {
+      const mfaRow = await env.DB.prepare("SELECT enabled FROM admin_totp WHERE user_id = ?")
+        .bind(auth.user.id)
+        .first();
+      mfaEnabled = Boolean(mfaRow && Number(mfaRow.enabled) === 1);
+    } catch {
+      mfaEnabled = false;
+    }
+    if (mfaEnabled && !auth.mfaVerifiedAt) {
+      return jsonResponse(
+        { ok: false, error: "Verify your admin 2FA session before deleting this account." },
+        403
+      );
+    }
+  }
+
+  const row = await env.DB.prepare(
+    "SELECT id, login_id, email, password_hash, password_salt, provider FROM users WHERE id = ?"
+  )
+    .bind(auth.user.id)
+    .first();
+  if (!row) {
+    return jsonResponse({ ok: false, error: "Account not found." }, 404);
+  }
+
+  if (row.provider === "password") {
+    const currentPassword = String(body.current_password || "");
+    if (!currentPassword || !row.password_hash || !row.password_salt) {
+      return jsonResponse({ ok: false, error: "Enter your current password to delete your account." }, 401);
+    }
+    const pepper = String((env && env.PASSWORD_PEPPER) || "");
+    const derived = await hashPassword(currentPassword, row.password_salt, pepper);
+    let ok = timingSafeEqual(hexToBytes(derived.hashHex), hexToBytes(row.password_hash));
+    if (!ok && pepper) {
+      const legacy = await hashPassword(currentPassword, row.password_salt, "");
+      ok = timingSafeEqual(hexToBytes(legacy.hashHex), hexToBytes(row.password_hash));
+    }
+    if (!ok) {
+      return jsonResponse({ ok: false, error: "Current password is incorrect." }, 401);
+    }
+  } else {
+    const expectedEmail = String(row.email || row.login_id || "").trim().toLowerCase();
+    const confirmEmail = String(body.confirm_email || "").trim().toLowerCase();
+    if (!confirmEmail || !expectedEmail || confirmEmail !== expectedEmail) {
+      return jsonResponse({ ok: false, error: "Enter your account email exactly to confirm deletion." }, 400);
+    }
+  }
+
+  const deleteTargets = [
+    ["DELETE FROM sessions WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM user_memories WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM chat_messages WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM chat_conversations WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM user_preferences WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM password_reset_tokens WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM email_verification_tokens WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM admin_totp WHERE user_id = ?", [auth.user.id]],
+    ["DELETE FROM login_attempts WHERE login_id = ? OR login_id LIKE ?", [row.login_id, row.login_id + "#%"]],
+  ];
+  for (const [sql, params] of deleteTargets) {
+    try {
+      await env.DB.prepare(sql).bind(...params).run();
+    } catch {
+      // Optional table may be absent on minimal mock DBs
+    }
+  }
+  await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(auth.user.id).run();
+
+  await recordSecurityEvent(
+    env,
+    request,
+    {
+      userId: auth.user.id,
+      loginId: row.login_id,
+      eventType: "account_deleted",
+      severity: "warning",
+      details: "User permanently deleted account and associated data",
+    },
+    ctx
+  );
+
+  return jsonResponseWithCookies(
+    { ok: true, message: "Your account and saved data have been permanently deleted." },
+    200,
+    buildSessionCookieHeaders("", "", { clear: true })
   );
 }
 
@@ -8466,6 +8922,14 @@ export default {
         resp = await handleRevokeSession(request, env, ctx);
       } else if (request.method === "POST" && url.pathname === "/api/auth/change-password") {
         resp = await handleChangePassword(request, env);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/profile") {
+        resp = await handleUpdateProfile(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/resend-verification") {
+        resp = await handleResendVerificationAuth(request, env, ctx);
+      } else if (request.method === "GET" && url.pathname === "/api/auth/export") {
+        resp = await handleExportAccountData(request, env, ctx);
+      } else if (request.method === "POST" && url.pathname === "/api/auth/delete-account") {
+        resp = await handleDeleteAccount(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/admin/security-events") {
         resp = await handleAdminSecurityEvents(request, env, ctx);
       } else if (request.method === "GET" && url.pathname === "/api/admin/summary") {
