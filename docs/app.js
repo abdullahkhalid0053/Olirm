@@ -317,11 +317,43 @@
     const voicePicker = document.getElementById("voicePicker");
     const modePicker = document.getElementById("modePicker");
     const changePwSection = document.getElementById("changePwSection");
+    const oauthPasswordNote = document.getElementById("oauthPasswordNote");
+    const oauthPasswordNoteText = document.getElementById("oauthPasswordNoteText");
     const curPwInput = document.getElementById("curPwInput");
     const newPwInput = document.getElementById("newPwInput");
+    const confirmNewPwInput = document.getElementById("confirmNewPwInput");
+    const toggleChangePwVisBtn = document.getElementById("toggleChangePwVisBtn");
     const changePwSubmitBtn = document.getElementById("changePwSubmitBtn");
     const changePwMsg = document.getElementById("changePwMsg");
     const logoutAllBtn = document.getElementById("logoutAllBtn");
+    const accAvatarBadge = document.getElementById("accAvatarBadge");
+    const accDisplayName = document.getElementById("accDisplayName");
+    const accUsernameHandle = document.getElementById("accUsernameHandle");
+    const accProviderBadge = document.getElementById("accProviderBadge");
+    const accVerifiedBadge = document.getElementById("accVerifiedBadge");
+    const accRoleBadge = document.getElementById("accRoleBadge");
+    const accEmailValue = document.getElementById("accEmailValue");
+    const accCopyEmailBtn = document.getElementById("accCopyEmailBtn");
+    const accResendVerifyBtn = document.getElementById("accResendVerifyBtn");
+    const accLoginIdRow = document.getElementById("accLoginIdRow");
+    const accLoginIdValue = document.getElementById("accLoginIdValue");
+    const accMemberSinceValue = document.getElementById("accMemberSinceValue");
+    const accSessionCountValue = document.getElementById("accSessionCountValue");
+    const accVerifyMsg = document.getElementById("accVerifyMsg");
+    const accFullNameInput = document.getElementById("accFullNameInput");
+    const accUsernameInput = document.getElementById("accUsernameInput");
+    const saveProfileBtn = document.getElementById("saveProfileBtn");
+    const accProfileMsg = document.getElementById("accProfileMsg");
+    const exportAccountDataBtn = document.getElementById("exportAccountDataBtn");
+    const accExportMsg = document.getElementById("accExportMsg");
+    const deleteAccountDetails = document.getElementById("deleteAccountDetails");
+    const deleteAcctPwWrap = document.getElementById("deleteAcctPwWrap");
+    const deleteAcctPwInput = document.getElementById("deleteAcctPwInput");
+    const deleteAcctEmailWrap = document.getElementById("deleteAcctEmailWrap");
+    const deleteAcctEmailInput = document.getElementById("deleteAcctEmailInput");
+    const deleteAcctConfirmInput = document.getElementById("deleteAcctConfirmInput");
+    const deleteAccountBtn = document.getElementById("deleteAccountBtn");
+    const deleteAccountMsg = document.getElementById("deleteAccountMsg");
     const guestBadgePill = document.getElementById("guestBadgePill");
     const topSignInBtn = document.getElementById("topSignInBtn");
     const cornerLogoutWrap = document.getElementById("cornerLogoutWrap");
@@ -658,6 +690,33 @@
       if (chatBubblesHost) chatBubblesHost.textContent = "";
       const activeDevicesHost = document.getElementById("activeDevicesList");
       if (activeDevicesHost) activeDevicesHost.textContent = "";
+      if (accSessionCountValue) accSessionCountValue.textContent = "—";
+      if (accAvatarBadge) accAvatarBadge.textContent = "O";
+      if (accDisplayName) accDisplayName.textContent = "Olirm User";
+      if (accUsernameHandle) accUsernameHandle.textContent = "No username set";
+      if (accProviderBadge) accProviderBadge.textContent = "Password";
+      if (accVerifiedBadge) {
+        accVerifiedBadge.textContent = "Unverified";
+        accVerifiedBadge.classList.remove("is-ok", "is-warn");
+      }
+      if (accRoleBadge) accRoleBadge.classList.add("hidden");
+      if (accEmailValue) accEmailValue.textContent = "—";
+      if (accCopyEmailBtn) accCopyEmailBtn.classList.add("hidden");
+      if (accResendVerifyBtn) accResendVerifyBtn.classList.add("hidden");
+      if (accLoginIdRow) accLoginIdRow.classList.add("hidden");
+      if (accLoginIdValue) accLoginIdValue.textContent = "—";
+      if (accMemberSinceValue) accMemberSinceValue.textContent = "—";
+      [accFullNameInput, accUsernameInput, curPwInput, newPwInput, confirmNewPwInput, deleteAcctPwInput, deleteAcctEmailInput, deleteAcctConfirmInput].forEach((el) => {
+        if (el) el.value = "";
+      });
+      if (deleteAccountDetails) deleteAccountDetails.open = false;
+      [accVerifyMsg, accProfileMsg, changePwMsg, accExportMsg, deleteAccountMsg].forEach((el) => {
+        if (el) showAccountMsg(el, "", "");
+      });
+      if (curPwInput) curPwInput.type = "password";
+      if (newPwInput) newPwInput.type = "password";
+      if (confirmNewPwInput) confirmNewPwInput.type = "password";
+      if (toggleChangePwVisBtn) toggleChangePwVisBtn.textContent = "Show";
       if (typeof loginPasswordInput !== "undefined" && loginPasswordInput) loginPasswordInput.value = "";
       if (typeof signupPasswordInput !== "undefined" && signupPasswordInput) signupPasswordInput.value = "";
       if (typeof signupConfirmInput !== "undefined" && signupConfirmInput) signupConfirmInput.value = "";
@@ -2356,7 +2415,7 @@
         design: "DESIGN",
         voice: "VOICE & SETTINGS",
         mode: "CALL MODE",
-        account: "ACCOUNT",
+        account: "ACCOUNT & DEVICES",
       };
       if (drawerPanelTitle) drawerPanelTitle.textContent = titles[panelName] || "MENU";
       const isChat = panelName === "chats";
@@ -2373,15 +2432,12 @@
 
       if (panelName === "voice") {
         refreshPickerChips();
-        if (changePwSection) {
-          const isLocalPw = !guestMode && Boolean(currentUser && currentUser.provider === "password");
-          changePwSection.classList.toggle("hidden", !isLocalPw);
-        }
       } else if (panelName === "mode") {
         refreshPickerChips();
       } else if (panelName === "account") {
         if (drawerAuthActions) drawerAuthActions.classList.toggle("hidden", guestMode || !AUTH_REQUIRED);
         if (drawerGuestActions) drawerGuestActions.classList.toggle("hidden", !guestMode);
+        if (!guestMode && typeof renderAccountProfile === "function") renderAccountProfile(true);
         if (!guestMode && typeof loadActiveDevices === "function") loadActiveDevices();
         if (!guestMode && typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
         if (!guestMode && typeof loadAdmin2faStatus === "function") loadAdmin2faStatus();
@@ -2516,12 +2572,32 @@
         syncUserPreferencesToServer();
       });
     }
+    if (toggleChangePwVisBtn) {
+      toggleChangePwVisBtn.addEventListener("click", () => {
+        const show = curPwInput ? curPwInput.type === "password" : true;
+        const nextType = show ? "text" : "password";
+        if (curPwInput) curPwInput.type = nextType;
+        if (newPwInput) newPwInput.type = nextType;
+        if (confirmNewPwInput) confirmNewPwInput.type = nextType;
+        toggleChangePwVisBtn.textContent = show ? "Hide" : "Show";
+      });
+    }
     if (changePwSubmitBtn) {
       changePwSubmitBtn.addEventListener("click", async () => {
         const curPw = curPwInput ? curPwInput.value : "";
         const newPw = newPwInput ? newPwInput.value : "";
-        if (!curPw || !newPw) {
-          showAccountMsg(changePwMsg, "Enter both current and new password.", "err");
+        const confirmPw = confirmNewPwInput ? confirmNewPwInput.value : "";
+        if (!curPw || !newPw || !confirmPw) {
+          showAccountMsg(changePwMsg, "Enter your current password, new password, and confirmation.", "err");
+          return;
+        }
+        if (newPw !== confirmPw) {
+          showAccountMsg(changePwMsg, "New password and confirmation do not match.", "err");
+          return;
+        }
+        const pwChecks = checkStrongPassword(newPw);
+        if (!pwChecks.len || !pwChecks.upper || !pwChecks.lower || !pwChecks.special) {
+          showAccountMsg(changePwMsg, "New password must be 8+ characters with uppercase, lowercase, and a symbol.", "err");
           return;
         }
         changePwSubmitBtn.disabled = true;
@@ -2541,12 +2617,179 @@
             if (data.csrf_token) setStoredCsrf(data.csrf_token);
             if (curPwInput) curPwInput.value = "";
             if (newPwInput) newPwInput.value = "";
-            showAccountMsg(changePwMsg, data.message || "Password updated.", "ok");
+            if (confirmNewPwInput) confirmNewPwInput.value = "";
+            showAccountMsg(changePwMsg, data.message || "Password updated. Other devices have been signed out.", "ok");
+            if (typeof loadActiveDevices === "function") loadActiveDevices();
           }
         } catch (_) {
           showAccountMsg(changePwMsg, "Network error updating password.", "err");
         } finally {
           changePwSubmitBtn.disabled = false;
+        }
+      });
+    }
+    if (accCopyEmailBtn) {
+      accCopyEmailBtn.addEventListener("click", async () => {
+        const val = accEmailValue ? String(accEmailValue.textContent || "").trim() : "";
+        if (!val || val === "—") return;
+        try {
+          await navigator.clipboard.writeText(val);
+          accCopyEmailBtn.textContent = "Copied";
+          setTimeout(() => { accCopyEmailBtn.textContent = "Copy"; }, 1600);
+        } catch (_) {
+          showAccountMsg(accVerifyMsg, "Could not copy email automatically.", "err");
+        }
+      });
+    }
+    if (accResendVerifyBtn) {
+      accResendVerifyBtn.addEventListener("click", async () => {
+        accResendVerifyBtn.disabled = true;
+        showAccountMsg(accVerifyMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/resend-verification`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({}),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(accVerifyMsg, data.error || "Could not send verification email.", "err");
+          } else {
+            showAccountMsg(accVerifyMsg, data.message || "Verification email sent.", "ok");
+          }
+        } catch (_) {
+          showAccountMsg(accVerifyMsg, "Network error sending verification email.", "err");
+        } finally {
+          accResendVerifyBtn.disabled = false;
+        }
+      });
+    }
+    if (saveProfileBtn) {
+      saveProfileBtn.addEventListener("click", async () => {
+        const fullName = accFullNameInput ? accFullNameInput.value.trim() : "";
+        const usernameRaw = accUsernameInput ? accUsernameInput.value.trim() : "";
+        if (!fullName) {
+          showAccountMsg(accProfileMsg, "Display name cannot be empty.", "err");
+          return;
+        }
+        saveProfileBtn.disabled = true;
+        showAccountMsg(accProfileMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/profile`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ full_name: fullName, username: usernameRaw }),
+          });
+          if (resp.status === 401) { handleExpiredSession(); return; }
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(accProfileMsg, data.error || "Could not update profile.", "err");
+          } else {
+            if (data.user) {
+              currentUser = data.user;
+              setStoredUser(data.user);
+            }
+            if (typeof renderAccountProfile === "function") renderAccountProfile(true);
+            showAccountMsg(accProfileMsg, data.message || "Profile updated.", "ok");
+          }
+        } catch (_) {
+          showAccountMsg(accProfileMsg, "Network error updating profile.", "err");
+        } finally {
+          saveProfileBtn.disabled = false;
+        }
+      });
+    }
+    if (exportAccountDataBtn) {
+      exportAccountDataBtn.addEventListener("click", async () => {
+        exportAccountDataBtn.disabled = true;
+        showAccountMsg(accExportMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetchWithTimeout(`${edgeBase}/api/auth/export`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 15000);
+          if (resp.status === 401) { handleExpiredSession(); return; }
+          if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            showAccountMsg(accExportMsg, errData.error || "Could not export account data.", "err");
+            return;
+          }
+          const blob = await resp.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "olirm-account-data.json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1000);
+          showAccountMsg(accExportMsg, "Account data downloaded (olirm-account-data.json).", "ok");
+        } catch (_) {
+          showAccountMsg(accExportMsg, "Network error exporting account data.", "err");
+        } finally {
+          exportAccountDataBtn.disabled = false;
+        }
+      });
+    }
+    if (deleteAccountBtn) {
+      deleteAccountBtn.addEventListener("click", async () => {
+        const confirmText = deleteAcctConfirmInput ? deleteAcctConfirmInput.value.trim() : "";
+        if (confirmText !== "DELETE") {
+          showAccountMsg(deleteAccountMsg, "Type DELETE to confirm permanent account deletion.", "err");
+          return;
+        }
+        const isLocalPw = Boolean(currentUser && currentUser.provider === "password");
+        const payload = { confirm_text: confirmText };
+        if (isLocalPw) {
+          const pw = deleteAcctPwInput ? deleteAcctPwInput.value : "";
+          if (!pw) {
+            showAccountMsg(deleteAccountMsg, "Enter your current password to confirm deletion.", "err");
+            return;
+          }
+          payload.current_password = pw;
+        } else {
+          const em = deleteAcctEmailInput ? deleteAcctEmailInput.value.trim() : "";
+          if (!em) {
+            showAccountMsg(deleteAccountMsg, "Enter your account email to confirm deletion.", "err");
+            return;
+          }
+          payload.confirm_email = em;
+        }
+        deleteAccountBtn.disabled = true;
+        showAccountMsg(deleteAccountMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/delete-account`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(deleteAccountMsg, data.error || "Could not delete account.", "err");
+            return;
+          }
+          setStoredGuestMode(false);
+          if (typeof toggleAccountPopover === "function") toggleAccountPopover(false);
+          showAuthScreen("login", data.message || "Your account has been permanently deleted.", "info");
+          teardownAudioAndMic("account_deleted");
+          resetClientAccountState();
+        } catch (_) {
+          showAccountMsg(deleteAccountMsg, "Network error deleting account.", "err");
+        } finally {
+          deleteAccountBtn.disabled = false;
         }
       });
     }
@@ -4579,6 +4822,7 @@
       currentUser = user || null;
       if (csrf) setStoredCsrf(csrf);
       if (user) setStoredUser(user);
+      if (typeof renderAccountProfile === "function") renderAccountProfile(true);
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
     }
 
@@ -4800,6 +5044,7 @@
       try { localStorage.setItem(ONBOARDED_STORAGE_KEY, "1"); } catch (_) {}
       currentUser = user || null;
       if (user) setStoredUser(user);
+      if (typeof renderAccountProfile === "function") renderAccountProfile(true);
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       if (serverPrefs) {
         applyUserPreferences(serverPrefs, user && user.id, enteringFromHidden);
@@ -7987,6 +8232,78 @@
       });
     }
 
+    function renderAccountProfile(syncInputs = false) {
+      if (guestMode || !currentUser) return;
+      const u = currentUser;
+      const displayName = String(u.full_name || "").trim() || String(u.username || u.email || u.login_id || "Olirm User").trim();
+      const username = String(u.username || "").trim();
+      const email = String(u.email || "").trim();
+      const loginId = String(u.login_id || "").trim();
+      const providerRaw = String(u.provider || "password").trim().toLowerCase();
+      const providerLabel = providerRaw === "google" ? "Google" : (providerRaw === "apple" ? "Apple" : "Password");
+      const isLocalPw = providerRaw === "password";
+      const isVerified = Boolean(u.email_verified);
+      const isAdmin = Boolean(u.is_admin === true);
+
+      if (accAvatarBadge) {
+        const parts = displayName.split(/\s+/).filter(Boolean);
+        let initials = "O";
+        if (parts.length >= 2) initials = (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+        else if (parts.length === 1) initials = parts[0].slice(0, 2).toUpperCase();
+        accAvatarBadge.textContent = initials || "O";
+      }
+      if (accDisplayName) accDisplayName.textContent = displayName;
+      if (accUsernameHandle) accUsernameHandle.textContent = username ? ("@" + username) : "No username set";
+      if (accProviderBadge) accProviderBadge.textContent = providerLabel;
+      if (accVerifiedBadge) {
+        accVerifiedBadge.classList.remove("is-ok", "is-warn");
+        if (isVerified) {
+          accVerifiedBadge.textContent = "Verified";
+          accVerifiedBadge.classList.add("is-ok");
+        } else if (email) {
+          accVerifiedBadge.textContent = "Unverified";
+          accVerifiedBadge.classList.add("is-warn");
+        } else {
+          accVerifiedBadge.textContent = "Local ID";
+        }
+      }
+      if (accRoleBadge) accRoleBadge.classList.toggle("hidden", !isAdmin);
+      if (accEmailValue) accEmailValue.textContent = email || "Not set";
+      if (accCopyEmailBtn) accCopyEmailBtn.classList.toggle("hidden", !email);
+      if (accResendVerifyBtn) accResendVerifyBtn.classList.toggle("hidden", !(isLocalPw && email && !isVerified));
+      if (accLoginIdRow && accLoginIdValue) {
+        const showLoginId = Boolean(loginId && loginId.toLowerCase() !== email.toLowerCase());
+        accLoginIdRow.classList.toggle("hidden", !showLoginId);
+        accLoginIdValue.textContent = showLoginId ? loginId : "—";
+      }
+      if (accMemberSinceValue) {
+        if (u.created_at) {
+          try {
+            accMemberSinceValue.textContent = new Date(Number(u.created_at)).toLocaleDateString(undefined, {
+              year: "numeric",
+              month: "short",
+              day: "numeric",
+            });
+          } catch (_) {
+            accMemberSinceValue.textContent = "—";
+          }
+        } else {
+          accMemberSinceValue.textContent = "—";
+        }
+      }
+      if (syncInputs) {
+        if (accFullNameInput) accFullNameInput.value = String(u.full_name || "");
+        if (accUsernameInput) accUsernameInput.value = username;
+      }
+      if (changePwSection) changePwSection.classList.toggle("hidden", !isLocalPw);
+      if (oauthPasswordNote) oauthPasswordNote.classList.toggle("hidden", isLocalPw);
+      if (oauthPasswordNoteText && !isLocalPw) {
+        oauthPasswordNoteText.textContent = `Your password is managed through ${providerLabel}. You can manage active devices and export your data below.`;
+      }
+      if (deleteAcctPwWrap) deleteAcctPwWrap.classList.toggle("hidden", !isLocalPw);
+      if (deleteAcctEmailWrap) deleteAcctEmailWrap.classList.toggle("hidden", isLocalPw);
+    }
+
     // ===== Active Logged-In Devices (#8) =====
     async function loadActiveDevices() {
       const host = document.getElementById("activeDevicesList");
@@ -8018,6 +8335,9 @@
         if (!resp.ok) throw new Error("sessions " + resp.status);
         const data = await resp.json();
         const list = Array.isArray(data.sessions) ? data.sessions : [];
+        if (accSessionCountValue) {
+          accSessionCountValue.textContent = String(list.length);
+        }
         host.textContent = "";
         if (!list.length) {
           const empty = document.createElement("div");
