@@ -5325,18 +5325,45 @@ async function handleMemoryList(request, env) {
 }
 
 const _URDU_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-const _ROMAN_URDU_STRONG_RE = /\b(?:kya|kia|hai|hain|mein|mujhe|mje|yaar|yar|bhaai|bhai|batao|btao|btado|nahi|nhi|mera|meri|mere|karo|krdo|samjha|samjhao|samajh|zaruri|zaroori|hota|hoti|hote|matlab|asal|galti|frq|farq|kyun|kyu|kese|kaise|kitna|kitne|kitni|aap|tum|hoga|hogi|chahiye|wala|wali|wale|abhi|phir|lekin|magar|agar|toh|bhi|kuch|bohot|bahut|acha|accha|theek|thik|shukriya|salam|assalam|kaun|kahan|konsa|kaunsa|batana|bataiye|karna|karni|krna|krni|sawal|jawab|masla)\b/gi;
+const _ROMAN_URDU_STRONG_RE = /\b(?:kya|kia|hai|hain|mein|mujhe|mje|yaar|yar|bhaai|bhai|batao|btao|btado|nahi|nhi|mera|meri|mere|karo|krdo|samjha|samjhao|samajh|samajhne|zaruri|zaroori|hota|hoti|hote|matlab|asal|galti|frq|farq|kyun|kyu|kese|kaise|kitna|kitne|kitni|aap|tum|hoga|hogi|chahiye|wala|wali|wale|abhi|phir|lekin|magar|agar|toh|bhi|kuch|bohot|bahut|acha|accha|theek|thik|shukriya|salam|assalam|kaun|kahan|konsa|kaunsa|batana|bataiye|karna|karni|krna|krni|sawal|jawab|masla|isay|usay|aasaan|tareeqa|yeh|woh)\b/gi;
 const _ROMAN_URDU_WEAK_RE = /\b(?:ka|ki|ke|ko|se|aur|par|tha|thi)\b/gi;
+
+function stripCodeAndUrls(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/gi, " ");
+}
 
 function detectUserLanguageScript(text) {
   const s = String(text || "").trim();
   if (!s) return "en";
-  if (_URDU_SCRIPT_RE.test(s)) return "ur";
-  const strongHits = (s.match(_ROMAN_URDU_STRONG_RE) || []).length;
+  if (/\b(?:in|into|to|using)\s+roman\s+urdu\b|\broman\s+urdu\s+(?:mein|me|main)\b/i.test(s)) {
+    return "roman_ur";
+  }
+  if (/\b(?:in|into|to|using)\s+urdu\s+script\b/i.test(s)) {
+    return "ur";
+  }
+  if (/\b(?:in|into|to|using)\s+urdu\b/i.test(s)) {
+    return /\broman\b/i.test(s) ? "roman_ur" : "ur";
+  }
+  if (/\b(?:in|into|to|using)\s+english\b/i.test(s)) {
+    return "en";
+  }
+  const prose = stripCodeAndUrls(s);
+  if (_URDU_SCRIPT_RE.test(prose)) return "ur";
+  const strongHits = (prose.match(_ROMAN_URDU_STRONG_RE) || []).length;
   if (strongHits >= 1) return "roman_ur";
-  const weakHits = (s.match(_ROMAN_URDU_WEAK_RE) || []).length;
+  const weakHits = (prose.match(_ROMAN_URDU_WEAK_RE) || []).length;
   if (weakHits >= 2) return "roman_ur";
   return "en";
+}
+
+function looksLikeRomanUrdu(text) {
+  const prose = stripCodeAndUrls(text);
+  const strongHits = (prose.match(_ROMAN_URDU_STRONG_RE) || []).length;
+  const weakHits = (prose.match(_ROMAN_URDU_WEAK_RE) || []).length;
+  return strongHits >= 2 || (strongHits >= 1 && strongHits + weakHits >= 3);
 }
 
 function buildLanguageDirective(text) {
@@ -8139,6 +8166,7 @@ async function handlePaperAiAsk(request, env, ctx = null) {
   if (paperFile) scopeParts.push(`File: ${paperFile}`);
   const scopeBlock = scopeParts.length ? scopeParts.join("\n") : "Folder: Uploaded Course Documents";
 
+  const expectedLang = detectUserLanguageScript(question);
   const systemPrompt = [
     "You are Olirm, a helpful AI study assistant for every uploaded course document — including math, theory, English, sciences, coding, labs, notes, and past papers.",
     "IDENTITY RULE: You are strictly Olirm. Never mention Gemini, ChatGPT, GPT, OpenAI, Grok, xAI, Claude, Anthropic, Google, or underlying models.",
@@ -8175,12 +8203,71 @@ async function handlePaperAiAsk(request, env, ctx = null) {
       _geminiQuotaReserved: true,
     });
   }
-  const answer = sanitizePaperAnswerText(rawAnswer, 6000);
+  let answer = sanitizePaperAnswerText(rawAnswer, 6000);
   if (!answer) {
     return jsonResponse(
       { ok: false, error: "Olirm Paper AI is temporarily busy. Please try again in a moment." },
       502
     );
+  }
+  if (expectedLang === "en" && looksLikeRomanUrdu(answer)) {
+    let rewriteAllowed = false;
+    if (guestMode) {
+      const rewriteIpHash = await getClientIpHash(request);
+      const rlDailyGuestRewrite = await enforceRateLimit(
+        env,
+        "rl:gemini:guest:paperask:d:" + rewriteIpHash,
+        GUEST_DAILY_PAPER_AI_QUOTA_PER_IP,
+        DAILY_QUOTA_WINDOW_MS
+      );
+      rewriteAllowed = Boolean(rlDailyGuestRewrite && rlDailyGuestRewrite.allowed);
+    } else {
+      const rlDailyUserRewrite = await enforceRateLimit(
+        env,
+        "rl:quota:paper:d:" + auth.user.id,
+        DAILY_PAPER_AI_QUOTA_PER_USER,
+        DAILY_QUOTA_WINDOW_MS
+      );
+      rewriteAllowed = Boolean(rlDailyUserRewrite && rlDailyUserRewrite.allowed);
+    }
+    if (rewriteAllowed) {
+      const rewriteBudget = await enforceGeminiSpendAndQuota(env, request, {
+        operation: "paper_ai",
+        userId: auth ? auth.user.id : null,
+        ctx,
+      });
+      if (rewriteBudget && rewriteBudget.allowed) {
+        const rewriteSystemPrompt = [
+          "You are Olirm, a helpful AI study assistant.",
+          "STRICT REWRITE RULE: Rewrite the draft answer below into clear, natural English ONLY.",
+          "Preserve all technical accuracy, formulas, and fenced markdown code blocks accurately.",
+          "Do NOT mention rewriting, translation, or underlying AI models or providers.",
+        ].join("\n");
+        const rewriteUserPrompt = `STUDENT QUESTION:\n${question}\n\nDRAFT ANSWER TO REWRITE IN ENGLISH:\n${answer}`;
+        let rewrittenRaw = await runCloudChatCompletion(env, {
+          systemPrompt: rewriteSystemPrompt,
+          userPrompt: rewriteUserPrompt,
+          temperature: 0.1,
+          maxTokens: 1400,
+          operation: "paper_ai",
+          _geminiQuotaReserved: true,
+        });
+        if (!rewrittenRaw) {
+          rewrittenRaw = await callGeminiBackend(env, {
+            systemPrompt: rewriteSystemPrompt,
+            userPrompt: rewriteUserPrompt,
+            temperature: 0.1,
+            maxTokens: 1400,
+            operation: "paper_ai",
+            _geminiQuotaReserved: true,
+          });
+        }
+        const rewritten = sanitizePaperAnswerText(rewrittenRaw, 6000);
+        if (rewritten && !looksLikeRomanUrdu(rewritten)) {
+          answer = rewritten;
+        }
+      }
+    }
   }
 
   if (guestMode) {

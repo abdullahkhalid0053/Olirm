@@ -43,7 +43,7 @@ vm.runInContext(
   stripped +
     "\nglobalThis.__resetSecuritySchemaState = () => { securitySchemaReady = false; securitySchemaPromise = null; };" +
     "\nglobalThis.__getSecuritySchemaState = () => ({ ready: securitySchemaReady, inFlight: Boolean(securitySchemaPromise) });" +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, looksLikeRomanUrdu, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk };",
   ctx,
   { filename: "worker.js" }
 );
@@ -105,6 +105,7 @@ const {
   handleAdminSummary,
   getGeminiBudgetSnapshot,
   detectUserLanguageScript,
+  looksLikeRomanUrdu,
   buildLanguageDirective,
   buildPublicPrompt,
   lookupLiveInfo,
@@ -2186,4 +2187,175 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection).");
+// ===== Explicit Language Overrides, Code-Block Stripping & Quota-Counted Single Rewrite Guard =====
+{
+  assert.equal(detectUserLanguageScript("Explain polymorphism in Roman Urdu"), "roman_ur");
+  assert.equal(detectUserLanguageScript("Explain 'karo' vs 'karna' in English"), "en");
+
+  const observedBuggyReply =
+    "Binary search ki time complexity **O(log n)** hoti hai. Isay samajhne ka aasaan tareeqa yeh hai ke har step par array half ho jata hai.";
+  assert.equal(looksLikeRomanUrdu(observedBuggyReply), true, "Observed Roman Urdu reply must be flagged");
+
+  const cleanEnglishWithCode = [
+    "Binary search runs in **O(log n)** time because it halves the search range at each step.",
+    "```cpp",
+    "// Roman Urdu comment inside code must NOT trigger false positive: kya hai hota",
+    "int binarySearch(int a[], int n, int target) { return -1; }",
+    "```",
+  ].join("\n");
+  assert.equal(looksLikeRomanUrdu(cleanEnglishWithCode), false, "English prose with code block must NOT be flagged");
+
+  const englishRewrite =
+    "Binary search has **O(log n)** time complexity because each comparison cuts the remaining search interval in half.";
+  const origFetch = ctx.fetch;
+  const mockSchemaCols = {
+    users: ["id", "login_id", "role", "email_verified", "email_verification_required"],
+    sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
+    security_events: ["id", "seq", "prev_hash", "entry_hash"],
+    admin_totp: ["user_id", "pending_secret_enc"],
+    ai_usage_budget: ["period_key", "last_accepted_nonce"],
+  };
+  function makePaperAiMockDb({ rejectSecondBudget = false, rejectSecondGuestDaily = false } = {}) {
+    const rateLimitKeys = [];
+    const budgetKeys = [];
+    let guestDailyHits = 0;
+    let budgetDayCalls = 0;
+    const db = {
+      prepare(sql) {
+        let bound = [];
+        return {
+          sql,
+          bind(...args) {
+            bound = args;
+            return this;
+          },
+          async run() { return { success: true, results: [] }; },
+          async all() { return { success: true, results: [] }; },
+          async first() {
+            if (/INSERT INTO rate_limits/i.test(sql)) {
+              const bucketKey = String(bound[0] || "");
+              rateLimitKeys.push(bucketKey);
+              if (bucketKey.startsWith("rl:gemini:guest:paperask:d:")) {
+                guestDailyHits += 1;
+                if (rejectSecondGuestDaily && guestDailyHits >= 2) {
+                  const limit = Number(bound[2] || 1);
+                  return { hit_count: limit + 1, window_start: Date.now(), blocked_until: Date.now() + 3600 * 1000 };
+                }
+              }
+              return { hit_count: 1, window_start: Date.now(), blocked_until: null };
+            }
+            if (/INSERT INTO ai_usage_budget/i.test(sql)) {
+              const periodKey = String(bound[0] || "");
+              budgetKeys.push(periodKey);
+              if (periodKey.startsWith("day:")) {
+                budgetDayCalls += 1;
+                if (rejectSecondBudget && budgetDayCalls >= 2) {
+                  return {
+                    request_count: Number(bound[2] || 1),
+                    estimated_cost_microusd: Number(bound[3] || 3000),
+                    last_accepted_nonce: "cap-exhausted-nonce",
+                    warn_sent: 1,
+                  };
+                }
+              }
+              return {
+                request_count: 1,
+                estimated_cost_microusd: 3000,
+                last_accepted_nonce: bound[4],
+                warn_sent: 0,
+              };
+            }
+            return null;
+          },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map((s) => {
+          const pm = String(s.sql || "").match(/^PRAGMA table_info\((\w+)\)/i);
+          if (pm) return { success: true, results: (mockSchemaCols[pm[1]] || []).map((name) => ({ name })) };
+          return { success: true, results: [] };
+        });
+      },
+    };
+    return { db, rateLimitKeys, budgetKeys };
+  }
+  function makePaperAiReq() {
+    return new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.55",
+      },
+      body: JSON.stringify({
+        question: "Explain binary search time complexity briefly.",
+        folder_name: "DSA",
+        paper_title: "Algorithms Final",
+      }),
+    });
+  }
+  try {
+    // 1. Quota & spend cap available -> rewrite runs ONCE and consumes a second quota/budget slot
+    const fetchCalls1 = [];
+    ctx.fetch = async (url, init) => {
+      fetchCalls1.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+      const text = fetchCalls1.length === 1 ? observedBuggyReply : englishRewrite;
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m1 = makePaperAiMockDb();
+    const resp1 = await handlePaperAiAsk(makePaperAiReq(), { DB: m1.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp1.status, 200);
+    const payload1 = await resp1.json();
+    assert.equal(payload1.ok, true);
+    assert.equal(fetchCalls1.length, 2, `Expected exactly 2 LLM calls (initial + 1 rewrite), got ${fetchCalls1.length}`);
+    assert.equal(payload1.answer, englishRewrite);
+    assert.equal(looksLikeRomanUrdu(payload1.answer), false);
+    assert.equal(m1.budgetKeys.length, 4, `Expected 4 ai_usage_budget inserts (2 day + 2 month), got ${m1.budgetKeys.length}`);
+    assert.equal(m1.rateLimitKeys.filter((k) => k.startsWith("rl:gemini:guest:paperask:d:")).length, 2);
+    assert.equal(m1.rateLimitKeys.filter((k) => k.startsWith("rl:gemini:ip:d:")).length, 2);
+    assert.ok((fetchCalls1[1].body?.systemInstruction?.parts?.[0]?.text || "").includes("STRICT REWRITE RULE"));
+
+    // 2. Global budget / spend cap exhausted on rewrite -> skip rewrite, return initial answer cleanly
+    const fetchCalls2 = [];
+    ctx.fetch = async () => {
+      fetchCalls2.push(1);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: observedBuggyReply }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m2 = makePaperAiMockDb({ rejectSecondBudget: true });
+    const resp2 = await handlePaperAiAsk(makePaperAiReq(), { DB: m2.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp2.status, 200);
+    const payload2 = await resp2.json();
+    assert.equal(payload2.ok, true);
+    assert.equal(fetchCalls2.length, 1, `Rewrite must be skipped when budget/spend cap is exhausted, got ${fetchCalls2.length}`);
+    assert.equal(payload2.answer, observedBuggyReply);
+
+    // 3. Guest daily quota exhausted on rewrite -> skip rewrite without charging global budget a 2nd time
+    const fetchCalls3 = [];
+    ctx.fetch = async () => {
+      fetchCalls3.push(1);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: observedBuggyReply }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m3 = makePaperAiMockDb({ rejectSecondGuestDaily: true });
+    const resp3 = await handlePaperAiAsk(makePaperAiReq(), { DB: m3.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp3.status, 200);
+    const payload3 = await resp3.json();
+    assert.equal(payload3.ok, true);
+    assert.equal(fetchCalls3.length, 1, `Rewrite must be skipped when guest daily quota is exhausted, got ${fetchCalls3.length}`);
+    assert.equal(payload3.answer, observedBuggyReply);
+    assert.equal(m3.budgetKeys.length, 2, `Global ai_usage_budget must NOT be charged a 2nd time, got ${m3.budgetKeys.length}`);
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection+QuotaCountedRewrite).");
