@@ -1230,6 +1230,11 @@ async function runSchemaInitBatched(db) {
         missingAlters.push(col.sql);
       }
     }
+    if (spec.table === "users" && !existingCols.has("username")) {
+      missingAlters.push(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(LOWER(username)) WHERE username IS NOT NULL AND username != ''"
+      );
+    }
   }
 
   if (missingAlters.length > 0) {
@@ -1254,15 +1259,6 @@ async function runSchemaInitBatched(db) {
         }
       }
     }
-  }
-  try {
-    await db
-      .prepare(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(LOWER(username)) WHERE username IS NOT NULL AND username != ''"
-      )
-      .run();
-  } catch {
-    // Legacy or minimal mock DBs without username column support
   }
 }
 

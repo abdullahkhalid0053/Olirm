@@ -2075,7 +2075,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     let failFirst = true;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const mockSchemaCols = {
-      users: ["id", "login_id", "role", "email_verified", "email_verification_required"],
+      users: ["id", "login_id", "username", "role", "email_verified", "email_verification_required"],
       sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
       security_events: ["id", "seq", "prev_hash", "entry_hash"],
       admin_totp: ["user_id", "pending_secret_enc"],
