@@ -1033,172 +1033,203 @@ function publicUserShape(row, env = null) {
 }
 
 let securitySchemaReady = false;
+let securitySchemaPromise = null;
+
+const SECURITY_SCHEMA_DDL = [
+  "CREATE TABLE IF NOT EXISTS security_events (" +
+    "id TEXT PRIMARY KEY, " +
+    "user_id TEXT, " +
+    "login_id TEXT, " +
+    "event_type TEXT NOT NULL, " +
+    "severity TEXT NOT NULL, " +
+    "ip_hash TEXT, " +
+    "country TEXT, " +
+    "user_agent TEXT, " +
+    "details TEXT, " +
+    "created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS password_reset_tokens (" +
+    "token_hash TEXT PRIMARY KEY, " +
+    "user_id TEXT NOT NULL, " +
+    "expires_at INTEGER NOT NULL, " +
+    "used_at INTEGER, " +
+    "created_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS chat_conversations (" +
+    "id TEXT PRIMARY KEY, " +
+    "user_id TEXT NOT NULL, " +
+    "title TEXT NOT NULL DEFAULT 'Voice Conversation', " +
+    "created_at INTEGER NOT NULL, " +
+    "updated_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS chat_messages (" +
+    "id TEXT PRIMARY KEY, " +
+    "conversation_id TEXT NOT NULL, " +
+    "user_id TEXT NOT NULL, " +
+    "role TEXT NOT NULL, " +
+    "content TEXT NOT NULL, " +
+    "created_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS user_preferences (" +
+    "user_id TEXT PRIMARY KEY, " +
+    "design_theme TEXT NOT NULL DEFAULT 'light', " +
+    "voice_style TEXT NOT NULL DEFAULT 'Achernar', " +
+    "call_mode TEXT NOT NULL DEFAULT 'assistant', " +
+    "updated_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS security_events_archive (" +
+    "day_key TEXT NOT NULL, " +
+    "event_type TEXT NOT NULL, " +
+    "severity TEXT NOT NULL, " +
+    "event_count INTEGER NOT NULL, " +
+    "archived_at INTEGER NOT NULL, " +
+    "PRIMARY KEY (day_key, event_type, severity))",
+  "CREATE TABLE IF NOT EXISTS admin_stats_mv (" +
+    "metric_key TEXT PRIMARY KEY, " +
+    "metric_value INTEGER NOT NULL, " +
+    "updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS email_verification_tokens (" +
+    "token_hash TEXT PRIMARY KEY, " +
+    "user_id TEXT NOT NULL, " +
+    "email TEXT NOT NULL, " +
+    "expires_at INTEGER NOT NULL, " +
+    "used_at INTEGER, " +
+    "created_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE INDEX IF NOT EXISTS idx_email_verif_user_id ON email_verification_tokens(user_id)",
+  "CREATE TABLE IF NOT EXISTS admin_totp (" +
+    "user_id TEXT PRIMARY KEY, " +
+    "secret_enc TEXT NOT NULL DEFAULT '', " +
+    "pending_secret_enc TEXT, " +
+    "enabled INTEGER NOT NULL DEFAULT 0, " +
+    "recovery_codes_json TEXT, " +
+    "last_step INTEGER NOT NULL DEFAULT 0, " +
+    "created_at INTEGER NOT NULL, " +
+    "updated_at INTEGER NOT NULL, " +
+    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS ai_usage_budget (" +
+    "period_key TEXT PRIMARY KEY, " +
+    "request_count INTEGER NOT NULL DEFAULT 0, " +
+    "estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, " +
+    "last_accepted_nonce TEXT NOT NULL DEFAULT '', " +
+    "warn_sent INTEGER NOT NULL DEFAULT 0, " +
+    "updated_at INTEGER NOT NULL)",
+];
+
+const SECURITY_SCHEMA_COLUMNS = [
+  {
+    table: "users",
+    columns: [
+      { name: "role", sql: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
+      { name: "email_verified", sql: "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0" },
+      { name: "email_verification_required", sql: "ALTER TABLE users ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0" },
+    ],
+  },
+  {
+    table: "sessions",
+    columns: [
+      { name: "user_agent", sql: "ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''" },
+      { name: "country", sql: "ALTER TABLE sessions ADD COLUMN country TEXT NOT NULL DEFAULT ''" },
+      { name: "ip_hash", sql: "ALTER TABLE sessions ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''" },
+      { name: "device_label", sql: "ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''" },
+      { name: "last_seen_at", sql: "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER" },
+      { name: "mfa_verified_at", sql: "ALTER TABLE sessions ADD COLUMN mfa_verified_at INTEGER" },
+    ],
+  },
+  {
+    table: "security_events",
+    columns: [
+      { name: "seq", sql: "ALTER TABLE security_events ADD COLUMN seq INTEGER" },
+      { name: "prev_hash", sql: "ALTER TABLE security_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''" },
+      { name: "entry_hash", sql: "ALTER TABLE security_events ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''" },
+    ],
+  },
+  {
+    table: "admin_totp",
+    columns: [
+      { name: "pending_secret_enc", sql: "ALTER TABLE admin_totp ADD COLUMN pending_secret_enc TEXT" },
+    ],
+  },
+  {
+    table: "ai_usage_budget",
+    columns: [
+      { name: "last_accepted_nonce", sql: "ALTER TABLE ai_usage_budget ADD COLUMN last_accepted_nonce TEXT NOT NULL DEFAULT ''" },
+    ],
+  },
+];
+
+async function runSchemaInitBatched(db) {
+  const hasBatch = typeof db.batch === "function";
+  const ddlStmts = SECURITY_SCHEMA_DDL.map((sql) => db.prepare(sql));
+  if (hasBatch) {
+    await db.batch(ddlStmts);
+  } else {
+    for (const stmt of ddlStmts) {
+      await stmt.run();
+    }
+  }
+
+  const pragmaStmts = SECURITY_SCHEMA_COLUMNS.map((t) => db.prepare(`PRAGMA table_info(${t.table})`));
+  const pragmaResults = hasBatch
+    ? await db.batch(pragmaStmts)
+    : await Promise.all(pragmaStmts.map((stmt) => stmt.all()));
+
+  const missingAlters = [];
+  for (let i = 0; i < SECURITY_SCHEMA_COLUMNS.length; i++) {
+    const spec = SECURITY_SCHEMA_COLUMNS[i];
+    const res = pragmaResults && pragmaResults[i];
+    const rows = Array.isArray(res && res.results) ? res.results : [];
+    // If table does not exist yet (e.g. fresh empty DB), PRAGMA returns 0 rows.
+    if (!rows.length) continue;
+    const existingCols = new Set(rows.map((r) => String((r && r.name) || "").toLowerCase()));
+    for (const col of spec.columns) {
+      if (!existingCols.has(col.name.toLowerCase())) {
+        missingAlters.push(col.sql);
+      }
+    }
+  }
+
+  if (missingAlters.length > 0) {
+    const alterStmts = missingAlters.map((sql) => db.prepare(sql));
+    try {
+      if (hasBatch) {
+        await db.batch(alterStmts);
+      } else {
+        for (const stmt of alterStmts) {
+          await stmt.run();
+        }
+      }
+    } catch (err) {
+      const msg = String((err && err.message) || err || "");
+      if (!/duplicate column/i.test(msg)) throw err;
+      for (const sql of missingAlters) {
+        try {
+          await db.prepare(sql).run();
+        } catch (innerErr) {
+          const innerMsg = String((innerErr && innerErr.message) || innerErr || "");
+          if (!/duplicate column/i.test(innerMsg)) throw innerErr;
+        }
+      }
+    }
+  }
+}
 
 async function ensureSecuritySchema(env) {
   if (securitySchemaReady || !env || !env.DB) return;
-  try {
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS security_events (" +
-        "id TEXT PRIMARY KEY, " +
-        "user_id TEXT, " +
-        "login_id TEXT, " +
-        "event_type TEXT NOT NULL, " +
-        "severity TEXT NOT NULL, " +
-        "ip_hash TEXT, " +
-        "country TEXT, " +
-        "user_agent TEXT, " +
-        "details TEXT, " +
-        "created_at INTEGER NOT NULL)"
-    ).run();
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS password_reset_tokens (" +
-        "token_hash TEXT PRIMARY KEY, " +
-        "user_id TEXT NOT NULL, " +
-        "expires_at INTEGER NOT NULL, " +
-        "used_at INTEGER, " +
-        "created_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS chat_conversations (" +
-        "id TEXT PRIMARY KEY, " +
-        "user_id TEXT NOT NULL, " +
-        "title TEXT NOT NULL DEFAULT 'Voice Conversation', " +
-        "created_at INTEGER NOT NULL, " +
-        "updated_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS chat_messages (" +
-        "id TEXT PRIMARY KEY, " +
-        "conversation_id TEXT NOT NULL, " +
-        "user_id TEXT NOT NULL, " +
-        "role TEXT NOT NULL, " +
-        "content TEXT NOT NULL, " +
-        "created_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS user_preferences (" +
-        "user_id TEXT PRIMARY KEY, " +
-        "design_theme TEXT NOT NULL DEFAULT 'light', " +
-        "voice_style TEXT NOT NULL DEFAULT 'Achernar', " +
-        "call_mode TEXT NOT NULL DEFAULT 'assistant', " +
-        "updated_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
+  if (securitySchemaPromise) return securitySchemaPromise;
+  const db = env.DB;
+  securitySchemaPromise = (async () => {
     try {
-      await env.DB.prepare(
-        "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"
-      ).run();
+      await runSchemaInitBatched(db);
+      securitySchemaReady = true;
     } catch {
-      // Column already exists
+      // Non-fatal schema init: leave securitySchemaReady=false so the next request retries
+      securitySchemaReady = false;
+    } finally {
+      securitySchemaPromise = null;
     }
-    const extraSessionCols = [
-      "ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE sessions ADD COLUMN country TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE sessions ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER",
-    ];
-    for (const stmt of extraSessionCols) {
-      try { await env.DB.prepare(stmt).run(); } catch { /* already exists */ }
-    }
-    const extraAuditCols = [
-      "ALTER TABLE security_events ADD COLUMN seq INTEGER",
-      "ALTER TABLE security_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE security_events ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
-    ];
-    for (const stmt of extraAuditCols) {
-      try { await env.DB.prepare(stmt).run(); } catch { /* already exists */ }
-    }
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS security_events_archive (" +
-        "day_key TEXT NOT NULL, " +
-        "event_type TEXT NOT NULL, " +
-        "severity TEXT NOT NULL, " +
-        "event_count INTEGER NOT NULL, " +
-        "archived_at INTEGER NOT NULL, " +
-        "PRIMARY KEY (day_key, event_type, severity))"
-    ).run();
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS admin_stats_mv (" +
-        "metric_key TEXT PRIMARY KEY, " +
-        "metric_value INTEGER NOT NULL, " +
-        "updated_at INTEGER NOT NULL)"
-    ).run();
-    try {
-      await env.DB.prepare(
-        "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0"
-      ).run();
-    } catch {
-      // Column already exists
-    }
-    try {
-      await env.DB.prepare(
-        "ALTER TABLE users ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0"
-      ).run();
-    } catch {
-      // Column already exists
-    }
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS email_verification_tokens (" +
-        "token_hash TEXT PRIMARY KEY, " +
-        "user_id TEXT NOT NULL, " +
-        "email TEXT NOT NULL, " +
-        "expires_at INTEGER NOT NULL, " +
-        "used_at INTEGER, " +
-        "created_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
-    try {
-      await env.DB.prepare(
-        "CREATE INDEX IF NOT EXISTS idx_email_verif_user_id ON email_verification_tokens(user_id)"
-      ).run();
-    } catch {
-      // Index may already exist
-    }
-    try {
-      await env.DB.prepare("ALTER TABLE sessions ADD COLUMN mfa_verified_at INTEGER").run();
-    } catch {
-      // Column already exists
-    }
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS admin_totp (" +
-        "user_id TEXT PRIMARY KEY, " +
-        "secret_enc TEXT NOT NULL DEFAULT '', " +
-        "pending_secret_enc TEXT, " +
-        "enabled INTEGER NOT NULL DEFAULT 0, " +
-        "recovery_codes_json TEXT, " +
-        "last_step INTEGER NOT NULL DEFAULT 0, " +
-        "created_at INTEGER NOT NULL, " +
-        "updated_at INTEGER NOT NULL, " +
-        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
-    ).run();
-    try {
-      await env.DB.prepare("ALTER TABLE admin_totp ADD COLUMN pending_secret_enc TEXT").run();
-    } catch {
-      // Column already exists
-    }
-    await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS ai_usage_budget (" +
-        "period_key TEXT PRIMARY KEY, " +
-        "request_count INTEGER NOT NULL DEFAULT 0, " +
-        "estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, " +
-        "last_accepted_nonce TEXT NOT NULL DEFAULT '', " +
-        "warn_sent INTEGER NOT NULL DEFAULT 0, " +
-        "updated_at INTEGER NOT NULL)"
-    ).run();
-    try {
-      await env.DB.prepare("ALTER TABLE ai_usage_budget ADD COLUMN last_accepted_nonce TEXT NOT NULL DEFAULT ''").run();
-    } catch {
-      // Column already exists
-    }
-    securitySchemaReady = true;
-  } catch {
-    // Non-fatal schema init retry on next request
-  }
+  })();
+  return securitySchemaPromise;
 }
 
 async function recordSecurityEvent(env, request, { userId = null, loginId = "", eventType, severity = "info", details = "" }, ctx = null) {

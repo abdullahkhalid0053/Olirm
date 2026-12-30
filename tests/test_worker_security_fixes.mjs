@@ -41,6 +41,8 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
+    "\nglobalThis.__resetSecuritySchemaState = () => { securitySchemaReady = false; securitySchemaPromise = null; };" +
+    "\nglobalThis.__getSecuritySchemaState = () => ({ ready: securitySchemaReady, inFlight: Boolean(securitySchemaPromise) });" +
     "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
   ctx,
   { filename: "worker.js" }
@@ -1659,7 +1661,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=50'), "voice-app.html must load ./app.js?v=50");
+  assert.ok(htmlSrc.includes('./app.js?v=52'), "voice-app.html must load ./app.js?v=52");
+  assert.ok(htmlSrc.includes("#panelAccount:not(.hidden)"), "voice-app.html must make #panelAccount scrollable");
   assert.ok(htmlSrc.includes('id="admin2faRegenBtn"'), "voice-app.html must include #admin2faRegenBtn");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
   assert.ok(!/<script(?![^>]*src=)(?![^>]*type="application\/(?:json|ld\+json)")/i.test(htmlSrc), "voice-app.html must have zero inline executable scripts (CSP)");
@@ -1710,11 +1713,296 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
 
   assert.ok(appSrc.includes('/api/admin/2fa/recovery-codes/regenerate'), "app.js must wire recovery code regeneration endpoint");
+  assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
+  assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v54'), "sw.js must bump CACHE_NAME to olirm-shell-v54");
+  assert.ok(swSrc.includes('olirm-shell-v56'), "sw.js must bump CACHE_NAME to olirm-shell-v56");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=50'), "sw.js must precache ./app.js?v=50");
+  assert.ok(swSrc.includes('./app.js?v=52'), "sw.js must precache ./app.js?v=52");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh).");
+// ===== Cold-Start Batched Schema Init, Single-Flight Concurrency, Retry & Real SQLite Migration Tests =====
+{
+  const sqliteMod = await import("node:sqlite").catch(() => null);
+  const resetSchemaState = ctx.__resetSecuritySchemaState;
+  const getSchemaState = ctx.__getSecuritySchemaState;
+
+  if (sqliteMod && sqliteMod.DatabaseSync) {
+    const { DatabaseSync } = sqliteMod;
+    function makeSqliteD1Adapter(sqliteDb, opts = {}) {
+      const delayMs = opts.delayMs || 0;
+      const stats = { batchCalls: 0, prepareCalls: 0, alterStatements: 0, schemaBatchCalls: 0 };
+      const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+      const execOne = (sql, params) => {
+        const trimmed = sql.trim();
+        if (/^ALTER TABLE/i.test(trimmed)) stats.alterStatements++;
+        if (/^SELECT|^PRAGMA/i.test(trimmed)) {
+          const stmt = sqliteDb.prepare(sql);
+          const rows = params.length ? stmt.all(...params) : stmt.all();
+          return { success: true, results: rows };
+        }
+        const stmt = sqliteDb.prepare(sql);
+        const info = params.length ? stmt.run(...params) : stmt.run();
+        return { success: true, results: [], meta: { changes: Number(info?.changes || 0) } };
+      };
+      const makeStmt = (sql, params = []) => ({
+        sql,
+        params,
+        bind(...args) {
+          return makeStmt(sql, args);
+        },
+        async run() {
+          stats.prepareCalls++;
+          if (opts.onQuery) opts.onQuery(sql, stats);
+          await sleep(delayMs);
+          return execOne(sql, params);
+        },
+        async all() {
+          stats.prepareCalls++;
+          if (opts.onQuery) opts.onQuery(sql, stats);
+          await sleep(delayMs);
+          return execOne(sql, params);
+        },
+        async first() {
+          const res = await this.all();
+          return res.results && res.results.length ? res.results[0] : null;
+        },
+      });
+      return {
+        stats,
+        prepare(sql) {
+          return makeStmt(sql);
+        },
+        async batch(stmts) {
+          stats.batchCalls++;
+          const isSchemaBatch = stmts.some((s) =>
+            /CREATE TABLE IF NOT EXISTS security_events|PRAGMA table_info\(|^ALTER TABLE /i.test(String(s?.sql || "").trim())
+          );
+          if (isSchemaBatch) stats.schemaBatchCalls++;
+          if (opts.onBatch) opts.onBatch(stmts, stats);
+          await sleep(delayMs);
+          return stmts.map((s) => execOne(s.sql, s.params || []));
+        },
+      };
+    }
+
+    const getTableNames = (db) =>
+      new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+    const getIndexNames = (db) =>
+      new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name));
+    const getColumnNames = (db, table) =>
+      new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+
+    // Test 1: Empty non-production SQLite DB
+    {
+      const emptyDb = new DatabaseSync(":memory:");
+      const adapter = makeSqliteD1Adapter(emptyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, true, "empty DB schema init must mark ready=true");
+      const tables = getTableNames(emptyDb);
+      for (const t of [
+        "security_events",
+        "password_reset_tokens",
+        "chat_conversations",
+        "chat_messages",
+        "user_preferences",
+        "security_events_archive",
+        "admin_stats_mv",
+        "email_verification_tokens",
+        "admin_totp",
+        "ai_usage_budget",
+      ]) {
+        assert.ok(tables.has(t), `empty DB must create table ${t}`);
+      }
+      assert.ok(getIndexNames(emptyDb).has("idx_email_verif_user_id"), "empty DB must create idx_email_verif_user_id");
+      assert.equal(adapter.stats.alterStatements, 3, "empty DB without base users/sessions must only add the 3 security_events audit columns");
+      for (const c of ["seq", "prev_hash", "entry_hash"]) {
+        assert.ok(getColumnNames(emptyDb, "security_events").has(c), `security_events must gain column ${c}`);
+      }
+
+      emptyDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+      `);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      const userCols = getColumnNames(emptyDb, "users");
+      const sessCols = getColumnNames(emptyDb, "sessions");
+      for (const c of ["role", "email_verified", "email_verification_required"]) {
+        assert.ok(userCols.has(c), `users must gain column ${c}`);
+      }
+      for (const c of ["user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"]) {
+        assert.ok(sessCols.has(c), `sessions must gain column ${c}`);
+      }
+      emptyDb.close();
+    }
+
+    // Test 2: Existing legacy SQLite DB (missing newer columns, existing data intact, next cold start does 0 alters & 2 batches)
+    {
+      const legacyDb = new DatabaseSync(":memory:");
+      legacyDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL, email TEXT, full_name TEXT, provider TEXT DEFAULT 'google', created_at INTEGER NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE security_events (id TEXT PRIMARY KEY, user_id TEXT, login_id TEXT, event_type TEXT NOT NULL, severity TEXT NOT NULL, ip_hash TEXT, country TEXT, user_agent TEXT, details TEXT, created_at INTEGER NOT NULL);
+        CREATE TABLE admin_totp (user_id TEXT PRIMARY KEY, secret_enc TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, recovery_codes_json TEXT, last_step INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE ai_usage_budget (period_key TEXT PRIMARY KEY, request_count INTEGER NOT NULL DEFAULT 0, estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, warn_sent INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+        INSERT INTO users (id, login_id, email, full_name, provider, created_at) VALUES ('u-legacy', 'admin@example.com', 'admin@example.com', 'Admin', 'google', 1700000000000);
+        INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) VALUES ('u-legacy', 'enc:v1:sample', 1, '["hash1"]', 0, 1700000000000, 1700000000000);
+      `);
+      const adapter1 = makeSqliteD1Adapter(legacyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter1 });
+      assert.equal(getSchemaState().ready, true);
+      assert.ok(getColumnNames(legacyDb, "users").has("email_verified"));
+      assert.ok(getColumnNames(legacyDb, "sessions").has("mfa_verified_at"));
+      assert.ok(getColumnNames(legacyDb, "security_events").has("entry_hash"));
+      assert.ok(getColumnNames(legacyDb, "admin_totp").has("pending_secret_enc"));
+      assert.ok(getColumnNames(legacyDb, "ai_usage_budget").has("last_accepted_nonce"));
+      const keptUser = legacyDb.prepare("SELECT id, email FROM users WHERE id = 'u-legacy'").get();
+      assert.equal(keptUser.email, "admin@example.com", "legacy user row must remain intact");
+      const keptTotp = legacyDb.prepare("SELECT enabled, secret_enc FROM admin_totp WHERE user_id = 'u-legacy'").get();
+      assert.equal(keptTotp.enabled, 1, "legacy admin_totp row must remain intact");
+
+      const adapter2 = makeSqliteD1Adapter(legacyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter2 });
+      assert.equal(adapter2.stats.schemaBatchCalls, 2, "up-to-date cold start must use exactly 2 schema batch calls");
+      assert.equal(adapter2.stats.alterStatements, 0, "up-to-date cold start must run 0 ALTER TABLE statements");
+      legacyDb.close();
+    }
+
+    // Test 3: Failed schema setup leaves ready=false, clears in-flight promise, and retries cleanly on next call
+    {
+      const retryDb = new DatabaseSync(":memory:");
+      let failFirst = true;
+      const adapter = makeSqliteD1Adapter(retryDb, {
+        onBatch() {
+          if (failFirst) {
+            failFirst = false;
+            throw new Error("transient D1 overload");
+          }
+        },
+      });
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, false, "failed schema init must NOT mark ready=true");
+      assert.equal(getSchemaState().inFlight, false, "failed schema init must clear in-flight promise");
+
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, true, "next call after failed schema init must retry and succeed");
+      assert.ok(getTableNames(retryDb).has("admin_totp"), "retry must actually create tables");
+      retryDb.close();
+    }
+
+    // Test 4: Concurrent cold-start authenticated /api/auth/sessions + /api/admin/2fa/status with 300ms/round-trip D1
+    {
+      const coldDb = new DatabaseSync(":memory:");
+      const now = Date.now();
+      const rawToken = "cold-start-test-session-token-1234567890";
+      const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawToken));
+      const tokenHash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      coldDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL, email TEXT, full_name TEXT, provider TEXT DEFAULT 'google', role TEXT DEFAULT 'admin', email_verified INTEGER DEFAULT 1, email_verification_required INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, user_agent TEXT DEFAULT '', country TEXT DEFAULT '', ip_hash TEXT DEFAULT '', device_label TEXT DEFAULT '', last_seen_at INTEGER, mfa_verified_at INTEGER);
+      `);
+      const tmpAdapter = makeSqliteD1Adapter(coldDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: tmpAdapter });
+      coldDb.prepare("INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("u-admin", "admin-test@example.com", "admin-test@example.com", "Admin Test", "google", "admin", 1, now - 10000);
+      coldDb.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, created_at, device_label, last_seen_at, mfa_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(tokenHash, "u-admin", now + 3600000, now - 10000, "Chrome Desktop", now - 1000, now - 5000);
+      coldDb.prepare("INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("u-admin", "enc:v1:sample", 1, '["h1","h2"]', 0, now - 10000, now - 10000);
+
+      const slowAdapter = makeSqliteD1Adapter(coldDb, { delayMs: 300 });
+      const env = {
+        DB: slowAdapter,
+        ADMIN_EMAILS: "admin-test@example.com",
+        REQUIRE_ADMIN_2FA: "1",
+        DATA_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
+        CSRF_SECRET: "test-csrf-secret-value-1234567890",
+      };
+      resetSchemaState();
+      const start = Date.now();
+      const [sessResp, twoFaResp] = await Promise.all([
+        handleListSessions(
+          new Request("https://olirm.pages.dev/api/auth/sessions", {
+            headers: { Cookie: `olirm_session=${rawToken}` },
+          }),
+          env
+        ),
+        handleAdmin2faStatus(
+          new Request("https://olirm.pages.dev/api/admin/2fa/status", {
+            headers: { Cookie: `olirm_session=${rawToken}` },
+          }),
+          env
+        ),
+      ]);
+      const elapsedMs = Date.now() - start;
+      assert.equal(sessResp.status, 200, `cold-start /api/auth/sessions must return 200, got ${sessResp.status}`);
+      assert.equal(twoFaResp.status, 200, `cold-start /api/admin/2fa/status must return 200, got ${twoFaResp.status}`);
+      const sessJson = await sessResp.json();
+      const twoFaJson = await twoFaResp.json();
+      assert.equal(sessJson.ok, true);
+      assert.equal(twoFaJson.ok, true);
+      assert.equal(twoFaJson.enabled, true);
+      assert.equal(slowAdapter.stats.schemaBatchCalls, 2, "concurrent cold-start requests must share single-flight init (2 schema batch calls total)");
+      assert.ok(elapsedMs < 2500, `concurrent cold-start requests with 300ms/RTT must finish <2500ms, took ${elapsedMs}ms`);
+      coldDb.close();
+    }
+  } else {
+    // Node 20 fallback (node:sqlite requires Node 22.5+): verify batching, single-flight concurrency, and retry with mock D1
+    let schemaBatchCalls = 0;
+    let alterCalls = 0;
+    let failFirst = true;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const mockSchemaCols = {
+      users: ["id", "login_id", "role", "email_verified", "email_verification_required"],
+      sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
+      security_events: ["id", "seq", "prev_hash", "entry_hash"],
+      admin_totp: ["user_id", "pending_secret_enc"],
+      ai_usage_budget: ["period_key", "last_accepted_nonce"],
+    };
+    const makeMockDb = (delayMs = 0) => ({
+      prepare(sql) {
+        return {
+          sql,
+          bind() { return this; },
+          async run() { return { success: true, results: [] }; },
+          async all() { return { success: true, results: [] }; },
+          async first() { return null; },
+        };
+      },
+      async batch(stmts) {
+        schemaBatchCalls++;
+        if (failFirst) { failFirst = false; throw new Error("transient D1 overload"); }
+        await sleep(delayMs);
+        return stmts.map((s) => {
+          const pm = String(s.sql || "").match(/^PRAGMA table_info\((\w+)\)/i);
+          if (pm) return { success: true, results: (mockSchemaCols[pm[1]] || []).map((name) => ({ name })) };
+          if (/^ALTER TABLE/i.test(String(s.sql || ""))) alterCalls++;
+          return { success: true, results: [] };
+        });
+      },
+    });
+    resetSchemaState();
+    await ensureSecuritySchema({ DB: makeMockDb(0) });
+    assert.equal(getSchemaState().ready, false, "failed schema init must NOT mark ready=true (mock)");
+    assert.equal(getSchemaState().inFlight, false, "failed schema init must clear in-flight promise (mock)");
+
+    schemaBatchCalls = 0;
+    const slowMock = makeMockDb(300);
+    const t0 = Date.now();
+    await Promise.all([ensureSecuritySchema({ DB: slowMock }), ensureSecuritySchema({ DB: slowMock })]);
+    const elapsed = Date.now() - t0;
+    assert.equal(getSchemaState().ready, true, "retry must mark ready=true (mock)");
+    assert.equal(schemaBatchCalls, 2, "concurrent cold start must share 2 batch calls (mock)");
+    assert.equal(alterCalls, 0, "up-to-date schema must execute 0 alters (mock)");
+    assert.ok(elapsed < 1500, `concurrent 300ms/RTT mock init must finish <1500ms, took ${elapsed}ms`);
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart).");
