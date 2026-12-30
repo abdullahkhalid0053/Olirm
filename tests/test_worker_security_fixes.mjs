@@ -1782,7 +1782,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=62'), "voice-app.html must load ./app.js?v=62");
+  assert.ok(htmlSrc.includes('./app.js?v=63'), "voice-app.html must load ./app.js?v=63");
   assert.ok(!htmlSrc.includes('id="resOpenBadge"'), "voice-app.html must not include removed #resOpenBadge");
   assert.ok(htmlSrc.includes('id="resCampusHead"'), "voice-app.html must include #resCampusHead");
   const bookChipPos = htmlSrc.indexOf('data-res-type="book"');
@@ -1846,9 +1846,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v66'), "sw.js must bump CACHE_NAME to olirm-shell-v66");
+  assert.ok(swSrc.includes('olirm-shell-v67'), "sw.js must bump CACHE_NAME to olirm-shell-v67");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=62'), "sw.js must precache ./app.js?v=62");
+  assert.ok(swSrc.includes('./app.js?v=63'), "sw.js must precache ./app.js?v=63");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
   assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
   assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
@@ -1891,9 +1891,15 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(catCounts.book > 0, "manifest.json must contain open-access book entries");
   const pfFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-exams");
   const pfLabFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-lab-exams");
-  assert.ok(pfFolder && pfFolder.name === "PF Past Papers", "pf-exams must be renamed to PF Past Papers");
+  assert.ok(pfFolder && pfFolder.name === "Programming Fundamentals", "pf-exams must be named Programming Fundamentals");
   assert.ok(!(pfFolder.files || []).some((it) => it.category === "lab"), "pf-exams must not contain lab-category papers");
-  assert.ok(pfLabFolder && pfLabFolder.name === "PF Lab Past Papers" && (pfLabFolder.files || []).length > 0, "pf-lab-exams must exist as separate PF Lab Past Papers folder");
+  assert.ok(pfLabFolder && pfLabFolder.name === "Programming Fundamentals Lab" && (pfLabFolder.files || []).length > 0, "pf-lab-exams must exist as Programming Fundamentals Lab");
+  const seenFolderNames = new Set();
+  for (const fl of manifestData.folders || []) {
+    assert.ok(!/\b(?:past\s+papers?|exams?)\b/i.test(String(fl.name || "")), `folder name must not contain Past Papers/Exams: ${fl.name}`);
+    assert.ok(!seenFolderNames.has(fl.name), `duplicate folder name: ${fl.name}`);
+    seenFolderNames.add(fl.name);
+  }
   assert.ok(appSrc.includes("function updateResourceLocationUi()"), "app.js must define updateResourceLocationUi()");
   const locFnIdx = appSrc.indexOf("function updateResourceLocationUi()");
   const locFnBody = appSrc.slice(locFnIdx, locFnIdx + 1200);
