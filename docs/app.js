@@ -53,7 +53,6 @@
     let currentUser = null;
     let resViewTab = "all";
     let resTypeFilter = "all";
-    let resYearFilterValue = "";
     let chatFilterValue = "all";
     let chatBulkMode = false;
     let bmBulkMode = false;
@@ -1937,52 +1936,38 @@
       });
     }
 
-    function extractPaperYear(fileItem) {
-      const text = `${(fileItem && fileItem.title) || ""} ${(fileItem && fileItem.file) || ""}`;
-      const m = text.match(/\b(20[12]\d)\b/);
-      return m ? m[1] : "";
+    const VALID_PAPER_CATEGORIES = new Set(["mid", "final", "quiz", "lab", "solution", "other"]);
+
+    function resSectionLabel(type = resTypeFilter) {
+      if (type === "mid") return "mid papers";
+      if (type === "final") return "final papers";
+      if (type === "quiz") return "quizzes";
+      if (type === "lab") return "lab papers";
+      if (type === "solution") return "solutions";
+      if (type === "other") return "other papers";
+      return "past papers";
+    }
+
+    function classifyPaperCategory(fileItem) {
+      if (!fileItem) return "other";
+      const explicit = String(fileItem.category || "").toLowerCase();
+      if (VALID_PAPER_CATEGORIES.has(explicit)) return explicit;
+      const raw = `${fileItem.title || ""} ${fileItem.file || ""}`;
+      const cleanedForSol = raw.replace(/\b(without\s+answer\s*sheet|without\s+answersheet|without\s+sol(?:ution)?s?|unsolved|no\s+sol(?:ution)?s?)\b/gi, " ");
+      if (/(?:^|[^a-z])(sol|sols|solution|solutions|solved|answer[\s_-]*key|answers?heet|key)(?:$|[^a-z])/i.test(cleanedForSol)) return "solution";
+      if (/(?:^|[^a-z])(lab|labs)(?:$|\d|[^a-z])/i.test(raw)) return "lab";
+      if (/(?:^|[^a-z])(quiz|quizzes)(?:$|\d|[^a-z])/i.test(raw)) return "quiz";
+      if (/(?:^|[^a-z])(mid|mids|midterm|midterms|sessional|sessionals|s[12])(?:$|\d|[^a-z])/i.test(raw)) return "mid";
+      if (/(?:final|finals)/i.test(raw)) return "final";
+      return "other";
     }
 
     function matchesResourceFilters(fileItem) {
       if (!fileItem) return false;
-      const hay = `${fileItem.title || ""} ${fileItem.file || ""}`.toLowerCase();
       if (resTypeFilter !== "all") {
-        if (resTypeFilter === "mid" && !/\b(mid|sessional|midterm)\b/.test(hay)) return false;
-        if (resTypeFilter === "final" && !/\bfinal\b/.test(hay)) return false;
-        if (resTypeFilter === "quiz" && !/\bquiz\b/.test(hay)) return false;
-        if (resTypeFilter === "lab" && !/\blab\b/.test(hay)) return false;
-        if (resTypeFilter === "solution" && !/\b(sol|solution|solved|key)\b/.test(hay)) return false;
-      }
-      if (resYearFilterValue) {
-        if (extractPaperYear(fileItem) !== resYearFilterValue) return false;
+        return classifyPaperCategory(fileItem) === resTypeFilter;
       }
       return true;
-    }
-
-    function populateResourceYears() {
-      const sel = document.getElementById("resYearFilter");
-      if (!sel || !resourcesManifest || !Array.isArray(resourcesManifest.folders)) return;
-      const years = new Set();
-      resourcesManifest.folders.forEach((folder) => {
-        (folder.files || []).forEach((f) => {
-          const y = extractPaperYear(f);
-          if (y) years.add(y);
-        });
-      });
-      const sorted = Array.from(years).sort((a, b) => b.localeCompare(a));
-      const prev = sel.value || resYearFilterValue;
-      sel.textContent = "";
-      const allOpt = document.createElement("option");
-      allOpt.value = "";
-      allOpt.textContent = "All Years";
-      sel.appendChild(allOpt);
-      sorted.forEach((y) => {
-        const opt = document.createElement("option");
-        opt.value = y;
-        opt.textContent = y;
-        sel.appendChild(opt);
-      });
-      if (prev && sorted.includes(prev)) sel.value = prev;
     }
 
     function updateBookmarkBulkBar() {
@@ -2072,7 +2057,10 @@
 
     function countCampusPapers(campusId) {
       const folders = resourcesManifest && Array.isArray(resourcesManifest.folders) ? resourcesManifest.folders : [];
-      return folders.reduce((count, folder) => count + resourceFilesForCampus(folder, campusId).length, 0);
+      return folders.reduce(
+        (count, folder) => count + resourceFilesForCampus(folder, campusId).filter((f) => matchesResourceFilters(f)).length,
+        0
+      );
     }
 
     function currentResourceContextName(folder = activeResourceFolder) {
@@ -2153,7 +2141,7 @@
         if (!saved.length) {
           appendResourceEmpty(
             resFolderView,
-            q || resTypeFilter !== "all" || resYearFilterValue
+            q || resTypeFilter !== "all"
               ? "No bookmarked papers match that filter."
               : "No bookmarked papers yet. Tap ☆ on any past paper to save it locally here."
           );
@@ -2185,46 +2173,84 @@
         resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
       }
       const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
-      const hasPaperFilter = resTypeFilter !== "all" || Boolean(resYearFilterValue);
-      if (q || (activeCampusId && hasPaperFilter)) {
-        resFolderView.classList.remove("hidden"); resFilesView.classList.add("hidden"); resFolderView.textContent = "";
-        resFolderView.scrollTop = 0;
-        const frag = document.createDocumentFragment();
-        let matches = 0;
-        if (!activeCampusId) {
-          for (const campusOption of campuses) {
-            if (q && !String(campusOption.name || "").toLowerCase().includes(q)) continue;
-            const count = countCampusPapers(campusOption.id);
-            appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
-            matches += 1;
-          }
-        } else {
-          const searchFolders = activeResourceFolder ? [activeResourceFolder] : resourcesManifest.folders;
-          for (const folder of searchFolders) {
-            const fname = String(folder.name || "");
-            const folderMatch = !q || (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
-            for (const f of resourceFilesForCampus(folder)) {
-              if (!matchesResourceFilters(f)) continue;
-              const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
-              if (folderMatch || hay.includes(q)) { frag.appendChild(buildPdfCard(f, fname)); matches += 1; }
-            }
-          }
-        }
-        if (!matches) {
-          appendResourceEmpty(frag, activeCampusId ? "No courses or PDFs match those filters in this campus." : "No campuses match that filter.");
-        }
-        resFolderView.appendChild(frag);
-        return;
-      }
+      const sectionLabel = resSectionLabel(resTypeFilter);
+      const hasPaperFilter = resTypeFilter !== "all";
       if (activeResourceFolder) {
         resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
         resFilesHost.scrollTop = 0;
         if (resBackBtn) resBackBtn.textContent = "\u2190 Courses";
-        const files = resourceFilesForCampus(activeResourceFolder);
+        const fname = String(activeResourceFolder.name || "");
+        const folderMatch = !q || (fname + " " + String(activeResourceFolder.subtitle || "")).toLowerCase().includes(q);
+        const files = resourceFilesForCampus(activeResourceFolder).filter((f) => {
+          if (!matchesResourceFilters(f)) return false;
+          if (!q || folderMatch) return true;
+          const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
+          return hay.includes(q);
+        });
         const frag = document.createDocumentFragment();
-        if (!files.length) appendResourceEmpty(frag, "No past papers are available in this course for this campus.");
+        if (!files.length) {
+          appendResourceEmpty(
+            frag,
+            q || hasPaperFilter
+              ? `No ${sectionLabel} in this course match your filter.`
+              : "No past papers are available in this course for this campus."
+          );
+        }
         for (const f of files) frag.appendChild(buildPdfCard(f, ""));
         resFilesHost.appendChild(frag);
+        return;
+      }
+      if (q) {
+        resFolderView.classList.remove("hidden"); resFilesView.classList.add("hidden"); resFolderView.textContent = "";
+        resFolderView.scrollTop = 0;
+        const frag = document.createDocumentFragment();
+        let matches = 0;
+        if (!activeCampusId && !hasPaperFilter) {
+          for (const campusOption of campuses) {
+            if (!String(campusOption.name || "").toLowerCase().includes(q)) continue;
+            const count = countCampusPapers(campusOption.id);
+            appendResourceCard(frag, campusOption.name, count ? `${count} ${sectionLabel}` : `No ${sectionLabel} added yet`, count, () => openResourceCampus(campusOption), "campus");
+            matches += 1;
+          }
+        }
+        if (activeCampusId) {
+          const campusBack = document.createElement("button");
+          campusBack.type = "button"; campusBack.className = "chat-back-btn res-campus-back-inline";
+          campusBack.textContent = "\u2190 Back to campuses";
+          campusBack.addEventListener("click", showResourceCampuses);
+          frag.appendChild(campusBack);
+        }
+        const campusNameById = new Map(campuses.map((c) => [c.id, c.name]));
+        if (activeCampusId || hasPaperFilter) {
+          for (const folder of resourcesManifest.folders) {
+            const fname = String(folder.name || "");
+            const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const candidateFiles = activeCampusId ? resourceFilesForCampus(folder) : (Array.isArray(folder.files) ? folder.files : []);
+            for (const f of candidateFiles) {
+              if (!matchesResourceFilters(f)) continue;
+              const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
+              if (folderMatch || hay.includes(q)) {
+                let label = fname;
+                if (!activeCampusId) {
+                  const ids = Array.isArray(f.campuses) ? f.campuses : [f.campus || f.campus_id].filter(Boolean);
+                  const cLabel = ids.map((id) => campusNameById.get(id) || id).filter(Boolean).join(", ");
+                  if (cLabel) label = `${cLabel} / ${fname}`;
+                }
+                frag.appendChild(buildPdfCard(f, label));
+                matches += 1;
+              }
+            }
+          }
+        }
+        if (!matches) {
+          appendResourceEmpty(
+            frag,
+            activeCampusId
+              ? `No courses or ${sectionLabel} match that filter in this campus.`
+              : (hasPaperFilter ? `No ${sectionLabel} match that filter.` : "No campuses match that filter.")
+          );
+        }
+        resFolderView.appendChild(frag);
         return;
       }
       resFilesView.classList.add("hidden"); resFolderView.classList.remove("hidden"); resFolderView.textContent = "";
@@ -2232,11 +2258,20 @@
       const frag = document.createDocumentFragment();
       if (!activeCampusId) {
         const hint = document.createElement("div"); hint.className = "res-folder-hint";
-        hint.textContent = "Choose a campus to browse its course folders and past papers.";
+        hint.textContent = hasPaperFilter
+          ? `Choose a campus to browse its ${sectionLabel}.`
+          : "Choose a campus to browse its course folders and past papers.";
         frag.appendChild(hint);
         for (const campusOption of campuses) {
           const count = countCampusPapers(campusOption.id);
-          appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
+          appendResourceCard(
+            frag,
+            campusOption.name,
+            count ? `${count} ${sectionLabel}` : `No ${sectionLabel} added yet`,
+            count,
+            () => openResourceCampus(campusOption),
+            "campus"
+          );
         }
         if (!campuses.length) appendResourceEmpty(frag, "No campus folders are available yet.");
         resFolderView.appendChild(frag);
@@ -2248,16 +2283,16 @@
       campusBack.addEventListener("click", showResourceCampuses);
       frag.appendChild(campusBack);
       const hint = document.createElement("div"); hint.className = "res-folder-hint";
-      hint.textContent = `Choose a course to see its past papers from ${campus ? campus.name : "this campus"}.`;
+      hint.textContent = `Choose a course to see its ${sectionLabel} from ${campus ? campus.name : "this campus"}.`;
       frag.appendChild(hint);
       let courseCount = 0;
       for (const folder of resourcesManifest.folders) {
-        const files = resourceFilesForCampus(folder);
+        const files = resourceFilesForCampus(folder).filter((f) => matchesResourceFilters(f));
         if (!files.length) continue;
         courseCount += 1;
         appendResourceCard(frag, String(folder.name || "Folder"), String(folder.subtitle || "Past Papers"), files.length, () => openResourceFolder(folder));
       }
-      if (!courseCount) appendResourceEmpty(frag, `No past papers are currently available for ${campus ? campus.name : "this campus"}.`);
+      if (!courseCount) appendResourceEmpty(frag, `No ${sectionLabel} are currently available for ${campus ? campus.name : "this campus"}.`);
       resFolderView.appendChild(frag);
     }
 
@@ -2268,7 +2303,6 @@
         const resp = await fetch("./resources/manifest.json", { cache: "no-store" });
         if (!resp.ok) throw new Error("manifest " + resp.status);
         resourcesManifest = await resp.json();
-        populateResourceYears();
       } catch (_) { resourcesManifest = null; }
       finally {
         resourcesLoading = false;
@@ -8559,7 +8593,6 @@
     }
 
     const resFilterBar = document.getElementById("resFilterBar");
-    const resYearFilter = document.getElementById("resYearFilter");
     if (resFilterBar) {
       resFilterBar.addEventListener("click", (e) => {
         const btn = e.target.closest("[data-res-type]");
@@ -8568,12 +8601,6 @@
         resFilterBar.querySelectorAll("[data-res-type]").forEach((b) => {
           b.classList.toggle("is-active", b === btn);
         });
-        renderResources();
-      });
-    }
-    if (resYearFilter) {
-      resYearFilter.addEventListener("change", () => {
-        resYearFilterValue = resYearFilter.value || "";
         renderResources();
       });
     }
