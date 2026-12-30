@@ -1735,7 +1735,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=55'), "voice-app.html must load ./app.js?v=55");
+  assert.ok(htmlSrc.includes('./app.js?v=56'), "voice-app.html must load ./app.js?v=56");
   assert.ok(htmlSrc.includes('id="auroraTrailCanvas"'), "voice-app.html must include #auroraTrailCanvas");
   assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
   assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
@@ -1794,9 +1794,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v59'), "sw.js must bump CACHE_NAME to olirm-shell-v59");
+  assert.ok(swSrc.includes('olirm-shell-v60'), "sw.js must bump CACHE_NAME to olirm-shell-v60");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=55'), "sw.js must precache ./app.js?v=55");
+  assert.ok(swSrc.includes('./app.js?v=56'), "sw.js must precache ./app.js?v=56");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
 
   // Aurora volumetric cursor/touch lighting structural checks
