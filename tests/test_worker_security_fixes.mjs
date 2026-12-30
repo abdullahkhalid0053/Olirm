@@ -1782,8 +1782,8 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=61'), "voice-app.html must load ./app.js?v=61");
-  assert.ok(htmlSrc.includes('id="resOpenBadge"'), "voice-app.html must include #resOpenBadge");
+  assert.ok(htmlSrc.includes('./app.js?v=62'), "voice-app.html must load ./app.js?v=62");
+  assert.ok(!htmlSrc.includes('id="resOpenBadge"'), "voice-app.html must not include removed #resOpenBadge");
   assert.ok(htmlSrc.includes('id="resCampusHead"'), "voice-app.html must include #resCampusHead");
   const bookChipPos = htmlSrc.indexOf('data-res-type="book"');
   const otherChipPos = htmlSrc.indexOf('data-res-type="other"');
@@ -1846,9 +1846,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v65'), "sw.js must bump CACHE_NAME to olirm-shell-v65");
+  assert.ok(swSrc.includes('olirm-shell-v66'), "sw.js must bump CACHE_NAME to olirm-shell-v66");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=61'), "sw.js must precache ./app.js?v=61");
+  assert.ok(swSrc.includes('./app.js?v=62'), "sw.js must precache ./app.js?v=62");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
   assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
   assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
@@ -1895,9 +1895,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!(pfFolder.files || []).some((it) => it.category === "lab"), "pf-exams must not contain lab-category papers");
   assert.ok(pfLabFolder && pfLabFolder.name === "PF Lab Past Papers" && (pfLabFolder.files || []).length > 0, "pf-lab-exams must exist as separate PF Lab Past Papers folder");
   assert.ok(appSrc.includes("function updateResourceLocationUi()"), "app.js must define updateResourceLocationUi()");
-  assert.ok(appSrc.includes("Books · All Campuses"), "app.js must show Books · All Campuses without campus picker");
   const locFnIdx = appSrc.indexOf("function updateResourceLocationUi()");
-  const locFnBody = appSrc.slice(locFnIdx, locFnIdx + 1600);
+  const locFnBody = appSrc.slice(locFnIdx, locFnIdx + 1200);
+  assert.ok(locFnBody.includes("resCampusTitle.textContent = campus.name;"), "updateResourceLocationUi must show only the campus name in #resCampusTitle");
   assert.ok(locFnBody.includes("resFolderTitle.textContent"), "updateResourceLocationUi must dynamically update resFolderTitle.textContent");
 }
 

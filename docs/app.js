@@ -292,7 +292,6 @@
     const railResourcesBtn = document.getElementById("railResourcesBtn");
     const resSearchInput = document.getElementById("resSearchInput");
     const resCampusHead = document.getElementById("resCampusHead");
-    const resOpenBadge = document.getElementById("resOpenBadge");
     const resCampusTitle = document.getElementById("resCampusTitle");
     const resFolderView = document.getElementById("resFolderView");
     const resFilesView = document.getElementById("resFilesView");
@@ -2150,41 +2149,21 @@
       const isBooksMode = resTypeFilter === "book";
       const secTitle = resSectionTitle(resTypeFilter);
       const campus = getResourceCampus();
-      let badge = "Opened";
-      let title = "All Campuses";
-      if (resViewTab === "bookmarked") {
-        badge = "Opened";
-        title = secTitle ? `Bookmarked · ${secTitle}` : "Bookmarked Papers";
-      } else if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
-        badge = "Opened";
-        title = resourcesLoading ? "Loading Library..." : "Past Papers Library";
-      } else if (activeResourceFolder) {
+      const hasManifest = Boolean(resourcesManifest && Array.isArray(resourcesManifest.folders));
+      const showCampusHead = resViewTab !== "bookmarked" && hasManifest && !isBooksMode && Boolean(campus);
+      resCampusHead.classList.toggle("hidden", !showCampusHead);
+      if (showCampusHead && resCampusTitle) {
+        resCampusTitle.textContent = campus.name;
+      }
+      if (resViewTab !== "bookmarked" && hasManifest && activeResourceFolder) {
         const fname = String(activeResourceFolder.name || "Folder");
-        badge = "Opened Folder";
-        if (isBooksMode) {
-          title = `${fname} · Books`;
-        } else {
-          title = [fname, campus && campus.name, secTitle].filter(Boolean).join(" · ");
-        }
         if (resFolderTitle) {
           resFolderTitle.textContent = secTitle ? `${fname} · ${secTitle}` : fname;
-          resFolderTitle.title = title;
+          resFolderTitle.title = currentResourceContextName(activeResourceFolder);
         }
         if (resBackBtn) resBackBtn.textContent = isBooksMode ? "\u2190 All Books" : "\u2190 Courses";
         if (resCampusHomeBtn) resCampusHomeBtn.classList.toggle("hidden", isBooksMode);
-      } else if (isBooksMode) {
-        badge = "Opened";
-        title = "Books · All Campuses";
-      } else if (campus) {
-        badge = "Opened";
-        title = secTitle ? `${campus.name} · ${secTitle}` : `${campus.name} · Courses`;
-      } else {
-        badge = "Opened";
-        title = secTitle ? `All Campuses · ${secTitle}` : "All Campuses";
       }
-      resCampusHead.classList.remove("hidden");
-      if (resOpenBadge) resOpenBadge.textContent = badge;
-      if (resCampusTitle) resCampusTitle.textContent = title;
     }
 
     function appendResourceCard(container, name, subtitle, count, onClick, iconType = "folder") {
