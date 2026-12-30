@@ -1667,7 +1667,10 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=52'), "voice-app.html must load ./app.js?v=52");
+  assert.ok(htmlSrc.includes('./app.js?v=53'), "voice-app.html must load ./app.js?v=53");
+  assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
+  assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
+  assert.ok(htmlSrc.includes('data-res-type="other"'), "voice-app.html must include Other section filter chip");
   assert.ok(htmlSrc.includes("#panelAccount:not(.hidden)"), "voice-app.html must make #panelAccount scrollable");
   assert.ok(htmlSrc.includes('id="admin2faRegenBtn"'), "voice-app.html must include #admin2faRegenBtn");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
@@ -1701,7 +1704,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const runAuthCallLine = appLines.findIndex((l) => /^    runAuthGate\(\);\s*$/.test(l));
   const deepLinkCallLine = appLines.findIndex((l) => /^    applyDeepLinkFromHash\(\);\s*$/.test(l));
   assert.ok(runAuthCallLine > 0 && deepLinkCallLine > runAuthCallLine, "runAuthGate() must execute before applyDeepLinkFromHash()");
-  for (const sym of ["var admin2faSection", "const chatBulkToggleBtn", "const resYearFilter", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
+  for (const sym of ["var admin2faSection", "const chatBulkToggleBtn", "const resFilterBar", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
     const symLine = appLines.findIndex((l) => l.includes(sym));
     assert.ok(symLine > 0 && symLine < runAuthCallLine, `${sym} must be initialized before runAuthGate() runs (TDZ guard)`);
   }
@@ -1722,10 +1725,32 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v56'), "sw.js must bump CACHE_NAME to olirm-shell-v56");
+  assert.ok(swSrc.includes('olirm-shell-v57'), "sw.js must bump CACHE_NAME to olirm-shell-v57");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=52'), "sw.js must precache ./app.js?v=52");
+  assert.ok(swSrc.includes('./app.js?v=53'), "sw.js must precache ./app.js?v=53");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
+
+  // Past papers mutually exclusive sections & filtered campus/course counts
+  assert.ok(!appSrc.includes("resYearFilter"), "app.js must not reference removed resYearFilter");
+  assert.ok(!appSrc.includes("All Years"), "app.js must not include removed All Years option");
+  assert.ok(appSrc.includes("function classifyPaperCategory("), "app.js must define classifyPaperCategory()");
+  const countCampusIdx = appSrc.indexOf("function countCampusPapers(");
+  const countCampusBody = appSrc.slice(countCampusIdx, countCampusIdx + 400);
+  assert.ok(countCampusBody.includes("matchesResourceFilters("), "countCampusPapers must filter counts by active section");
+  const manifestData = JSON.parse(fs.readFileSync(path.resolve("docs/resources/manifest.json"), "utf8"));
+  const validCats = new Set(["mid", "final", "quiz", "lab", "solution", "other"]);
+  const catCounts = { mid: 0, final: 0, quiz: 0, lab: 0, solution: 0, other: 0 };
+  let totalManifestFiles = 0;
+  for (const folder of manifestData.folders || []) {
+    for (const item of folder.files || []) {
+      totalManifestFiles += 1;
+      assert.ok(validCats.has(item.category), `manifest file missing valid exclusive category: ${item.title || item.file} (${item.category})`);
+      catCounts[item.category] += 1;
+    }
+  }
+  const sumCatCounts = Object.values(catCounts).reduce((a, b) => a + b, 0);
+  assert.equal(sumCatCounts, totalManifestFiles, "manifest category counts must partition all entries exactly");
+  assert.ok(totalManifestFiles > 0, "manifest.json must contain past paper entries");
 }
 
 // ===== Cold-Start Batched Schema Init, Single-Flight Concurrency, Retry & Real SQLite Migration Tests =====
