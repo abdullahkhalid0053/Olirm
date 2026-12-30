@@ -1,4 +1,4 @@
-const CACHE_NAME = "olirm-shell-v66";
+const CACHE_NAME = "olirm-shell-v67";
 const STATIC_ASSETS = [
   "./manifest.webmanifest",
   "./icon-192.png?v=9",
@@ -8,7 +8,7 @@ const STATIC_ASSETS = [
   "./home-gate.js?v=1",
   "./app-boot.js?v=1",
   "./audio-worklet.js?v=6",
-  "./app.js?v=62",
+  "./app.js?v=63",
 ];
 
 self.addEventListener("install", (event) => {

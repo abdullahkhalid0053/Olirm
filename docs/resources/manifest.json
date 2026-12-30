@@ -2,7 +2,7 @@
   "folders": [
     {
       "id": "pf-exams",
-      "name": "PF Past Papers",
+      "name": "Programming Fundamentals",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -2594,7 +2594,7 @@
     },
     {
       "id": "pf-lab-exams",
-      "name": "PF Lab Past Papers",
+      "name": "Programming Fundamentals Lab",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -3551,7 +3551,7 @@
     },
     {
       "id": "functional-english",
-      "name": "Functional English Past Papers",
+      "name": "Functional English",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -4458,7 +4458,7 @@
     },
     {
       "id": "oop-exams",
-      "name": "OOP Past Papers",
+      "name": "Object-Oriented Programming",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -7925,7 +7925,7 @@
     },
     {
       "id": "oop-lab-exams",
-      "name": "OOP Lab Past Papers",
+      "name": "Object-Oriented Programming Lab",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -9022,7 +9022,7 @@
     },
     {
       "id": "algo-exams",
-      "name": "Analysis of Algorithms Past Papers",
+      "name": "Analysis of Algorithms",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -12514,7 +12514,7 @@
     },
     {
       "id": "os-exams",
-      "name": "Operating Systems Past Papers",
+      "name": "Operating Systems",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -16476,7 +16476,7 @@
     },
     {
       "id": "ppit-exams",
-      "name": "Professional Practices in IT Past Papers",
+      "name": "Professional Practices in IT",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -19817,7 +19817,7 @@
     },
     {
       "id": "ict-exams",
-      "name": "ICT",
+      "name": "Information & Communication Technology",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -23273,7 +23273,7 @@
     },
     {
       "id": "expo-writing-exams",
-      "name": "Expo Writing",
+      "name": "Expository Writing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -25634,7 +25634,7 @@
     },
     {
       "id": "coal-exams",
-      "name": "COAL",
+      "name": "Computer Organization & Assembly Language",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -67577,7 +67577,7 @@
     },
     {
       "id": "pdc-exams",
-      "name": "PDC",
+      "name": "Parallel & Distributed Computing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -69781,7 +69781,7 @@
     },
     {
       "id": "fom-exams",
-      "name": "FOM",
+      "name": "Fundamentals of Management",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -70422,7 +70422,7 @@
     },
     {
       "id": "web-dev-exams",
-      "name": "Web Dev",
+      "name": "Web Development",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -71563,7 +71563,7 @@
     },
     {
       "id": "advanced-programming-exams",
-      "name": "Advanced Programming Exams",
+      "name": "Advanced Programming",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -71940,7 +71940,7 @@
     },
     {
       "id": "big-data-exams",
-      "name": "Big Data Exams",
+      "name": "Big Data",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -72127,7 +72127,7 @@
     },
     {
       "id": "brand-management-exams",
-      "name": "Brand Management Exams",
+      "name": "Brand Management",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -72144,7 +72144,7 @@
     },
     {
       "id": "cps-exams",
-      "name": "CPS Lab Exams",
+      "name": "Communication & Presentation Skills Lab",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -72161,7 +72161,7 @@
     },
     {
       "id": "computer-modelling-simulation-exams",
-      "name": "Computer Modelling Simulation Exams",
+      "name": "Computer Modelling Simulation",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -72318,7 +72318,7 @@
     },
     {
       "id": "data-warehousing-exams",
-      "name": "DW Exams",
+      "name": "Data Warehousing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -73105,7 +73105,7 @@
     },
     {
       "id": "data-analysis-visualization-exams",
-      "name": "Data Analysis and Vizualization Exams",
+      "name": "Data Analysis & Visualization",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -73272,7 +73272,7 @@
     },
     {
       "id": "data-science-exams",
-      "name": "Data Science Exams",
+      "name": "Data Science",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -74359,7 +74359,7 @@
     },
     {
       "id": "eis-exams",
-      "name": "EIS Exams",
+      "name": "Enterprise Information Systems",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -74486,7 +74486,7 @@
     },
     {
       "id": "ecommerce-exams",
-      "name": "Ecommerce Exams",
+      "name": "E-Commerce",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -74573,7 +74573,7 @@
     },
     {
       "id": "entrepreneurship-exams",
-      "name": "Entrepreneurship Exams",
+      "name": "Entrepreneurship",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -74700,7 +74700,7 @@
     },
     {
       "id": "evolutionary-computation-exams",
-      "name": "Evolutionary Computation Exams",
+      "name": "Evolutionary Computation",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -74777,7 +74777,7 @@
     },
     {
       "id": "formal-methods-exams",
-      "name": "Formal Methods Exams",
+      "name": "Formal Methods",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -75294,7 +75294,7 @@
     },
     {
       "id": "game-design-development-exams",
-      "name": "Game Design and Development Exams",
+      "name": "Game Design and Development",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -75361,7 +75361,7 @@
     },
     {
       "id": "hrm-exams",
-      "name": "HRM Exams",
+      "name": "Human Resource Management",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -75418,7 +75418,7 @@
     },
     {
       "id": "iot-exams",
-      "name": "IOT Exams",
+      "name": "Internet of Things",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76065,7 +76065,7 @@
     },
     {
       "id": "ise-exams",
-      "name": "ISE Exams",
+      "name": "Introduction to Software Engineering",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76122,7 +76122,7 @@
     },
     {
       "id": "international-relations-exams",
-      "name": "International Relations Exams",
+      "name": "International Relations",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76179,7 +76179,7 @@
     },
     {
       "id": "intro-data-science-exams",
-      "name": "Intro to Data Science Exams",
+      "name": "Introduction to Data Science",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76246,7 +76246,7 @@
     },
     {
       "id": "management-org-behavior-exams",
-      "name": "Management and Organizational Behavior Exams",
+      "name": "Management and Organizational Behavior",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76623,7 +76623,7 @@
     },
     {
       "id": "ns-exams",
-      "name": "NS Exams",
+      "name": "Network Security",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -76720,7 +76720,7 @@
     },
     {
       "id": "operations-research-exams",
-      "name": "Operations Research Exams",
+      "name": "Operations Research",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -77027,7 +77027,7 @@
     },
     {
       "id": "paper-bucket-exams",
-      "name": "Paper Bucket Exams",
+      "name": "Paper Bucket",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -77044,7 +77044,7 @@
     },
     {
       "id": "quantum-computing-exams",
-      "name": "Quantum Computing Exams",
+      "name": "Quantum Computing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -77111,7 +77111,7 @@
     },
     {
       "id": "scd-exams",
-      "name": "SCD Exams",
+      "name": "Software Construction & Development",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -77388,7 +77388,7 @@
     },
     {
       "id": "se-technologies-exams",
-      "name": "SE Technologies Exams",
+      "name": "Software Engineering Technologies",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -77485,7 +77485,7 @@
     },
     {
       "id": "smd-exams",
-      "name": "SMD Exams",
+      "name": "Software for Mobile Devices (SMD)",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -78002,7 +78002,7 @@
     },
     {
       "id": "sqa-exams",
-      "name": "SQA Exams",
+      "name": "Software Quality Assurance",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -78059,7 +78059,7 @@
     },
     {
       "id": "sqe-exams",
-      "name": "SQE Exams",
+      "name": "Software Quality Engineering",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -78326,7 +78326,7 @@
     },
     {
       "id": "social-network-analysis-exams",
-      "name": "Social Network Analysis Exams",
+      "name": "Social Network Analysis",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -78433,7 +78433,7 @@
     },
     {
       "id": "software-process-management-exams",
-      "name": "Software Process Management and Metrics Exams",
+      "name": "Software Process Management and Metrics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -78950,7 +78950,7 @@
     },
     {
       "id": "software-requirements-engineering-exams",
-      "name": "Software Requirements Engineering Exams",
+      "name": "Software Requirements Engineering",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79357,7 +79357,7 @@
     },
     {
       "id": "software-testing-exams",
-      "name": "Software Testing Exams",
+      "name": "Software Testing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79474,7 +79474,7 @@
     },
     {
       "id": "stat-math-methods-data-science-exams",
-      "name": "Stat and Math Methods for Data Science Exams",
+      "name": "Statistical & Mathematical Methods for Data Science",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79561,7 +79561,7 @@
     },
     {
       "id": "tpl-exams",
-      "name": "TPL Exams",
+      "name": "Theory of Programming Languages",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79628,7 +79628,7 @@
     },
     {
       "id": "arabic-language-exams",
-      "name": "Arabic Language Past Papers",
+      "name": "Arabic Language",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79665,7 +79665,7 @@
     },
     {
       "id": "business-law-exams",
-      "name": "Business & Corporate Law Past Papers",
+      "name": "Business & Corporate Law",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79697,7 +79697,7 @@
     },
     {
       "id": "business-math-exams",
-      "name": "Business Mathematics Past Papers",
+      "name": "Business Mathematics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79744,7 +79744,7 @@
     },
     {
       "id": "computer-graphics-exams",
-      "name": "Computer Graphics Past Papers",
+      "name": "Computer Graphics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79821,7 +79821,7 @@
     },
     {
       "id": "control-systems-exams",
-      "name": "Control Systems Past Papers",
+      "name": "Control Systems",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79958,7 +79958,7 @@
     },
     {
       "id": "corporate-finance-exams",
-      "name": "Corporate & Business Finance Past Papers",
+      "name": "Corporate & Business Finance",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -79990,7 +79990,7 @@
     },
     {
       "id": "devops-exams",
-      "name": "DevOps Past Papers",
+      "name": "DevOps",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -80067,7 +80067,7 @@
     },
     {
       "id": "digital-signal-processing-exams",
-      "name": "Digital Signal Processing Past Papers",
+      "name": "Digital Signal Processing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -80194,7 +80194,7 @@
     },
     {
       "id": "electrical-network-analysis-exams",
-      "name": "Electrical Network Analysis Past Papers",
+      "name": "Electrical Network Analysis",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -80361,7 +80361,7 @@
     },
     {
       "id": "electromagnetic-theory-exams",
-      "name": "Electromagnetic Theory Past Papers",
+      "name": "Electromagnetic Theory",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -80578,7 +80578,7 @@
     },
     {
       "id": "electronic-devices-circuits-exams",
-      "name": "Electronic Devices & Circuits Past Papers",
+      "name": "Electronic Devices & Circuits",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -80935,7 +80935,7 @@
     },
     {
       "id": "engineering-drawing-exams",
-      "name": "Engineering Drawing & Mechanics Past Papers",
+      "name": "Engineering Drawing & Mechanics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81042,7 +81042,7 @@
     },
     {
       "id": "engineering-economics-exams",
-      "name": "Engineering Economics & Management Past Papers",
+      "name": "Engineering Economics & Management",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81149,7 +81149,7 @@
     },
     {
       "id": "financial-accounting-exams",
-      "name": "Financial & Cost Accounting Past Papers",
+      "name": "Financial & Cost Accounting",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81476,7 +81476,7 @@
     },
     {
       "id": "instrumentation-measurements-exams",
-      "name": "Instrumentation & Measurements Past Papers",
+      "name": "Instrumentation & Measurements",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81513,7 +81513,7 @@
     },
     {
       "id": "linear-circuit-analysis-exams",
-      "name": "Linear Circuit Analysis Past Papers",
+      "name": "Linear Circuit Analysis",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81620,7 +81620,7 @@
     },
     {
       "id": "microprocessor-interfacing-exams",
-      "name": "Microprocessor & Interfacing Past Papers",
+      "name": "Microprocessor & Interfacing",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -81827,7 +81827,7 @@
     },
     {
       "id": "general-fast-past-papers-exams",
-      "name": "Other FAST Past Papers",
+      "name": "Other FAST Courses",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -85944,7 +85944,7 @@
     },
     {
       "id": "power-systems-exams",
-      "name": "Power Systems & Machines Past Papers",
+      "name": "Power Systems & Machines",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86041,7 +86041,7 @@
     },
     {
       "id": "programming-for-business-exams",
-      "name": "Programming for Business & Finance Past Papers",
+      "name": "Programming for Business & Finance",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86068,7 +86068,7 @@
     },
     {
       "id": "signals-and-systems-exams",
-      "name": "Signals & Systems Past Papers",
+      "name": "Signals & Systems",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86365,7 +86365,7 @@
     },
     {
       "id": "digital-forensics-exams",
-      "name": "Digital Forensics & Malware Past Papers",
+      "name": "Digital Forensics & Malware",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86412,7 +86412,7 @@
     },
     {
       "id": "general-math-exams",
-      "name": "Mathematics Past Papers",
+      "name": "Mathematics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86429,7 +86429,7 @@
     },
     {
       "id": "ethics-exams",
-      "name": "Ethics Past Papers",
+      "name": "Ethics",
       "subtitle": "Past Papers",
       "files": [
         {
@@ -86456,7 +86456,7 @@
     },
     {
       "id": "urdu-language-exams",
-      "name": "Urdu Language Past Papers",
+      "name": "Urdu Language",
       "subtitle": "Past Papers",
       "files": [
         {

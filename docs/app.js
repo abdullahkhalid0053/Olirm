@@ -2299,7 +2299,7 @@
         resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
         resFilesHost.scrollTop = 0;
         const fname = String(activeResourceFolder.name || "");
-        const folderMatch = !q || (fname + " " + String(activeResourceFolder.subtitle || "")).toLowerCase().includes(q);
+        const folderMatch = !q || (fname + " " + String(activeResourceFolder.id || "") + " " + String(activeResourceFolder.subtitle || "")).toLowerCase().includes(q);
         const baseFiles = isBooksMode
           ? (Array.isArray(activeResourceFolder.files) ? activeResourceFolder.files : [])
           : resourceFilesForCampus(activeResourceFolder);
@@ -2330,7 +2330,7 @@
         if (isBooksMode) {
           for (const folder of resourcesManifest.folders) {
             const fname = String(folder.name || "");
-            const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const folderMatch = (fname + " " + String(folder.id || "") + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
             const candidateFiles = Array.isArray(folder.files) ? folder.files : [];
             for (const f of candidateFiles) {
               if (!matchesResourceFilters(f)) continue;
@@ -2364,7 +2364,7 @@
         if (activeCampusId || hasPaperFilter) {
           for (const folder of resourcesManifest.folders) {
             const fname = String(folder.name || "");
-            const folderMatch = (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const folderMatch = (fname + " " + String(folder.id || "") + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
             const candidateFiles = activeCampusId ? resourceFilesForCampus(folder) : (Array.isArray(folder.files) ? folder.files : []);
             for (const f of candidateFiles) {
               if (!matchesResourceFilters(f)) continue;
