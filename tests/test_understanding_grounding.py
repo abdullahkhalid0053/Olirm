@@ -13,8 +13,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.safety import SafetyGate, SafetyTier, requires_explicit_messaging_app
-from config.system_prompt import build_system_prompt
+from config.system_prompt import _looks_like_roman_urdu_text, build_system_prompt, detect_user_language
 from tools.web_actions import attach_verified_source_links
+from tests.eval_understanding_suite import check_script
 
 
 class CodeAttachedSourceLinksTests(unittest.TestCase):
@@ -142,6 +143,57 @@ class MessagingAppClarificationAndSafetyTests(unittest.TestCase):
             "tools/web_actions.py",
         ):
             py_compile.compile(str(ROOT / rel), doraise=True)
+
+
+class LanguageDetectionAndMirroringTests(unittest.TestCase):
+    def test_detect_user_language_distinguishes_english_roman_urdu_and_urdu_script(self) -> None:
+        self.assertEqual(detect_user_language("Explain binary search time complexity briefly."), "en")
+        self.assertEqual(detect_user_language("pls explane binnary serch time complexty"), "en")
+        self.assertEqual(detect_user_language("me no understand recursion function call self how stop"), "en")
+        self.assertEqual(detect_user_language("What is the par value of a bond?"), "en")
+        self.assertFalse(_looks_like_roman_urdu_text("me no understand recursion function call self how stop"))
+        self.assertFalse(_looks_like_roman_urdu_text("ha that makes sense"))
+
+        self.assertEqual(detect_user_language("binary search ki time complexity samjhao bhai"), "roman_ur")
+        self.assertEqual(detect_user_language("yaar mujhe stack aur queue batao"), "roman_ur")
+        self.assertEqual(detect_user_language("ye code ka output aur error kya hai"), "roman_ur")
+        self.assertTrue(_looks_like_roman_urdu_text("binary search ki time complexity samjhao bhai"))
+
+        self.assertEqual(detect_user_language("بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟"), "ur")
+
+    def test_build_system_prompt_enforces_current_user_text_language(self) -> None:
+        en_prompt = build_system_prompt(user_text="Explain binary search time complexity briefly.")
+        self.assertIn("Reply strictly in clear English (do NOT use Roman Urdu or Urdu)", en_prompt)
+
+        # Even if STT mis-hints "ur", clear English text must stay strictly English
+        en_mis_hint = build_system_prompt(
+            spoken_language_hint="ur",
+            user_text="me no understand recursion function call self how stop",
+        )
+        self.assertIn("Reply strictly in clear English (do NOT use Roman Urdu or Urdu)", en_mis_hint)
+        self.assertNotIn("reply STRICTLY in natural Roman Urdu", en_mis_hint)
+        self.assertNotIn("Pakistani Urdu script", en_mis_hint)
+
+        ru_prompt = build_system_prompt(user_text="binary search ki time complexity samjhao bhai")
+        self.assertIn("reply STRICTLY in natural Roman Urdu using Latin letters", ru_prompt)
+
+        ur_prompt = build_system_prompt(user_text="بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟")
+        self.assertIn("Pakistani Urdu script", ur_prompt)
+
+    def test_eval_check_script_rejects_roman_urdu_for_english_questions(self) -> None:
+        ok_en, _ = check_script("Binary search runs in O(log n) time because it halves the array.", "en")
+        self.assertTrue(ok_en)
+        bad_ru, reason = check_script(
+            "Binary search ka matlab hai ke array ko aadha karna aur iski complexity O(log n) hai bhai.",
+            "en",
+        )
+        self.assertFalse(bad_ru)
+        self.assertIn("Roman Urdu", reason)
+        ok_ru, _ = check_script(
+            "Binary search ka matlab hai ke har step mein sorted array ko aadha kar dete hain.",
+            "roman_ur",
+        )
+        self.assertTrue(ok_ru)
 
 
 if __name__ == "__main__":

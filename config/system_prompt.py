@@ -7,9 +7,10 @@ from datetime import datetime
 from typing import Iterable
 
 _URDU_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
-_ROMAN_URDU_HINT_RE = re.compile(
-    r"(?i)\b(kya|kia|hai|ha|hain|mein|me|mujhe|mje|yaar|yar|bhaai|bhai|batao|btao|btado|nahi|nhi|mera|meri|mere|karo|samjha|zaruri|hota|matlab|asal|galti|frq|kyun|kese|kaise|kitna|kitne|ka|ki|ke|ko|se|par|aur)\b"
+_ROMAN_URDU_STRONG_RE = re.compile(
+    r"(?i)\b(kya|kia|hai|hain|mein|mujhe|mje|yaar|yar|bhaai|bhai|batao|btao|btado|nahi|nhi|mera|meri|mere|karo|krdo|samjha|samjhao|samajh|zaruri|zaroori|hota|hoti|hote|matlab|asal|galti|frq|farq|kyun|kyu|kese|kaise|kitna|kitne|kitni|aap|tum|hoga|hogi|chahiye|wala|wali|wale|abhi|phir|lekin|magar|agar|toh|bhi|kuch|bohot|bahut|acha|accha|theek|thik|shukriya|salam|assalam|kaun|kahan|konsa|kaunsa|batana|bataiye|karna|karni|krna|krni|sawal|jawab|masla)\b"
 )
+_ROMAN_URDU_WEAK_RE = re.compile(r"(?i)\b(ka|ki|ke|ko|se|aur|par|tha|thi)\b")
 
 BASE_SYSTEM_PROMPT = """You are Olirm, a sharp, fast, voice-controlled Windows 11 desktop assistant.
 
@@ -70,7 +71,21 @@ def _looks_like_roman_urdu_text(user_text: str) -> bool:
     text = (user_text or "").strip()
     if not text or _URDU_SCRIPT_RE.search(text):
         return False
-    return bool(_ROMAN_URDU_HINT_RE.search(text))
+    if _ROMAN_URDU_STRONG_RE.search(text):
+        return True
+    return len(_ROMAN_URDU_WEAK_RE.findall(text)) >= 2
+
+
+def detect_user_language(user_text: str) -> str:
+    """Detect user text language/script: 'ur', 'roman_ur', or 'en'."""
+    text = (user_text or "").strip()
+    if not text:
+        return "en"
+    if _URDU_SCRIPT_RE.search(text):
+        return "ur"
+    if _looks_like_roman_urdu_text(text):
+        return "roman_ur"
+    return "en"
 
 
 def build_system_prompt(
@@ -95,19 +110,33 @@ def build_system_prompt(
     if session_corrections and session_corrections.strip():
         parts.append(f"\n{session_corrections.strip()}")
 
-    # Only force Urdu script when the user actually wrote/spoke Urdu script (not typed Roman Urdu).
-    if spoken_language_hint == "ur":
-        if _looks_like_roman_urdu_text(user_text):
+    # Enforce explicit per-turn language matching from the current user text first
+    # (prevents STT misdetection or prior context from flipping English into Roman Urdu).
+    cleaned_user_text = (user_text or "").strip()
+    if cleaned_user_text:
+        detected = detect_user_language(cleaned_user_text)
+        if detected == "roman_ur":
             parts.append(
                 "\nLanguage Script Rule: The user wrote in Roman Urdu (Latin script). "
                 "Understand the intent and reply STRICTLY in natural Roman Urdu using Latin letters "
                 "(NOT Urdu script and NOT Devanagari)."
             )
-        elif _URDU_SCRIPT_RE.search(user_text or "") or not (user_text or "").strip():
+        elif detected == "ur":
             parts.append(
                 "\nSpoken Language Rule: The user spoke or wrote in Urdu script. "
                 "Understand the Urdu intent and reply in natural Pakistani Urdu script (اردو)—never Devanagari—"
                 "so the Urdu voice speaks it natively."
             )
+        else:
+            parts.append(
+                "\nLanguage Rule: The user wrote in English. Reply strictly in clear English "
+                "(do NOT use Roman Urdu or Urdu)."
+            )
+    elif spoken_language_hint == "ur":
+        parts.append(
+            "\nSpoken Language Rule: The user spoke or wrote in Urdu script. "
+            "Understand the Urdu intent and reply in natural Pakistani Urdu script (اردو)—never Devanagari—"
+            "so the Urdu voice speaks it natively."
+        )
 
     return "\n".join(parts)
