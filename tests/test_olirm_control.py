@@ -1213,6 +1213,208 @@ class OlirmControlStage1Tests(unittest.TestCase):
         self.assertIn("Refusing to read or modify existing tabs", err_b)
         self.assertEqual(observe_b, [], "Must NEVER call observe_uia on modified existing tab!")
 
+    def test_28_click_control_summary_includes_control_only_never_document_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            secret_doc = "SENSITIVE_DOC_SECRET_123"
+            paint_obs = ScreenObservation(
+                hwnd=6001,
+                pid=6161,
+                process_name="mspaint.exe",
+                window_class="MSPaintApp",
+                window_title="Untitled - Paint",
+                window_context=WindowContextKind.ALLOWED_APP_WINDOW,
+                controls=[
+                    UIAElementInfo(
+                        id=5,
+                        name="Eraser",
+                        control_type="Button",
+                        rect=(10, 10, 50, 50),
+                        automation_id="EraserBtn",
+                    )
+                ],
+                document_text_preview=secret_doc,
+            )
+            backend = FakeBackend(obs_queue=[paint_obs, paint_obs])
+            seen_summaries: list[str] = []
+
+            class _RecordingPlanner(ControlPlanner):
+                async def plan_next_step(self, **kwargs):
+                    seen_summaries.append(str(kwargs.get("last_action_summary") or ""))
+                    return await super().plan_next_step(**kwargs)
+
+            router = FakeGeminiRouter(
+                [
+                    {"action": "click_control", "params": {"control_id": 5, "expected_name": "Eraser"}},
+                    {"action": "finish", "params": {"summary": "done"}},
+                ]
+            )
+            mgr = ControlSessionManager(
+                backend=backend,
+                planner=_RecordingPlanner(router),
+                config=ControlConfig(save_dir=td_path / "ws", logs_dir=td_path / "lg", max_steps=6),
+            )
+            mgr.start("In Paint, click the Eraser button.", initial_app="paint", blocking=True)
+            snap = mgr.snapshot()
+            self.assertEqual(snap.state, ControlState.COMPLETED)
+            self.assertGreaterEqual(len(seen_summaries), 2)
+            step2_summary = seen_summaries[1]
+            self.assertIn("Eraser", step2_summary)
+            self.assertIn("Button", step2_summary)
+            self.assertNotIn(secret_doc, step2_summary)
+            log_blob = json.dumps(snap.log_entries)
+            self.assertNotIn(secret_doc, log_blob)
+
+    def test_29_open_allowed_app_requires_three_consecutive_trusted_foreground_polls(self) -> None:
+        from core.control.uia_backend import WindowsControlBackend
+
+        backend = WindowsControlBackend()
+        calc_exe = r"C:\Windows\System32\ApplicationFrameHost.exe"
+        fg_calc = ForegroundInfo(
+            hwnd=9101,
+            pid=9191,
+            process_name="ApplicationFrameHost.exe",
+            window_class="ApplicationFrameWindow",
+            exe_path=calc_exe,
+        )
+        fg_tray = ForegroundInfo(
+            hwnd=1001,
+            pid=1010,
+            process_name="explorer.exe",
+            window_class="Shell_TrayWnd",
+            exe_path=r"C:\Windows\explorer.exe",
+        )
+        # Case A: Calculator appears (poll 1), flickers to Shell_TrayWnd (poll 2), then holds 3 polls (3, 4, 5)
+        seq_a = [fg_calc, fg_tray, fg_calc, fg_calc, fg_calc]
+        idx_a = {"i": 0}
+        clock_a = {"t": 0.0}
+
+        def _get_fg_a():
+            val = seq_a[min(idx_a["i"], len(seq_a) - 1)]
+            idx_a["i"] += 1
+            return val
+
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.subprocess.Popen"), \
+             patch("core.control.uia_backend.ctypes.windll", create=True), \
+             patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock_a["t"]), \
+             patch("core.control.uia_backend.time.sleep", side_effect=lambda s: clock_a.__setitem__("t", clock_a["t"] + float(s))), \
+             patch.object(backend, "get_foreground_info", side_effect=_get_fg_a), \
+             patch.object(backend, "_window_title", side_effect=lambda h: "Calculator" if h == 9101 else ""):
+            ok_a, hwnd_a, pid_a, _label_a, err_a = backend.open_allowed_app("calculator")
+
+        self.assertTrue(ok_a, f"Expected ok=True after 3 consecutive polls, got err={err_a!r}")
+        self.assertEqual((hwnd_a, pid_a), (9101, 9191))
+        self.assertEqual(idx_a["i"], 5, f"Must require 3 consecutive polls after flicker (expected 5 polls, got {idx_a['i']})")
+
+        # Case B: Never holds 3 consecutive polls before 8.0s deadline -> returns False
+        seq_b = [fg_calc, fg_calc, fg_tray]
+        idx_b = {"i": 0}
+        clock_b = {"t": 0.0}
+
+        def _get_fg_b():
+            val = seq_b[idx_b["i"] % len(seq_b)]
+            idx_b["i"] += 1
+            return val
+
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.subprocess.Popen"), \
+             patch("core.control.uia_backend.ctypes.windll", create=True), \
+             patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock_b["t"]), \
+             patch("core.control.uia_backend.time.sleep", side_effect=lambda s: clock_b.__setitem__("t", clock_b["t"] + float(s))), \
+             patch.object(backend, "get_foreground_info", side_effect=_get_fg_b), \
+             patch.object(backend, "_window_title", side_effect=lambda h: "Calculator" if h == 9101 else ""):
+            ok_b, _hb, _pb, _lb, err_b = backend.open_allowed_app("calculator")
+
+        self.assertFalse(ok_b, "Must NOT succeed when foreground never stabilizes for 3 consecutive polls")
+        self.assertIn("did not come to the foreground", err_b)
+
+    def test_30_planner_retries_503_504_up_to_3x_never_429_and_respects_deadline(self) -> None:
+        import time as _time
+
+        class _CountingFailRouter(FakeGeminiRouter):
+            def __init__(self, fail_exc: Exception, fail_count: int) -> None:
+                super().__init__([{"action": "finish", "params": {"summary": "ok"}}])
+                self.fail_exc = fail_exc
+                self.fail_left = fail_count
+                self.attempts = 0
+
+            async def chat_turn_gemini_only(self, *args, **kwargs):
+                self.attempts += 1
+                if self.fail_left > 0:
+                    self.fail_left -= 1
+                    raise self.fail_exc
+                return await super().chat_turn_gemini_only(*args, **kwargs)
+
+        # (a) 3 consecutive 503 UNAVAILABLE then success on 4th attempt -> backoffs (2, 4, 8)
+        r_a = _CountingFailRouter(RuntimeError("503 UNAVAILABLE: spike"), fail_count=3)
+        sleeps_a: list[float] = []
+
+        async def _fake_sleep(sec: float) -> None:
+            sleeps_a.append(float(sec))
+
+        with patch("core.control.planner.asyncio.sleep", side_effect=_fake_sleep):
+            prop_a, _d_a, _w_a = asyncio.run(
+                ControlPlanner(r_a).plan_next_step(
+                    user_goal="Test",
+                    user_redirects=[],
+                    obs=_notepad_obs(),
+                    save_dir_name="ws",
+                    step_no=1,
+                    max_steps=4,
+                    deadline_monotonic=_time.monotonic() + 60.0,
+                )
+            )
+        self.assertEqual(prop_a.action, "finish")
+        self.assertEqual(r_a.attempts, 4)
+        self.assertEqual(sleeps_a, [2.0, 4.0, 8.0])
+
+        # (b) 429 RESOURCE_EXHAUSTED -> MUST NOT retry (attempts == 1)
+        r_b = _CountingFailRouter(RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded"), fail_count=4)
+        sleeps_b: list[float] = []
+
+        async def _fake_sleep_b(sec: float) -> None:
+            sleeps_b.append(float(sec))
+
+        with patch("core.control.planner.asyncio.sleep", side_effect=_fake_sleep_b):
+            with self.assertRaisesRegex(RuntimeError, "429"):
+                asyncio.run(
+                    ControlPlanner(r_b).plan_next_step(
+                        user_goal="Test",
+                        user_redirects=[],
+                        obs=_notepad_obs(),
+                        save_dir_name="ws",
+                        step_no=1,
+                        max_steps=4,
+                        deadline_monotonic=_time.monotonic() + 60.0,
+                    )
+                )
+        self.assertEqual(r_b.attempts, 1)
+        self.assertEqual(sleeps_b, [])
+
+        # (c) 503 with < (backoff + 5.0) remaining before deadline -> does NOT sleep past task time limit
+        r_c = _CountingFailRouter(RuntimeError("503 UNAVAILABLE: spike"), fail_count=3)
+        sleeps_c: list[float] = []
+
+        async def _fake_sleep_c(sec: float) -> None:
+            sleeps_c.append(float(sec))
+
+        with patch("core.control.planner.asyncio.sleep", side_effect=_fake_sleep_c):
+            with self.assertRaisesRegex(RuntimeError, "503"):
+                asyncio.run(
+                    ControlPlanner(r_c).plan_next_step(
+                        user_goal="Test",
+                        user_redirects=[],
+                        obs=_notepad_obs(),
+                        save_dir_name="ws",
+                        step_no=1,
+                        max_steps=4,
+                        deadline_monotonic=_time.monotonic() + 3.0,
+                    )
+                )
+        self.assertEqual(r_c.attempts, 1)
+        self.assertEqual(sleeps_c, [])
+
 
 if __name__ == "__main__":
     unittest.main()

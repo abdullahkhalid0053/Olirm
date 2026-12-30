@@ -1646,36 +1646,42 @@ class WindowsControlBackend:
         except OSError as exc:
             return (False, 0, 0, "", f"Could not launch {spec.display_name}: {type(exc).__name__}")
 
-        deadline = time.monotonic() + 6.0
+        deadline = time.monotonic() + 8.0
         fg = ForegroundInfo(0, 0, "", "")
+        stable_polls = 0
+        last_fg_hwnd = 0
+        last_fg_pid = 0
         while time.monotonic() < deadline:
             fg = self.get_foreground_info()
             proc_low = fg.process_name.lower()
             title = self._window_title(fg.hwnd)
-            if (
+            matched = (
                 proc_low in spec.process_names
-                and fg.hwnd
-                and fg.pid
+                and bool(fg.hwnd)
+                and bool(fg.pid)
                 and is_trusted_app_exe_path(key, fg.exe_path, extra_app_specs)
-            ):
-                if not spec.title_keywords or any(kw in title.lower() for kw in spec.title_keywords):
+                and (not spec.title_keywords or any(kw in title.lower() for kw in spec.title_keywords))
+            )
+            if matched:
+                if stable_polls == 0 or fg.hwnd != last_fg_hwnd or fg.pid != last_fg_pid:
                     try:
                         ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(fg.hwnd))
                     except Exception:
                         pass
-                    time.sleep(0.25)
-                    fg_settled = self.get_foreground_info()
-                    title_settled = self._window_title(fg_settled.hwnd)
-                    if (
-                        fg_settled.hwnd
-                        and fg_settled.pid
-                        and fg_settled.process_name.lower() in spec.process_names
-                        and is_trusted_app_exe_path(key, fg_settled.exe_path, extra_app_specs)
-                        and (not spec.title_keywords or any(kw in title_settled.lower() for kw in spec.title_keywords))
-                    ):
-                        self.last_locked_tab_rid = ""
-                        return (True, fg_settled.hwnd, fg_settled.pid, spec.display_name, "")
-            time.sleep(0.15)
+                    last_fg_hwnd = fg.hwnd
+                    last_fg_pid = fg.pid
+                    stable_polls = 1
+                else:
+                    stable_polls += 1
+                if stable_polls >= 3:
+                    self.last_locked_tab_rid = ""
+                    return (True, fg.hwnd, fg.pid, spec.display_name, "")
+                time.sleep(0.2)
+            else:
+                stable_polls = 0
+                last_fg_hwnd = 0
+                last_fg_pid = 0
+                time.sleep(0.15)
         return (False, 0, 0, "", f"{spec.display_name} did not come to the foreground.")
 
     @staticmethod

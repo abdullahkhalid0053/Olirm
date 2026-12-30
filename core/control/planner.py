@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import re
+import threading
+import time
 from typing import Any, Callable, Iterable
 
 from core.control.models import (
@@ -140,6 +142,7 @@ def build_disclosure(
 
 _TRANSIENT_SERVER_RE = re.compile(r"(?i)\b(503|504|unavailable|deadline_exceeded|overloaded)\b")
 _QUOTA_ERR_RE = re.compile(r"(?i)\b(429|resource_exhausted|quota)\b")
+_TRANSIENT_RETRY_BACKOFFS = (2.0, 4.0, 8.0)
 
 
 def _is_transient_gemini_server_error(exc: Exception) -> bool:
@@ -167,6 +170,8 @@ class ControlPlanner:
         last_action_summary: str = "",
         allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
         on_disclosure: Callable[[GeminiPayloadDisclosure], None] | None = None,
+        deadline_monotonic: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[StepProposal, GeminiPayloadDisclosure, list[str]]:
         wrapped_obs, injection_warnings = wrap_untrusted_screen_observation(obs)
         model_name = str(
@@ -210,7 +215,7 @@ class ControlPlanner:
                     '"expected_outcome": "...", "needs_screenshot_fallback": false}.'
                 )
             raw_text = ""
-            for net_attempt in range(2):
+            for net_attempt in range(len(_TRANSIENT_RETRY_BACKOFFS) + 1):
                 try:
                     if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
                         raw_text = await self.router.analyze_image_gemini_only(
@@ -230,13 +235,24 @@ class ControlPlanner:
                         raw_text = resp.text or ""
                     break
                 except Exception as exc:
-                    if net_attempt == 0 and _is_transient_gemini_server_error(exc):
+                    if (
+                        net_attempt < len(_TRANSIENT_RETRY_BACKOFFS)
+                        and _is_transient_gemini_server_error(exc)
+                        and (stop_event is None or not stop_event.is_set())
+                    ):
+                        backoff = _TRANSIENT_RETRY_BACKOFFS[net_attempt]
+                        remaining = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else None
+                        if remaining is not None and remaining < (backoff + 5.0):
+                            raise
                         logger.warning(
-                            "Olirm Control transient Gemini server error (step=%d err=%s); retrying once in 2s...",
+                            "Olirm Control transient Gemini 503/504 (step=%d attempt=%d/%d err=%s); retrying in %.0fs...",
                             step_no,
+                            net_attempt + 1,
+                            len(_TRANSIENT_RETRY_BACKOFFS),
                             type(exc).__name__,
+                            backoff,
                         )
-                        await asyncio.sleep(2.0)
+                        await asyncio.sleep(backoff)
                         continue
                     raise
 

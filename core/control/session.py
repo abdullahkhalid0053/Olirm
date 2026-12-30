@@ -752,6 +752,7 @@ class ControlSessionManager:
                 redirects_copy = list(self._redirects)
 
             t0 = time.monotonic()
+            deadline_mono = (self._started_monotonic + self.config.timeout_seconds) if self._started_monotonic else None
             proposal, disclosure, inj_warnings = await self.planner.plan_next_step(
                 user_goal=goal_copy,
                 user_redirects=redirects_copy,
@@ -762,6 +763,8 @@ class ControlSessionManager:
                 last_action_summary=last_summary,
                 allowed_apps=self.config.allowed_apps,
                 on_disclosure=self._on_disclosure,
+                deadline_monotonic=deadline_mono,
+                stop_event=self._stop_event,
             )
             plan_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1084,7 +1087,19 @@ class ControlSessionManager:
                     return (False, sv_msg, extra)
                 self._verified_save_path = None
                 return (True, sv_msg, extra)
-            return (ok, "Clicked control" if ok else f"Click failed: {err}", {} if ok else {"error_code": err})
+            if ok:
+                if cid is not None:
+                    safe_name = re.sub(r"[\x00-\x1f\x7f]+", " ", str(ctrl.name or "")).strip()[:48]
+                    safe_type = re.sub(r"[\x00-\x1f\x7f]+", " ", str(ctrl.control_type or "Control")).strip()[:32]
+                    label = (
+                        f"Clicked '{safe_name}' ({safe_type}) successfully."
+                        if safe_name
+                        else f"Clicked {safe_type} control successfully."
+                    )
+                else:
+                    label = "Clicked target position successfully."
+                return (True, label, {})
+            return (False, f"Click failed: {err}", {"error_code": err})
 
         if action == AllowedAction.TYPE_TEXT:
             text = str(proposal.params.get("text") or "")
