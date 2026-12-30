@@ -1399,6 +1399,7 @@
 
     let resourcesManifest = null;
     let resourcesLoading = false;
+    let resourcesLoadFailed = false;
     let activeCampusId = null;
     let activeResourceFolder = null;
 
@@ -2220,7 +2221,26 @@
       if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
         if (resCampusHead) resCampusHead.classList.add("hidden");
         resFolderView.textContent = "";
-        appendResourceEmpty(resFolderView, resourcesLoading ? "Loading past papers..." : "No PDF library available yet.");
+        if (resourcesLoading) {
+          appendResourceEmpty(resFolderView, "Loading past papers...");
+        } else if (resourcesLoadFailed) {
+          appendResourceEmpty(resFolderView, "Could not load past papers right now.");
+          const retryWrap = document.createElement("div");
+          retryWrap.style.textAlign = "center";
+          retryWrap.style.marginTop = "12px";
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "res-btn res-btn-primary";
+          retryBtn.textContent = "Retry";
+          retryBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            loadResourcesManifest();
+          });
+          retryWrap.appendChild(retryBtn);
+          resFolderView.appendChild(retryWrap);
+        } else {
+          appendResourceEmpty(resFolderView, "No PDF library available yet.");
+        }
         return;
       }
       const campuses = Array.isArray(resourcesManifest.campuses) ? resourcesManifest.campuses : [];
@@ -2357,13 +2377,53 @@
 
     async function loadResourcesManifest() {
       if (resourcesManifest || resourcesLoading) { renderResources(); return; }
-      resourcesLoading = true; renderResources();
+      resourcesLoading = true;
+      resourcesLoadFailed = false;
+      renderResources();
+      const rawCandidates = ["./resources/manifest.json", "/resources/manifest.json"];
+      const candidates = [];
+      const seenUrls = new Set();
+      for (const c of rawCandidates) {
+        let resolved = c;
+        try { resolved = new URL(c, location.href).href; } catch (_) {}
+        if (!seenUrls.has(resolved)) {
+          seenUrls.add(resolved);
+          candidates.push(c);
+        }
+      }
+      const delays = [0, 400, 1000];
       try {
-        const resp = await fetch("./resources/manifest.json", { cache: "no-store" });
-        if (!resp.ok) throw new Error("manifest " + resp.status);
-        resourcesManifest = await resp.json();
-      } catch (_) { resourcesManifest = null; }
-      finally {
+        for (let attempt = 0; attempt < delays.length; attempt++) {
+          if (delays[attempt] > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          }
+          for (const url of candidates) {
+            let timer = null;
+            try {
+              const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+              if (ctrl) timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 15000);
+              const resp = await fetch(url, {
+                cache: attempt === 0 ? "default" : "reload",
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+              });
+              if (!resp || !resp.ok) continue;
+              const ct = String((resp.headers && resp.headers.get("content-type")) || "").toLowerCase();
+              if (ct.includes("text/html")) continue;
+              const data = await resp.json();
+              if (data && Array.isArray(data.folders) && data.folders.length > 0) {
+                resourcesManifest = data;
+                break;
+              }
+            } catch (_) {
+              // retry next candidate / backoff
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+          if (resourcesManifest) break;
+        }
+      } finally {
+        resourcesLoadFailed = !(resourcesManifest && Array.isArray(resourcesManifest.folders));
         resourcesLoading = false;
         if (activePanelName === "resources" && !activeResourceFolder && resourcesManifest && Array.isArray(resourcesManifest.folders)) {
           try {

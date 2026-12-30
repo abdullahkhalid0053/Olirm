@@ -1457,6 +1457,10 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(redir.status, 301, "HTTP request must redirect 301 to HTTPS");
   assert.equal(redir.headers.get("Location"), "https://olirm.pages.dev/app");
 
+  const appSlashRedir = await pagesW.fetch(new Request("https://olirm.pages.dev/app/"), { ASSETS: mockAssets }, {});
+  assert.equal(appSlashRedir.status, 301, "/app/ trailing slash must 301 redirect to /app");
+  assert.equal(appSlashRedir.headers.get("Location"), "https://olirm.pages.dev/app");
+
   for (const route of ["/", "/app", "/privacy.html"]) {
     const r = await pagesW.fetch(new Request("https://olirm.pages.dev" + route), { ASSETS: mockAssets }, {});
     assert.equal(r.status, 200);
@@ -1531,6 +1535,18 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     assert.equal(shardResp.headers.get("Content-Disposition"), "inline");
     assert.equal(shardResp.headers.get("Cache-Control"), "public, max-age=86400");
     assert.equal(shardResp.headers.get("X-Content-Type-Options"), "nosniff");
+
+    // /resources/manifest.json must ignore 200 text/html SPA fallback from ASSETS and fall back to raw GitHub JSON
+    const htmlAssets = { fetch: async () => new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }) };
+    pCtx.fetch = async (u) => {
+      assert.equal(String(u), "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
+      return new Response('{"folders":[],"campuses":[]}', { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    };
+    const manFallbackResp = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/manifest.json"), { ASSETS: htmlAssets }, {});
+    assert.equal(manFallbackResp.status, 200);
+    assert.equal(manFallbackResp.headers.get("Content-Type"), "application/json; charset=utf-8");
+    const manFallbackBody = await manFallbackResp.json();
+    assert.ok(Array.isArray(manFallbackBody.folders), "Fallback manifest must return valid JSON");
   } finally {
     pCtx.fetch = origPFetch;
   }
@@ -1761,7 +1777,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=58'), "voice-app.html must load ./app.js?v=58");
+  assert.ok(htmlSrc.includes('./app.js?v=59'), "voice-app.html must load ./app.js?v=59");
   assert.ok(htmlSrc.includes('id="auroraTrailCanvas"'), "voice-app.html must include #auroraTrailCanvas");
   assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
   assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
@@ -1820,10 +1836,13 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v62'), "sw.js must bump CACHE_NAME to olirm-shell-v62");
+  assert.ok(swSrc.includes('olirm-shell-v63'), "sw.js must bump CACHE_NAME to olirm-shell-v63");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=58'), "sw.js must precache ./app.js?v=58");
+  assert.ok(swSrc.includes('./app.js?v=59'), "sw.js must precache ./app.js?v=59");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
+  assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
+  assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
+  assert.ok(appSrc.includes('retryBtn.textContent = "Retry";'), "app.js must render Retry button via safe DOM APIs");
 
   // Aurora subtle theme-colored cursor/touch trail structural checks
   assert.ok(appSrc.includes("initAuroraCursorTrail"), "app.js must define initAuroraCursorTrail()");
