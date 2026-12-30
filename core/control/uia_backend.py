@@ -1678,8 +1678,16 @@ class WindowsControlBackend:
             time.sleep(0.15)
         return (False, 0, 0, "", f"{spec.display_name} did not come to the foreground.")
 
+    @staticmethod
+    def _win_title_is_unmodified_untitled(title: str) -> bool:
+        """True strictly when Win32 title is non-empty, unmodified (no leading '*'), and Untitled."""
+        t = (title or "").strip()
+        if not t or t.startswith("*"):
+            return False
+        return is_allowed_tab_label(t, "Untitled", ())
+
     def open_fresh_blank_notepad_tab(self) -> tuple[bool, int, int, str, str]:
-        """Launch Notepad (or open a brand-new blank tab) and confirm it is blank."""
+        """Launch Notepad (or open a brand-new blank tab) without reading or modifying existing tabs."""
         if sys.platform != "win32":
             return (False, 0, 0, "", "Olirm Control Notepad backend requires Windows.")
 
@@ -1711,52 +1719,116 @@ class WindowsControlBackend:
             ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(fg.hwnd))
         except Exception:
             pass
-        time.sleep(0.15)
 
-        obs = self.observe_uia(
-            locked_pid=fg.pid,
-            locked_hwnd=fg.hwnd,
-            locked_tab_name="",
-            allowed_saved_basenames=(),
-            active_app_key="notepad",
-        )
-        if obs.error in {"foreign_process", "pid_mismatch", "no_foreground_window"} or obs.process_name.lower() not in {"notepad", "notepad.exe"}:
-            return (False, 0, 0, "", "Notepad lost focus before verifying a blank tab.")
-        tab_cand = (obs.active_tab_title or obs.window_title or "").strip()
-        is_untitled = is_allowed_tab_label(tab_cand, "Untitled", ())
-        if not (is_untitled and obs.document_is_blank):
+        # Wait briefly (up to 0.8s) for Win11 WinUI frame to populate its Win32 title without reading tab contents.
+        title_deadline = time.monotonic() + 0.8
+        win_title = self._window_title(fg.hwnd)
+        while not win_title.strip() and time.monotonic() < title_deadline:
+            time.sleep(0.1)
+            win_title = self._window_title(fg.hwnd)
+
+        obs: ScreenObservation | None = None
+        verified_blank = False
+        locked_pid = fg.pid
+        locked_hwnd = fg.hwnd
+
+        # NEVER call observe_uia on an existing non-Untitled or modified (*...) tab!
+        if self._win_title_is_unmodified_untitled(win_title):
+            init_deadline = time.monotonic() + 2.0
+            while time.monotonic() < init_deadline:
+                fg_cur = self.get_foreground_info()
+                if (
+                    fg_cur.process_name.lower() not in {"notepad", "notepad.exe"}
+                    or not fg_cur.hwnd
+                    or not is_trusted_app_exe_path("notepad", fg_cur.exe_path)
+                ):
+                    return (False, 0, 0, "", "Notepad lost focus before verifying a blank tab.")
+                cur_title = self._window_title(fg_cur.hwnd)
+                if not self._win_title_is_unmodified_untitled(cur_title):
+                    break
+                obs_try = self.observe_uia(
+                    locked_pid=fg_cur.pid,
+                    locked_hwnd=fg_cur.hwnd,
+                    locked_tab_name="",
+                    allowed_saved_basenames=(),
+                    active_app_key="notepad",
+                )
+                if obs_try.error in {"foreign_process", "pid_mismatch", "no_foreground_window"}:
+                    return (False, 0, 0, "", "Notepad lost focus before verifying a blank tab.")
+                tab_cand = (obs_try.active_tab_title or obs_try.window_title or "").strip()
+                if is_allowed_tab_label(tab_cand, "Untitled", ()) and obs_try.document_is_blank:
+                    obs = obs_try
+                    fg = fg_cur
+                    verified_blank = True
+                    break
+                time.sleep(0.2)
+
+        if not verified_blank:
             fg_check = self.get_foreground_info()
-            if fg_check.process_name.lower() not in {"notepad", "notepad.exe"} or fg_check.pid != fg.pid:
+            if (
+                fg_check.process_name.lower() not in {"notepad", "notepad.exe"}
+                or fg_check.pid != locked_pid
+                or not is_trusted_app_exe_path("notepad", fg_check.exe_path)
+            ):
                 return (False, 0, 0, "", "Notepad lost focus before opening a new blank tab.")
             ok_sc, sc_err = self.execute_shortcut("ctrl+n")
             if not ok_sc:
                 return (False, 0, 0, "", f"Failed to open a new blank Notepad tab: {sc_err}")
-            # Poll briefly so the fast persistent UIA helper does not race Win11 Notepad's new-tab creation.
-            tab_deadline = time.monotonic() + 2.0
-            verified_blank = False
-            tab_cand = ""
+
+            # Poll up to 6.0s; check Win32 title FIRST so we never call observe_uia on an existing tab.
+            t_start = time.monotonic()
+            tab_deadline = t_start + 6.0
+            retried_1 = False
+            retried_2 = False
             while time.monotonic() < tab_deadline:
                 time.sleep(0.2)
                 fg = self.get_foreground_info()
-                if fg.process_name.lower() not in {"notepad", "notepad.exe"} or not fg.hwnd:
+                if (
+                    fg.process_name.lower() not in {"notepad", "notepad.exe"}
+                    or not fg.hwnd
+                    or fg.pid != locked_pid
+                    or not is_trusted_app_exe_path("notepad", fg.exe_path)
+                ):
                     return (False, 0, 0, "", "Notepad lost focus after opening a new blank tab.")
-                obs = self.observe_uia(
+                cur_title = self._window_title(fg.hwnd)
+                if not self._win_title_is_unmodified_untitled(cur_title):
+                    elapsed = time.monotonic() - t_start
+                    if (not retried_1 and elapsed >= 1.8) or (not retried_2 and elapsed >= 3.6):
+                        if not retried_1:
+                            retried_1 = True
+                        else:
+                            retried_2 = True
+                        ok_inv, _inv_err = self.execute_invoke_control(
+                            name="Add New Tab",
+                            automation_id="AddButton",
+                            locked_pid=fg.pid,
+                            active_app_key="notepad",
+                        )
+                        if not ok_inv:
+                            self.execute_shortcut("ctrl+n")
+                    continue
+                obs_try = self.observe_uia(
                     locked_pid=fg.pid,
                     locked_hwnd=fg.hwnd,
                     locked_tab_name="",
                     allowed_saved_basenames=(),
                     active_app_key="notepad",
                 )
-                tab_cand = (obs.active_tab_title or obs.window_title or "").strip()
-                if is_allowed_tab_label(tab_cand, "Untitled", ()) and obs.document_is_blank:
+                if obs_try.error in {"foreign_process", "pid_mismatch", "no_foreground_window"}:
+                    return (False, 0, 0, "", "Notepad lost focus after opening a new blank tab.")
+                tab_cand = (obs_try.active_tab_title or obs_try.window_title or "").strip()
+                if is_allowed_tab_label(tab_cand, "Untitled", ()) and obs_try.document_is_blank:
+                    obs = obs_try
                     verified_blank = True
                     break
-            if not verified_blank:
+
+            if not verified_blank or obs is None:
                 return (
                     False, 0, 0, "",
                     "Could not verify a brand-new blank Notepad tab. Refusing to read or modify existing tabs.",
                 )
 
+        assert obs is not None
         locked_tab = re.sub(
             r"\.\s*(?:Unmodified|Modified)\.?$",
             "",
@@ -1764,7 +1836,7 @@ class WindowsControlBackend:
             flags=re.IGNORECASE,
         ).strip() or "Untitled"
         self.last_locked_tab_rid = obs.active_tab_rid or ""
-        return (True, obs.hwnd or fg.hwnd, obs.pid or fg.pid, locked_tab, "")
+        return (True, obs.hwnd or locked_hwnd, obs.pid or locked_pid, locked_tab, "")
 
     def observe_uia(
         self,

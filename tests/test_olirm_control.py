@@ -1138,6 +1138,81 @@ class OlirmControlStage1Tests(unittest.TestCase):
         self.assertEqual(r_429.attempts, 1)
         mock_sleep.assert_not_awaited()
 
+    def test_27_open_fresh_blank_notepad_tab_never_reads_existing_tabs_and_retries_ctrl_n(self) -> None:
+        from core.control.uia_backend import WindowsControlBackend
+
+        trusted_notepad_exe = r"C:\Windows\System32\notepad.exe"
+        fg_np = ForegroundInfo(
+            hwnd=7001,
+            pid=7070,
+            process_name="Notepad.exe",
+            window_class="Notepad",
+            exe_path=trusted_notepad_exe,
+        )
+
+        # Case A: Existing tab "PrivateNotes.txt - Notepad", first ctrl+n dropped, retry succeeds via AddButton -> Untitled
+        backend = WindowsControlBackend()
+        observe_titles: list[str] = []
+        shortcuts_sent: list[str] = []
+        invokes_sent: list[str] = []
+        cur_title = {"val": "PrivateNotes.txt - Notepad"}
+
+        def _fake_observe(**_kwargs):
+            observe_titles.append(cur_title["val"])
+            obs = _notepad_obs(hwnd=7001, pid=7070, title=cur_title["val"], active_tab="Untitled", doc_blank=True)
+            obs.active_tab_rid = "42.7.99"
+            obs.process_exe_path = trusted_notepad_exe
+            return obs
+
+        def _fake_invoke(**kwargs):
+            invokes_sent.append(str(kwargs.get("automation_id") or kwargs.get("name") or ""))
+            cur_title["val"] = "Untitled - Notepad"
+            return (True, "ok")
+
+        clock = {"t": 0.0}
+
+        def _fake_sleep(secs: float) -> None:
+            clock["t"] += float(secs)
+
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.subprocess.Popen"), \
+             patch("core.control.uia_backend.ctypes.windll", create=True), \
+             patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock["t"]), \
+             patch("core.control.uia_backend.time.sleep", side_effect=_fake_sleep), \
+             patch.object(backend, "get_foreground_info", return_value=fg_np), \
+             patch.object(backend, "_window_title", side_effect=lambda _h: cur_title["val"]), \
+             patch.object(backend, "observe_uia", side_effect=_fake_observe), \
+             patch.object(backend, "execute_shortcut", side_effect=lambda k: (shortcuts_sent.append(k) or (True, "ok"))), \
+             patch.object(backend, "execute_invoke_control", side_effect=_fake_invoke):
+            ok, hwnd, pid, tab, err = backend.open_fresh_blank_notepad_tab()
+
+        self.assertTrue(ok, f"Expected ok=True, got err={err!r}")
+        self.assertEqual((hwnd, pid, tab), (7001, 7070, "Untitled"))
+        self.assertEqual(backend.last_locked_tab_rid, "42.7.99")
+        # CRITICAL: observe_uia MUST have been called ZERO times while PrivateNotes.txt was active
+        self.assertTrue(observe_titles and all("PrivateNotes" not in t for t in observe_titles), f"Read existing tab: {observe_titles}")
+        self.assertIn("ctrl+n", shortcuts_sent)
+        self.assertIn("AddButton", invokes_sent)
+
+        # Case B: Existing tab never switches -> fail closed, ZERO observe_uia calls on existing tab
+        observe_b: list[str] = []
+        clock_b = {"t": 0.0}
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.subprocess.Popen"), \
+             patch("core.control.uia_backend.ctypes.windll", create=True), \
+             patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock_b["t"]), \
+             patch("core.control.uia_backend.time.sleep", side_effect=lambda s: clock_b.__setitem__("t", clock_b["t"] + float(s))), \
+             patch.object(backend, "get_foreground_info", return_value=fg_np), \
+             patch.object(backend, "_window_title", return_value="*ModifiedExisting.txt - Notepad"), \
+             patch.object(backend, "observe_uia", side_effect=lambda **_kw: observe_b.append("CALLED")), \
+             patch.object(backend, "execute_shortcut", return_value=(True, "ok")), \
+             patch.object(backend, "execute_invoke_control", return_value=(False, "control_not_found")):
+            ok_b, _hb, _pb, _tb, err_b = backend.open_fresh_blank_notepad_tab()
+
+        self.assertFalse(ok_b)
+        self.assertIn("Refusing to read or modify existing tabs", err_b)
+        self.assertEqual(observe_b, [], "Must NEVER call observe_uia on modified existing tab!")
+
 
 if __name__ == "__main__":
     unittest.main()
