@@ -371,6 +371,15 @@
       z-index: 0;
       display: block;
     }
+    #auroraTrailCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100dvh;
+      pointer-events: none;
+      z-index: 0;
+      display: block;
+    }
     .auth-shell {
       position: relative;
       z-index: 1;
@@ -4515,6 +4524,7 @@
 <body data-theme="light">
   <script src="./app-boot.js?v=1"></script>
   <canvas id="themeAmbientCanvas" aria-hidden="true"></canvas>
+  <canvas id="auroraTrailCanvas" aria-hidden="true"></canvas>
   <div class="auth-shell hidden" id="authShell">
     <div class="auth-backdrop-word" aria-hidden="true"><span id="authTypeText"></span><span class="auth-type-caret" id="authTypeCaret"></span></div>
     <header class="auth-topbar">
@@ -5434,6 +5444,6 @@
   </main>
 
   <script type="application/json" id="olirm-config">{"token": "", "mode": "public_assistant", "ownerName": "", "contactName": "", "purpose": "", "voice": "Achernar", "backendUrl": "auto", "authRequired": true}</script>
-  <script src="./app.js?v=53" defer></script>
+  <script src="./app.js?v=54" defer></script>
 </body>
 </html>
