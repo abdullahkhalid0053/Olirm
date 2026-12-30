@@ -43,7 +43,7 @@ vm.runInContext(
   stripped +
     "\nglobalThis.__resetSecuritySchemaState = () => { securitySchemaReady = false; securitySchemaPromise = null; };" +
     "\nglobalThis.__getSecuritySchemaState = () => ({ ready: securitySchemaReady, inFlight: Boolean(securitySchemaPromise) });" +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk };",
   ctx,
   { filename: "worker.js" }
 );
@@ -104,6 +104,11 @@ const {
   enforceGeminiSpendAndQuota,
   handleAdminSummary,
   getGeminiBudgetSnapshot,
+  detectUserLanguageScript,
+  buildLanguageDirective,
+  buildPublicPrompt,
+  lookupLiveInfo,
+  handlePaperAiAsk,
 } = ctx.__exports;
 const workerDefault = ctx.__workerDefault;
 
@@ -2005,4 +2010,180 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart).");
+// ===== Language Detection & Strict English vs Roman Urdu Prompt Tests (Offline, Mocked fetch) =====
+{
+  assert.equal(detectUserLanguageScript("Explain binary search time complexity briefly."), "en");
+  assert.equal(detectUserLanguageScript("pls explane binnary serch time complexty"), "en");
+  assert.equal(detectUserLanguageScript("me no understand recursion function call self how stop"), "en");
+  assert.equal(detectUserLanguageScript("What is the par value of a bond?"), "en");
+  assert.equal(detectUserLanguageScript("binary search ki time complexity samjhao bhai"), "roman_ur");
+  assert.equal(detectUserLanguageScript("yaar mujhe binary search batao"), "roman_ur");
+  assert.equal(detectUserLanguageScript("ye function ka output aur error kya hai"), "roman_ur");
+  assert.equal(detectUserLanguageScript("بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟"), "ur");
+
+  const enDir = buildLanguageDirective("Explain binary search time complexity briefly.");
+  assert.ok(enDir.includes("STRICTLY in clear, natural English"), "English directive must strictly demand English");
+  assert.ok(!enDir.includes("Keep Roman Urdu natural and clear"), "English directive must not prime Roman Urdu");
+
+  const ruDir = buildLanguageDirective("binary search ki time complexity samjhao bhai");
+  assert.ok(ruDir.includes("STRICTLY in clear, natural Roman Urdu"), "Roman Urdu directive must demand Roman Urdu");
+  assert.ok(ruDir.includes("Latin letters only"), "Roman Urdu directive must forbid Urdu script");
+
+  const urDir = buildLanguageDirective("بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟");
+  assert.ok(urDir.includes("Pakistani Urdu script"), "Urdu script directive must demand Urdu script");
+
+  // Voice prompt rule 01 explicitly locks to CURRENT message language
+  const pubPrompt = buildPublicPrompt({}, null, [], "assistant", { isGuest: true });
+  assert.ok(pubPrompt.includes("Never reply in Roman Urdu or Urdu when the student's current message is in English"));
+
+  // Mock fetch to capture outgoing Gemini systemInstruction without any real network/quota usage
+  const origFetch = ctx.fetch;
+  const capturedSystemPrompts = [];
+  ctx.fetch = async (url, init) => {
+    const u = String(url || "");
+    if (u.includes("generativelanguage.googleapis.com")) {
+      const payload = JSON.parse(String((init && init.body) || "{}"));
+      const sysText = payload?.systemInstruction?.parts?.[0]?.text || "";
+      capturedSystemPrompts.push({ url: u, systemPrompt: sysText, userPrompt: payload?.contents?.[0]?.parts?.[0]?.text || "" });
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Binary search runs in O(log n) time because it halves the sorted search range each step." }] } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.includes("en.wikipedia.org/w/api.php") && u.includes("list=search")) {
+      return new Response(JSON.stringify({ query: { search: [{ title: "Binary search" }] } }), { status: 200 });
+    }
+    if (u.includes("en.wikipedia.org/w/api.php") && u.includes("prop=extracts")) {
+      return new Response(
+        JSON.stringify({ query: { pages: { 1: { extract: "Binary search has O(log n) worst-case time complexity." } } } }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("api.duckduckgo.com")) {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    throw new Error("Unexpected mocked fetch URL: " + u);
+  };
+  try {
+    const budgetMap = new Map();
+    const mockBudgetDb = {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              async first() {
+                if (/INSERT INTO ai_usage_budget/i.test(sql)) {
+                  const key = args[0];
+                  const nonce = args[4];
+                  const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, warn_sent: 0 };
+                  const next = {
+                    request_count: prev.request_count + 1,
+                    estimated_cost_microusd: prev.estimated_cost_microusd + Number(args[1] || 0),
+                    warn_sent: prev.warn_sent,
+                    last_accepted_nonce: nonce,
+                  };
+                  budgetMap.set(key, next);
+                  return next;
+                }
+                if (/INSERT INTO rate_limits/i.test(sql)) {
+                  return { hit_count: 1, reset_at: Date.now() + 60000 };
+                }
+                return null;
+              },
+              async all() { return { success: true, results: [] }; },
+              async run() { return { success: true, results: [], meta: { changes: 1 } }; },
+            };
+          },
+          async first() { return null; },
+          async all() { return { success: true, results: [] }; },
+          async run() { return { success: true, results: [], meta: { changes: 1 } }; },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map(() => ({ success: true, results: [] }));
+      },
+    };
+    const fakeEnv = {
+      GEMINI_API_KEY: "fake-offline-test-key",
+      DB: mockBudgetDb,
+      GEMINI_DAILY_GLOBAL_LIMIT: "1000",
+      GEMINI_DAILY_PER_IP_LIMIT: "1000",
+      GEMINI_DAILY_SPEND_CAP_USD: "100",
+      GEMINI_MONTHLY_SPEND_CAP_USD: "1000",
+    };
+
+    // 1. handlePaperAiAsk with English question + prior Roman Urdu history -> strict English directive & no irrelevant FAST overview
+    capturedSystemPrompts.length = 0;
+    const enPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.10",
+      },
+      body: JSON.stringify({
+        question: "Explain binary search time complexity briefly.",
+        history: [
+          { role: "user", content: "bhai mujhe array samjha do" },
+          { role: "assistant", content: "Array ek contiguous memory structure hai." },
+        ],
+      }),
+    });
+    const enPaperRes = await handlePaperAiAsk(enPaperReq, fakeEnv);
+    assert.equal(enPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts.length >= 1, "handlePaperAiAsk must invoke mocked Gemini");
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural English"), "Paper AI English request must send strict English directive even after Roman Urdu history");
+    assert.ok(!capturedSystemPrompts[0].systemPrompt.includes("Keep Roman Urdu natural and clear"), "Paper AI must remove static Roman Urdu priming");
+    assert.ok(!capturedSystemPrompts[0].userPrompt.includes("VERIFIED PAST PAPER / COURSE CONTEXT"), "Generic unscoped CS question must not inject irrelevant FAST overview JSON");
+
+    // 2. handlePaperAiAsk with Roman Urdu question -> strict Roman Urdu directive
+    capturedSystemPrompts.length = 0;
+    const ruPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.11",
+      },
+      body: JSON.stringify({ question: "binary search ki time complexity samjhao bhai" }),
+    });
+    const ruPaperRes = await handlePaperAiAsk(ruPaperReq, fakeEnv);
+    assert.equal(ruPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural Roman Urdu"), "Paper AI Roman Urdu request must send strict Roman Urdu directive");
+
+    // 3. handlePaperAiAsk with Urdu script question -> strict Urdu script directive
+    capturedSystemPrompts.length = 0;
+    const urPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.12",
+      },
+      body: JSON.stringify({ question: "بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟" }),
+    });
+    const urPaperRes = await handlePaperAiAsk(urPaperReq, fakeEnv);
+    assert.equal(urPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("Pakistani Urdu script"), "Paper AI Urdu script request must send strict Urdu script directive");
+
+    // 4. lookupLiveInfo with English vs Roman Urdu query
+    capturedSystemPrompts.length = 0;
+    const liveEn = await lookupLiveInfo("Explain binary search time complexity briefly.", fakeEnv, {});
+    assert.equal(liveEn.ok, true);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural English"), "lookupLiveInfo English query must send strict English directive");
+
+    capturedSystemPrompts.length = 0;
+    const liveRu = await lookupLiveInfo("binary search ki time complexity samjhao bhai", fakeEnv, {});
+    assert.equal(liveRu.ok, true);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural Roman Urdu"), "lookupLiveInfo Roman Urdu query must send strict Roman Urdu directive");
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection).");

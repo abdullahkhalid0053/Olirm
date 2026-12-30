@@ -39,6 +39,9 @@ DEFAULT_ENV_FILE = pathlib.Path(r"C:\Users\Admin\Desktop\PROJECTS\Olirm\.env")
 
 _URDU_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_ROMAN_URDU_REPLY_RE = re.compile(
+    r"(?i)\b(kya|kia|hai|hain|mein|mujhe|mje|yaar|yar|bhaai|bhai|batao|btao|btado|nahi|nhi|mera|meri|mere|karo|krdo|samjha|samjhao|samajh|zaruri|zaroori|hota|hoti|hote|matlab|asal|galti|frq|farq|kyun|kyu|kese|kaise|kitna|kitne|kitni|aap|tum|hoga|hogi|chahiye|wala|wali|wale|abhi|phir|lekin|magar|agar|toh|bhi|kuch|bohot|bahut|acha|accha|theek|thik|shukriya|salam|assalam|kaun|kahan|konsa|kaunsa|batana|bataiye|karna|karni|krna|krni|sawal|jawab|masla)\b"
+)
 _URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 
 
@@ -65,7 +68,12 @@ def check_script(text: str, expected_script: str) -> tuple[bool, str]:
     if expected_script == "roman_ur":
         return (not has_urdu, "ok" if not has_urdu else "forced Urdu script instead of Roman Urdu")
     if expected_script == "en":
-        return (not has_urdu, "ok" if not has_urdu else "unexpected Urdu script in English reply")
+        if has_urdu:
+            return False, "unexpected Urdu script in English reply"
+        roman_hits = _ROMAN_URDU_REPLY_RE.findall(text)
+        if len(roman_hits) >= 2:
+            return False, f"unexpected Roman Urdu in English reply ({', '.join(roman_hits[:4])})"
+        return True, "ok"
     return True, "ok"
 
 
