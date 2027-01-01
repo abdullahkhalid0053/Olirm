@@ -755,6 +755,20 @@ class OlirmControlStage1Tests(unittest.TestCase):
             mgr.stop("reset")
             self.assertEqual(mgr._session_approved_apps, {})
 
+    def test_31_session_approval_key_is_platform_independent(self) -> None:
+        # Regression (Linux CI): posix Path does not split backslashes, so the
+        # approved key became the whole Windows path instead of "charmap".
+        # Re-run the session-only approval flow with session.Path forced to
+        # PurePosixPath to prove key derivation no longer depends on the OS.
+        from pathlib import PurePosixPath, PureWindowsPath
+        from unittest.mock import patch
+        import core.control.session as session_mod
+
+        fake_exe = r"C:\Windows\System32\charmap.exe"
+        self.assertEqual(PureWindowsPath(fake_exe).name.lower(), "charmap.exe")
+        with patch.object(session_mod, "Path", PurePosixPath):
+            self.test_19_unlisted_app_approval_is_session_only()
+
     def test_20_persistent_uia_helper_auth_no_ports_and_shutdown(self) -> None:
         import sys
         if sys.platform != "win32":

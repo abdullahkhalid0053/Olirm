@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import threading
 import time
@@ -895,12 +895,15 @@ class ControlSessionManager:
                     if is_blocked_app_or_window(app_name=raw_target, resolved_path=decision.resolved_app_path):
                         log.append(**base_log_fields, phase="policy_block_after_confirm", user_confirmed=True, result_ok=False)
                         continue
-                    exe_base = Path(decision.resolved_app_path).name.lower()
+                    # Windows exe paths: use PureWindowsPath so the key is derived
+                    # identically on every platform (posix Path ignores backslashes).
+                    win_exe = PureWindowsPath(decision.resolved_app_path)
+                    exe_base = win_exe.name.lower()
                     app_key = normalize_app_key(exe_base)
                     with self._lock:
                         self._session_approved_apps[app_key] = AllowedAppSpec(
                             key=app_key,
-                            display_name=Path(decision.resolved_app_path).stem,
+                            display_name=win_exe.stem,
                             launch_exe=decision.resolved_app_path,
                             process_names=frozenset({exe_base, exe_base.removesuffix(".exe")}),
                         )
