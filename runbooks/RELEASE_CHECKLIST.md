@@ -1,5 +1,8 @@
 # Olirm Security Hardening Release Checklist
 
+> **Deployment Rule (Mandatory)**
+> Always deploy Cloudflare Workers (`nuvos-voice-api`) and Cloudflare Pages (`olirm`) **only from a clean, updated checkout of `main`** (`git status` clean, synced with `origin/main`). **Never** patch, hotfix, or edit a live deployed bundle directly. If a live bundle was patched in an emergency, immediately redeploy cleanly from `main` so source code, bundle hashes, and source maps match.
+
 This runbook reflects the **verified live production state** checked read-only on **2026-12-27 UTC** and covers safely releasing the `security/port-e2345c9-hardening` pull request (porting the remaining improvements from `e2345c9` onto `main` `3320621` / PR #34).
 
 > **CRITICAL SECRET SAFETY — DO NOT REPLACE EXISTING SECRETS**

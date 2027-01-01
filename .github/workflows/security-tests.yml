@@ -41,6 +41,16 @@ jobs:
         env:
           NUVOS_DISABLE_TOASTS: "1"
         run: python -m unittest discover -s tests -p "test_olirm_control.py" -v
+      - name: Run understanding grounding & messaging safety tests
+        env:
+          NUVOS_DISABLE_TOASTS: "1"
+        run: python -m unittest discover -s tests -p "test_understanding_grounding.py" -v
+      - name: Run offline understanding eval suites
+        run: |
+          python tests/eval_understanding_suite.py --split dev
+          python tests/eval_understanding_suite.py --split unseen
+          python tests/eval_understanding_suite.py --split unseen_v2
+          python tests/eval_understanding_suite.py --split everyday20
 
   windows-powershell-tests:
     name: Python & PowerShell Injection Tests (Windows)
@@ -62,3 +72,13 @@ jobs:
         env:
           NUVOS_DISABLE_TOASTS: "1"
         run: python -m unittest discover -s tests -p "test_olirm_control.py" -v
+      - name: Run understanding grounding & messaging safety tests
+        env:
+          NUVOS_DISABLE_TOASTS: "1"
+        run: python -m unittest discover -s tests -p "test_understanding_grounding.py" -v
+      - name: Run offline understanding eval suites
+        run: |
+          python tests/eval_understanding_suite.py --split dev
+          python tests/eval_understanding_suite.py --split unseen
+          python tests/eval_understanding_suite.py --split unseen_v2
+          python tests/eval_understanding_suite.py --split everyday20

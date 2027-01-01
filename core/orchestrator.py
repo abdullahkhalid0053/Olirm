@@ -19,11 +19,12 @@ from core.earthglide_bridge import EarthGlideBridge
 from core.events import ActivityEvent, AgentState, EventBus
 from core.fast_path import match_fast_path
 from core.llm_router import LLMRouter
+from core.action_verifier import verify_tool_result
 from core.mcp_bridge import WindowsMCPBridge
-from core.memory import MemoryStore
+from core.memory import MemoryStore, SessionCorrectionTracker
 from core.mobile_controller import MobileController
 from core.openjarvis_bridge import OpenJarvisBridge
-from core.safety import SafetyGate, SafetyTier, is_affirmative_reply
+from core.safety import SafetyGate, SafetyTier, is_affirmative_reply, requires_explicit_messaging_app
 from core.scheduler import ReminderScheduler
 from core.control.models import ControlConfig
 from core.control.planner import ControlPlanner
@@ -39,13 +40,14 @@ from tools.mobile_control_tools import build_mobile_control_tools
 from tools.openjarvis_tools import build_openjarvis_tools
 from tools.phone_agent import PhoneBridgeManager, build_phone_tools
 from tools.registry import ToolRegistry
+from tools.calc_tools import build_calc_tools
 from tools.clipboard_tools import build_clipboard_tools
 from tools.diagnostics_tools import build_diagnostics_tools
 from tools.earthglide_tools import build_earthglide_tools
 from tools.scheduler_tools import build_scheduler_tools
 from tools.system_controls import build_system_tools
 from tools.vision_tools import build_vision_tools
-from tools.web_actions import build_web_tools
+from tools.web_actions import attach_verified_source_links, build_web_tools
 from tools.whatsapp_tools import build_whatsapp_tools
 from tools.workspace_tools import build_workspace_tools
 
@@ -163,6 +165,7 @@ class NuvosOrchestrator:
         self._busy_lock = threading.Lock()
         self._busy = False
         self._history: list[dict[str, Any]] = []
+        self._session_corrections = SessionCorrectionTracker()
         self._started = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_done = False
@@ -264,6 +267,7 @@ class NuvosOrchestrator:
             self._loop_thread.join(timeout=2.0)
 
     def _register_custom_tools(self) -> None:
+        self.registry.register_many(build_calc_tools())
         self.registry.register_many(build_system_tools())
         self.registry.register_many(build_diagnostics_tools())
         self.registry.register_many(build_scheduler_tools(self.memory))
@@ -722,6 +726,11 @@ class NuvosOrchestrator:
             self.tts.speak_blocking(reply, cancel_event=self._cancel_event)
         return reply
 
+    def reset_conversation(self) -> None:
+        """Clear in-memory conversation history and session-only user corrections."""
+        self._history.clear()
+        self._session_corrections.clear()
+
     def _record_turn(self, user_text: str, final_text: str) -> None:
         self._history.append({"role": "user", "content": user_text})
         self._history.append({"role": "assistant", "content": final_text})
@@ -850,10 +859,15 @@ class NuvosOrchestrator:
         if not self.mcp.is_connected:
             await self._connect_mcp_safe()
 
+        # Record explicit user corrections strictly from direct user turns (never tool outputs).
+        self._session_corrections.record_from_user_message(user_text, source="user")
+
         system_prompt = build_system_prompt(
             memory_summary=self.memory.get_context_summary(),
             macro_names=self.macros.list_macro_names(),
             spoken_language_hint=spoken_language_hint,
+            user_text=user_text,
+            session_corrections=self._session_corrections.format_for_prompt(),
         )
 
         turn_messages: list[dict[str, Any]] = list(
@@ -866,6 +880,7 @@ class NuvosOrchestrator:
         )
         final_text = ""
         final_event_id = ""
+        turn_verified_sources: list[dict[str, Any]] = []
 
         try:
             for step in range(self.settings.max_tool_steps):
@@ -938,7 +953,29 @@ class NuvosOrchestrator:
                     if self._cancel_event.is_set():
                         final_text = "Cancelled."
                         break
-                    output = await self._execute_single_tool(tc.name, tc.arguments)
+                    recent_user_text = " ".join(
+                        str(m.get("content") or "")
+                        for m in turn_messages[-6:]
+                        if m.get("role") == "user"
+                    )
+                    if requires_explicit_messaging_app(tc.name, recent_user_text):
+                        output = (
+                            "[BLOCKED_AMBIGUOUS_MESSAGING_APP] The user did not specify which messaging app to use. "
+                            "Do NOT assume WhatsApp and do NOT open or send through any messaging app. "
+                            "Ask ONE short question asking which app they want to use."
+                        )
+                    else:
+                        output = await self._execute_single_tool(tc.name, tc.arguments)
+                    verified = verify_tool_result(tc.name, output)
+                    if tc.name == "web_search" and verified.get("ok") and verified.get("verified"):
+                        for src in verified.get("sources") or []:
+                            if isinstance(src, dict) and src.get("url"):
+                                turn_verified_sources.append(src)
+                    if not verified.get("ok") or not verified.get("verified"):
+                        output = (
+                            f"[ACTION_NOT_VERIFIED ok={verified.get('ok')} verified={verified.get('verified')}] "
+                            f"{output}"
+                        )
                     results_payload.append(
                         {"id": tc.id, "name": tc.name, "output": output}
                     )
@@ -967,6 +1004,9 @@ class NuvosOrchestrator:
                 )
             )
             return err_msg
+
+        if turn_verified_sources or "http://" in final_text or "https://" in final_text:
+            final_text = attach_verified_source_links(final_text, turn_verified_sources)
 
         self.events.emit_activity(
             ActivityEvent(

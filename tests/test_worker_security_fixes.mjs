@@ -41,7 +41,9 @@ const ctx = vm.createContext({
 
 vm.runInContext(
   stripped +
-    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot };",
+    "\nglobalThis.__resetSecuritySchemaState = () => { securitySchemaReady = false; securitySchemaPromise = null; };" +
+    "\nglobalThis.__getSecuritySchemaState = () => ({ ready: securitySchemaReady, inFlight: Boolean(securitySchemaPromise) });" +
+    "\nglobalThis.__exports = { SESSION_TTL_MS, SESSION_COOKIE_MAX_AGE_SEC, UNIFORM_LOGIN_ERROR, resolveReturnUrl, enforceRateLimit, upsertOAuthUser, deriveSessionCsrfToken, verifyCsrfAndOrigin, createSession, isAdminUser, publicUserShape, handleSignup, handleLogin, handleVerifyEmail, handleAuthProviders, wantsBearerTokenResponse, computeLockoutDurationMs, resolveCookieSameSite, buildSessionCookieHeaders, hashPassword, handleChatList, handleChatMessages, handleChatDelete, handleChatSaveTurn, handleUpdatePreferences, handleMemoryList, inspectRequestWaf, validateOutboundUrl, safeFetch, encryptField, decryptField, createSignedResourceUrl, verifySignedResourceUrl, handleListSessions, handleRevokeSession, recordSecurityEvent, verifyAuditLogChain, withSingleflight, requireAdmin, generateTotpSecret, generateTotpCode, verifyTotpCode, hashRecoveryCode, encryptTotpSecret, ensureSecuritySchema, handleAdmin2faStatus, handleAdmin2faSetup, handleAdmin2faEnable, handleAdmin2faVerify, handleAdmin2faRegenerateCodes, handleAdmin2faDisable, reserveAiBudgetSlot, enforceGeminiSpendAndQuota, handleAdminSummary, getGeminiBudgetSnapshot, detectUserLanguageScript, looksLikeRomanUrdu, buildLanguageDirective, buildPublicPrompt, lookupLiveInfo, handlePaperAiAsk, normalizeUsername, handleUpdateProfile, handleResendVerificationAuth, handleExportAccountData, handleDeleteAccount, handleChangePassword };",
   ctx,
   { filename: "worker.js" }
 );
@@ -102,6 +104,18 @@ const {
   enforceGeminiSpendAndQuota,
   handleAdminSummary,
   getGeminiBudgetSnapshot,
+  detectUserLanguageScript,
+  looksLikeRomanUrdu,
+  buildLanguageDirective,
+  buildPublicPrompt,
+  lookupLiveInfo,
+  handlePaperAiAsk,
+  normalizeUsername,
+  handleUpdateProfile,
+  handleResendVerificationAuth,
+  handleExportAccountData,
+  handleDeleteAccount,
+  handleChangePassword,
 } = ctx.__exports;
 const workerDefault = ctx.__workerDefault;
 
@@ -1443,6 +1457,10 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(redir.status, 301, "HTTP request must redirect 301 to HTTPS");
   assert.equal(redir.headers.get("Location"), "https://olirm.pages.dev/app");
 
+  const appSlashRedir = await pagesW.fetch(new Request("https://olirm.pages.dev/app/"), { ASSETS: mockAssets }, {});
+  assert.equal(appSlashRedir.status, 301, "/app/ trailing slash must 301 redirect to /app");
+  assert.equal(appSlashRedir.headers.get("Location"), "https://olirm.pages.dev/app");
+
   for (const route of ["/", "/app", "/privacy.html"]) {
     const r = await pagesW.fetch(new Request("https://olirm.pages.dev" + route), { ASSETS: mockAssets }, {});
     assert.equal(r.status, 200);
@@ -1455,6 +1473,123 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   }
   const envBlocked = await pagesW.fetch(new Request("https://olirm.pages.dev/.env"), { ASSETS: mockAssets }, {});
   assert.equal(envBlocked.status, 403);
+
+  // Sharded resource proxy routing tests (legacy GitHub Pages + dedicated GitHub data repos + manifest)
+  vm.runInContext("globalThis.__r = { resolveResourceUpstream, RESOURCE_SHARD_REPOS };", pCtx);
+  const { resolveResourceUpstream, RESOURCE_SHARD_REPOS } = pCtx.__r;
+  assert.equal(RESOURCE_SHARD_REPOS.p2, "abdullahkhalid0053/olirm-papers-2");
+  assert.equal(RESOURCE_SHARD_REPOS.p3, "abdullahkhalid0053/olirm-papers-3");
+  assert.equal(RESOURCE_SHARD_REPOS.p4, "abdullahkhalid0053/olirm-papers-4");
+  assert.equal(RESOURCE_SHARD_REPOS.p5, "abdullahkhalid0053/olirm-papers-5");
+  assert.equal(RESOURCE_SHARD_REPOS.p6, "abdullahkhalid0053/olirm-papers-6");
+  assert.equal(RESOURCE_SHARD_REPOS.p7, "abdullahkhalid0053/olirm-papers-7");
+  assert.equal(RESOURCE_SHARD_REPOS.p8, "abdullahkhalid0053/olirm-papers-8");
+  assert.equal(RESOURCE_SHARD_REPOS.p9, "abdullahkhalid0053/olirm-papers-9");
+
+  const legRes = resolveResourceUpstream("/resources/pf-exams/sample.pdf");
+  assert.equal(legRes.type, "legacy");
+  assert.equal(legRes.url, "https://abdullahkhalid0053.github.io/Olirm/resources/pf-exams/sample.pdf");
+
+  const p2Res = resolveResourceUpstream("/resources/p2/pf-exams/PF_FINAL_LAB_EXAM.pdf");
+  assert.equal(p2Res.type, "shard");
+  assert.equal(p2Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-2/main/resources/pf-exams/PF_FINAL_LAB_EXAM.pdf");
+
+  const p5Res = resolveResourceUpstream("/resources/p5/algo-exams/sample.pdf");
+  assert.equal(p5Res.type, "shard");
+  assert.equal(p5Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-5/main/resources/algo-exams/sample.pdf");
+
+  const p6Res = resolveResourceUpstream("/resources/p6/pf-exams/sample.pdf");
+  assert.equal(p6Res.type, "shard");
+  assert.equal(p6Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-6/main/resources/pf-exams/sample.pdf");
+
+  const p7Res = resolveResourceUpstream("/resources/p7/os-exams/sample.pdf");
+  assert.equal(p7Res.type, "shard");
+  assert.equal(p7Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-7/main/resources/os-exams/sample.pdf");
+
+  const p8Res = resolveResourceUpstream("/resources/p8/algo-exams/sample.pdf");
+  assert.equal(p8Res.type, "shard");
+  assert.equal(p8Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-8/main/resources/algo-exams/sample.pdf");
+
+  const p9Res = resolveResourceUpstream("/resources/p9/algo-exams/sample.pdf");
+  assert.equal(p9Res.type, "shard");
+  assert.equal(p9Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-9/main/resources/algo-exams/sample.pdf");
+
+  const p10Res = resolveResourceUpstream("/resources/p10/algo-exams/sample.pdf");
+  assert.equal(p10Res.type, "shard");
+  assert.equal(p10Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-10/main/resources/algo-exams/sample.pdf");
+
+  const p11Res = resolveResourceUpstream("/resources/p11/os-exams/sample.pdf");
+  assert.equal(p11Res.type, "shard");
+  assert.equal(p11Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-11/main/resources/os-exams/sample.pdf");
+
+  const p12Res = resolveResourceUpstream("/resources/p12/web-dev-exams/sample.pdf");
+  assert.equal(p12Res.type, "shard");
+  assert.equal(p12Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-12/main/resources/web-dev-exams/sample.pdf");
+
+  const manRes = resolveResourceUpstream("/resources/manifest.json");
+  assert.equal(manRes.type, "manifest");
+  assert.equal(manRes.url, "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
+
+  assert.equal(resolveResourceUpstream("/resources/p99/pf-exams/missing.pdf"), null, "Unknown shard must resolve to null (404)");
+  const p99Http = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p99/test.pdf"), { ASSETS: mockAssets }, {});
+  assert.equal(p99Http.status, 404, "Unknown resource shard must return 404");
+
+  const travWaf = pCtx.__p.checkEdgeWaf(new Request("https://olirm.pages.dev/"), { pathname: "/resources/p2/%2e%2e/secret.pdf", search: "" });
+  assert.equal(travWaf.blocked, true, "Path traversal on resource shard must be blocked by Edge WAF");
+  assert.equal(travWaf.status, 403);
+  assert.equal(resolveResourceUpstream("/resources/p2/../secret.pdf"), null, "Direct resolver call must reject '..' traversal");
+
+  // Shard PDF response must set inline PDF headers & cache-control
+  const origPFetch = pCtx.fetch;
+  try {
+    pCtx.fetch = async (u) => {
+      assert.equal(String(u), "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-2/main/resources/pf-exams/test.pdf");
+      return new Response("%PDF-1.4 mock", { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+    };
+    const shardResp = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/p2/pf-exams/test.pdf"), { ASSETS: mockAssets }, {});
+    assert.equal(shardResp.status, 200);
+    assert.equal(shardResp.headers.get("Content-Type"), "application/pdf");
+    assert.equal(shardResp.headers.get("Content-Disposition"), "inline");
+    assert.equal(shardResp.headers.get("Cache-Control"), "public, max-age=86400");
+    assert.equal(shardResp.headers.get("X-Content-Type-Options"), "nosniff");
+
+    // /resources/manifest.json must ignore 200 text/html SPA fallback from ASSETS and fall back to raw GitHub JSON
+    const htmlAssets = { fetch: async () => new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }) };
+    pCtx.fetch = async (u) => {
+      assert.equal(String(u), "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
+      return new Response('{"folders":[],"campuses":[]}', { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    };
+    const manFallbackResp = await pagesW.fetch(new Request("https://olirm.pages.dev/resources/manifest.json"), { ASSETS: htmlAssets }, {});
+    assert.equal(manFallbackResp.status, 200);
+    assert.equal(manFallbackResp.headers.get("Content-Type"), "application/json; charset=utf-8");
+    const manFallbackBody = await manFallbackResp.json();
+    assert.ok(Array.isArray(manFallbackBody.folders), "Fallback manifest must return valid JSON");
+  } finally {
+    pCtx.fetch = origPFetch;
+  }
+
+  // Manifest integrity check
+  const manifestObj = JSON.parse(fs.readFileSync(path.resolve("docs/resources/manifest.json"), "utf8"));
+  assert.ok(Array.isArray(manifestObj.folders) && manifestObj.folders.length >= 102, "manifest.json must have folders");
+  assert.ok(Array.isArray(manifestObj.campuses) && manifestObj.campuses.length === 6, "manifest.json must list 6 campuses");
+  const validCampusIds = new Set(manifestObj.campuses.map((c) => c.id));
+  const seenManifestPaths = new Set();
+  const manifestPathRe = /^resources\/[A-Za-z0-9._()\-\/ %+]+\.pdf$/i;
+  for (const folder of manifestObj.folders) {
+    assert.ok(Array.isArray(folder.files), `Folder ${folder.id} must have files array`);
+    for (const item of folder.files) {
+      const cleaned = String(item.path || "").replace(/^\.\//, "");
+      if (/^resources\/p(?:[2-9]|[1-9][0-9]+)\//.test(cleaned)) {
+        assert.ok(manifestPathRe.test(cleaned), `New shard manifest path violates SIGNED_URL_PATH_RE: ${cleaned}`);
+      }
+      assert.ok(!seenManifestPaths.has(cleaned), `Duplicate manifest path: ${cleaned}`);
+      seenManifestPaths.add(cleaned);
+      assert.ok(Array.isArray(item.campuses) && item.campuses.length >= 1, `Missing campuses on ${cleaned}`);
+      for (const cid of item.campuses) {
+        assert.ok(validCampusIds.has(cid), `Invalid campus ${cid} on ${cleaned}`);
+      }
+    }
+  }
 }
 
 // ===== Static Frontend Checks: Zero innerHTML & Zero Token/Secret Persistence in localStorage =====
@@ -1659,7 +1794,17 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=50'), "voice-app.html must load ./app.js?v=50");
+  assert.ok(htmlSrc.includes('./app.js?v=64'), "voice-app.html must load ./app.js?v=64");
+  assert.ok(!htmlSrc.includes('id="resOpenBadge"'), "voice-app.html must not include removed #resOpenBadge");
+  assert.ok(htmlSrc.includes('id="resCampusHead"'), "voice-app.html must include #resCampusHead");
+  const bookChipPos = htmlSrc.indexOf('data-res-type="book"');
+  const otherChipPos = htmlSrc.indexOf('data-res-type="other"');
+  assert.ok(bookChipPos > 0 && otherChipPos > bookChipPos, "voice-app.html must place Books chip before Other chip");
+  assert.ok(htmlSrc.includes('id="auroraTrailCanvas"'), "voice-app.html must include #auroraTrailCanvas");
+  assert.ok(!htmlSrc.includes('resYearFilter'), "voice-app.html must not include removed resYearFilter dropdown");
+  assert.ok(!htmlSrc.includes('All Years'), "voice-app.html must not include removed All Years option");
+  assert.ok(htmlSrc.includes('data-res-type="other"'), "voice-app.html must include Other section filter chip");
+  assert.ok(htmlSrc.includes("#panelAccount:not(.hidden)"), "voice-app.html must make #panelAccount scrollable");
   assert.ok(htmlSrc.includes('id="admin2faRegenBtn"'), "voice-app.html must include #admin2faRegenBtn");
   assert.ok(htmlSrc.includes('html[data-boot-view="app"]'), "voice-app.html must include pre-paint boot-view CSS");
   assert.ok(!/<script(?![^>]*src=)(?![^>]*type="application\/(?:json|ld\+json)")/i.test(htmlSrc), "voice-app.html must have zero inline executable scripts (CSP)");
@@ -1692,7 +1837,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const runAuthCallLine = appLines.findIndex((l) => /^    runAuthGate\(\);\s*$/.test(l));
   const deepLinkCallLine = appLines.findIndex((l) => /^    applyDeepLinkFromHash\(\);\s*$/.test(l));
   assert.ok(runAuthCallLine > 0 && deepLinkCallLine > runAuthCallLine, "runAuthGate() must execute before applyDeepLinkFromHash()");
-  for (const sym of ["var admin2faSection", "const chatBulkToggleBtn", "const resYearFilter", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
+  for (const sym of ["var admin2faSection", "const chatBulkToggleBtn", "const resFilterBar", "const bmBulkToggleBtn", "function syncDeepLinkHash()"]) {
     const symLine = appLines.findIndex((l) => l.includes(sym));
     assert.ok(symLine > 0 && symLine < runAuthCallLine, `${sym} must be initialized before runAuthGate() runs (TDZ guard)`);
   }
@@ -1710,11 +1855,918 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(!runAuthBody.includes("loadOAuthProviders"), "runAuthGate must not eagerly call loadOAuthProviders when already signed in");
 
   assert.ok(appSrc.includes('/api/admin/2fa/recovery-codes/regenerate'), "app.js must wire recovery code regeneration endpoint");
+  assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
+  assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v54'), "sw.js must bump CACHE_NAME to olirm-shell-v54");
+  assert.ok(swSrc.includes('olirm-shell-v68'), "sw.js must bump CACHE_NAME to olirm-shell-v68");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=50'), "sw.js must precache ./app.js?v=50");
+  assert.ok(swSrc.includes('./app.js?v=64'), "sw.js must precache ./app.js?v=64");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
+  assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
+  assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
+  assert.ok(appSrc.includes('retryBtn.textContent = "Retry";'), "app.js must render Retry button via safe DOM APIs");
+
+  // Aurora subtle theme-colored cursor/touch trail structural checks
+  assert.ok(appSrc.includes("initAuroraCursorTrail"), "app.js must define initAuroraCursorTrail()");
+  assert.ok(appSrc.includes("AURORA_TRAIL_PALETTES"), "app.js must define AURORA_TRAIL_PALETTES");
+  assert.ok(appSrc.includes("glowCanvas"), "aurora trail must use offscreen glowCanvas buffer");
+  const auroraFnIdx = appSrc.indexOf("function initAuroraCursorTrail()");
+  const auroraEndIdx = appSrc.indexOf("setupVoiceCallerHoldButtons", auroraFnIdx);
+  const auroraFnSrc = appSrc.slice(auroraFnIdx, auroraEndIdx);
+  assert.ok(auroraFnSrc.includes('"source-over"'), "aurora trail must use source-over blend for soft theme color");
+  assert.ok(!auroraFnSrc.includes('"lighter"'), "aurora trail must not use additive lighter lightning blend");
+  for (const th of ["light", "sunset", "mint", "aurora", "pink", "ocean"]) {
+    assert.ok(new RegExp(`\\b${th}:\\s*\\{\\s*core:`).test(appSrc), `AURORA_TRAIL_PALETTES missing theme: ${th}`);
+  }
+
+  // Past papers mutually exclusive sections & filtered campus/course counts
+  assert.ok(!appSrc.includes("resYearFilter"), "app.js must not reference removed resYearFilter");
+  assert.ok(!appSrc.includes("All Years"), "app.js must not include removed All Years option");
+  assert.ok(appSrc.includes("function classifyPaperCategory("), "app.js must define classifyPaperCategory()");
+  const countCampusIdx = appSrc.indexOf("function countCampusPapers(");
+  const countCampusBody = appSrc.slice(countCampusIdx, countCampusIdx + 400);
+  assert.ok(countCampusBody.includes("matchesResourceFilters("), "countCampusPapers must filter counts by active section");
+  const manifestData = JSON.parse(fs.readFileSync(path.resolve("docs/resources/manifest.json"), "utf8"));
+  const validCats = new Set(["mid", "final", "quiz", "lab", "solution", "book", "other"]);
+  const catCounts = { mid: 0, final: 0, quiz: 0, lab: 0, solution: 0, book: 0, other: 0 };
+  let totalManifestFiles = 0;
+  for (const folder of manifestData.folders || []) {
+    for (const item of folder.files || []) {
+      totalManifestFiles += 1;
+      assert.ok(validCats.has(item.category), `manifest file missing valid exclusive category: ${item.title || item.file} (${item.category})`);
+      catCounts[item.category] += 1;
+    }
+  }
+  const sumCatCounts = Object.values(catCounts).reduce((a, b) => a + b, 0);
+  assert.equal(sumCatCounts, totalManifestFiles, "manifest category counts must partition all entries exactly");
+  assert.ok(totalManifestFiles > 0, "manifest.json must contain past paper entries");
+  assert.ok(catCounts.book >= 35, `manifest.json must contain open-access book entries (>=35), got ${catCounts.book}`);
+  const pfFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-exams");
+  const pfLabFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-lab-exams");
+  assert.ok(pfFolder && pfFolder.name === "Programming Fundamentals", "pf-exams must be named Programming Fundamentals");
+  assert.ok(!(pfFolder.files || []).some((it) => it.category === "lab"), "pf-exams must not contain lab-category papers");
+  assert.ok(pfLabFolder && pfLabFolder.name === "Programming Fundamentals Lab" && (pfLabFolder.files || []).length > 0, "pf-lab-exams must exist as Programming Fundamentals Lab");
+  const seenFolderNames = new Set();
+  for (const fl of manifestData.folders || []) {
+    assert.ok(!/\b(?:past\s+papers?|exams?)\b/i.test(String(fl.name || "")), `folder name must not contain Past Papers/Exams: ${fl.name}`);
+    assert.ok(!seenFolderNames.has(fl.name), `duplicate folder name: ${fl.name}`);
+    seenFolderNames.add(fl.name);
+  }
+  assert.ok(appSrc.includes("function updateResourceLocationUi()"), "app.js must define updateResourceLocationUi()");
+  const locFnIdx = appSrc.indexOf("function updateResourceLocationUi()");
+  const locFnBody = appSrc.slice(locFnIdx, locFnIdx + 1200);
+  assert.ok(locFnBody.includes("resCampusTitle.textContent = campus.name;"), "updateResourceLocationUi must show only the campus name in #resCampusTitle");
+  assert.ok(locFnBody.includes("resFolderTitle.textContent"), "updateResourceLocationUi must dynamically update resFolderTitle.textContent");
 }
 
-console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh).");
+// ===== Cold-Start Batched Schema Init, Single-Flight Concurrency, Retry & Real SQLite Migration Tests =====
+{
+  const sqliteMod = await import("node:sqlite").catch(() => null);
+  const resetSchemaState = ctx.__resetSecuritySchemaState;
+  const getSchemaState = ctx.__getSecuritySchemaState;
+
+  if (sqliteMod && sqliteMod.DatabaseSync) {
+    const { DatabaseSync } = sqliteMod;
+    function makeSqliteD1Adapter(sqliteDb, opts = {}) {
+      const delayMs = opts.delayMs || 0;
+      const stats = { batchCalls: 0, prepareCalls: 0, alterStatements: 0, schemaBatchCalls: 0 };
+      const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+      const execOne = (sql, params) => {
+        const trimmed = sql.trim();
+        if (/^ALTER TABLE/i.test(trimmed)) stats.alterStatements++;
+        if (/^SELECT|^PRAGMA/i.test(trimmed)) {
+          const stmt = sqliteDb.prepare(sql);
+          const rows = params.length ? stmt.all(...params) : stmt.all();
+          return { success: true, results: rows };
+        }
+        const stmt = sqliteDb.prepare(sql);
+        const info = params.length ? stmt.run(...params) : stmt.run();
+        return { success: true, results: [], meta: { changes: Number(info?.changes || 0) } };
+      };
+      const makeStmt = (sql, params = []) => ({
+        sql,
+        params,
+        bind(...args) {
+          return makeStmt(sql, args);
+        },
+        async run() {
+          stats.prepareCalls++;
+          if (opts.onQuery) opts.onQuery(sql, stats);
+          await sleep(delayMs);
+          return execOne(sql, params);
+        },
+        async all() {
+          stats.prepareCalls++;
+          if (opts.onQuery) opts.onQuery(sql, stats);
+          await sleep(delayMs);
+          return execOne(sql, params);
+        },
+        async first() {
+          const res = await this.all();
+          return res.results && res.results.length ? res.results[0] : null;
+        },
+      });
+      return {
+        stats,
+        prepare(sql) {
+          return makeStmt(sql);
+        },
+        async batch(stmts) {
+          stats.batchCalls++;
+          const isSchemaBatch = stmts.some((s) =>
+            /CREATE TABLE IF NOT EXISTS security_events|PRAGMA table_info\(|^ALTER TABLE /i.test(String(s?.sql || "").trim())
+          );
+          if (isSchemaBatch) stats.schemaBatchCalls++;
+          if (opts.onBatch) opts.onBatch(stmts, stats);
+          await sleep(delayMs);
+          return stmts.map((s) => execOne(s.sql, s.params || []));
+        },
+      };
+    }
+
+    const getTableNames = (db) =>
+      new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+    const getIndexNames = (db) =>
+      new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name));
+    const getColumnNames = (db, table) =>
+      new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+
+    // Test 1: Empty non-production SQLite DB
+    {
+      const emptyDb = new DatabaseSync(":memory:");
+      const adapter = makeSqliteD1Adapter(emptyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, true, "empty DB schema init must mark ready=true");
+      const tables = getTableNames(emptyDb);
+      for (const t of [
+        "security_events",
+        "password_reset_tokens",
+        "chat_conversations",
+        "chat_messages",
+        "user_preferences",
+        "security_events_archive",
+        "admin_stats_mv",
+        "email_verification_tokens",
+        "admin_totp",
+        "ai_usage_budget",
+      ]) {
+        assert.ok(tables.has(t), `empty DB must create table ${t}`);
+      }
+      assert.ok(getIndexNames(emptyDb).has("idx_email_verif_user_id"), "empty DB must create idx_email_verif_user_id");
+      assert.equal(adapter.stats.alterStatements, 3, "empty DB without base users/sessions must only add the 3 security_events audit columns");
+      for (const c of ["seq", "prev_hash", "entry_hash"]) {
+        assert.ok(getColumnNames(emptyDb, "security_events").has(c), `security_events must gain column ${c}`);
+      }
+
+      emptyDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+      `);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      const userCols = getColumnNames(emptyDb, "users");
+      const sessCols = getColumnNames(emptyDb, "sessions");
+      for (const c of ["role", "email_verified", "email_verification_required"]) {
+        assert.ok(userCols.has(c), `users must gain column ${c}`);
+      }
+      for (const c of ["user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"]) {
+        assert.ok(sessCols.has(c), `sessions must gain column ${c}`);
+      }
+      emptyDb.close();
+    }
+
+    // Test 2: Existing legacy SQLite DB (missing newer columns, existing data intact, next cold start does 0 alters & 2 batches)
+    {
+      const legacyDb = new DatabaseSync(":memory:");
+      legacyDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL, email TEXT, full_name TEXT, provider TEXT DEFAULT 'google', created_at INTEGER NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE security_events (id TEXT PRIMARY KEY, user_id TEXT, login_id TEXT, event_type TEXT NOT NULL, severity TEXT NOT NULL, ip_hash TEXT, country TEXT, user_agent TEXT, details TEXT, created_at INTEGER NOT NULL);
+        CREATE TABLE admin_totp (user_id TEXT PRIMARY KEY, secret_enc TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, recovery_codes_json TEXT, last_step INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE ai_usage_budget (period_key TEXT PRIMARY KEY, request_count INTEGER NOT NULL DEFAULT 0, estimated_cost_microusd INTEGER NOT NULL DEFAULT 0, warn_sent INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+        INSERT INTO users (id, login_id, email, full_name, provider, created_at) VALUES ('u-legacy', 'admin@example.com', 'admin@example.com', 'Admin', 'google', 1700000000000);
+        INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) VALUES ('u-legacy', 'enc:v1:sample', 1, '["hash1"]', 0, 1700000000000, 1700000000000);
+      `);
+      const adapter1 = makeSqliteD1Adapter(legacyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter1 });
+      assert.equal(getSchemaState().ready, true);
+      assert.ok(getColumnNames(legacyDb, "users").has("email_verified"));
+      assert.ok(getColumnNames(legacyDb, "sessions").has("mfa_verified_at"));
+      assert.ok(getColumnNames(legacyDb, "security_events").has("entry_hash"));
+      assert.ok(getColumnNames(legacyDb, "admin_totp").has("pending_secret_enc"));
+      assert.ok(getColumnNames(legacyDb, "ai_usage_budget").has("last_accepted_nonce"));
+      const keptUser = legacyDb.prepare("SELECT id, email FROM users WHERE id = 'u-legacy'").get();
+      assert.equal(keptUser.email, "admin@example.com", "legacy user row must remain intact");
+      const keptTotp = legacyDb.prepare("SELECT enabled, secret_enc FROM admin_totp WHERE user_id = 'u-legacy'").get();
+      assert.equal(keptTotp.enabled, 1, "legacy admin_totp row must remain intact");
+
+      const adapter2 = makeSqliteD1Adapter(legacyDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter2 });
+      assert.equal(adapter2.stats.schemaBatchCalls, 2, "up-to-date cold start must use exactly 2 schema batch calls");
+      assert.equal(adapter2.stats.alterStatements, 0, "up-to-date cold start must run 0 ALTER TABLE statements");
+      legacyDb.close();
+    }
+
+    // Test 3: Failed schema setup leaves ready=false, clears in-flight promise, and retries cleanly on next call
+    {
+      const retryDb = new DatabaseSync(":memory:");
+      let failFirst = true;
+      const adapter = makeSqliteD1Adapter(retryDb, {
+        onBatch() {
+          if (failFirst) {
+            failFirst = false;
+            throw new Error("transient D1 overload");
+          }
+        },
+      });
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, false, "failed schema init must NOT mark ready=true");
+      assert.equal(getSchemaState().inFlight, false, "failed schema init must clear in-flight promise");
+
+      await ensureSecuritySchema({ DB: adapter });
+      assert.equal(getSchemaState().ready, true, "next call after failed schema init must retry and succeed");
+      assert.ok(getTableNames(retryDb).has("admin_totp"), "retry must actually create tables");
+      retryDb.close();
+    }
+
+    // Test 4: Concurrent cold-start authenticated /api/auth/sessions + /api/admin/2fa/status with 300ms/round-trip D1
+    {
+      const coldDb = new DatabaseSync(":memory:");
+      const now = Date.now();
+      const rawToken = "cold-start-test-session-token-1234567890";
+      const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawToken));
+      const tokenHash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      coldDb.exec(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, login_id TEXT UNIQUE NOT NULL, email TEXT, full_name TEXT, provider TEXT DEFAULT 'google', role TEXT DEFAULT 'admin', email_verified INTEGER DEFAULT 1, email_verification_required INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
+        CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, user_agent TEXT DEFAULT '', country TEXT DEFAULT '', ip_hash TEXT DEFAULT '', device_label TEXT DEFAULT '', last_seen_at INTEGER, mfa_verified_at INTEGER);
+      `);
+      const tmpAdapter = makeSqliteD1Adapter(coldDb);
+      resetSchemaState();
+      await ensureSecuritySchema({ DB: tmpAdapter });
+      coldDb.prepare("INSERT INTO users (id, login_id, email, full_name, provider, role, email_verified, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("u-admin", "admin-test@example.com", "admin-test@example.com", "Admin Test", "google", "admin", 1, now - 10000);
+      coldDb.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, created_at, device_label, last_seen_at, mfa_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(tokenHash, "u-admin", now + 3600000, now - 10000, "Chrome Desktop", now - 1000, now - 5000);
+      coldDb.prepare("INSERT INTO admin_totp (user_id, secret_enc, enabled, recovery_codes_json, last_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("u-admin", "enc:v1:sample", 1, '["h1","h2"]', 0, now - 10000, now - 10000);
+
+      const slowAdapter = makeSqliteD1Adapter(coldDb, { delayMs: 300 });
+      const env = {
+        DB: slowAdapter,
+        ADMIN_EMAILS: "admin-test@example.com",
+        REQUIRE_ADMIN_2FA: "1",
+        DATA_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
+        CSRF_SECRET: "test-csrf-secret-value-1234567890",
+      };
+      resetSchemaState();
+      const start = Date.now();
+      const [sessResp, twoFaResp] = await Promise.all([
+        handleListSessions(
+          new Request("https://olirm.pages.dev/api/auth/sessions", {
+            headers: { Cookie: `olirm_session=${rawToken}` },
+          }),
+          env
+        ),
+        handleAdmin2faStatus(
+          new Request("https://olirm.pages.dev/api/admin/2fa/status", {
+            headers: { Cookie: `olirm_session=${rawToken}` },
+          }),
+          env
+        ),
+      ]);
+      const elapsedMs = Date.now() - start;
+      assert.equal(sessResp.status, 200, `cold-start /api/auth/sessions must return 200, got ${sessResp.status}`);
+      assert.equal(twoFaResp.status, 200, `cold-start /api/admin/2fa/status must return 200, got ${twoFaResp.status}`);
+      const sessJson = await sessResp.json();
+      const twoFaJson = await twoFaResp.json();
+      assert.equal(sessJson.ok, true);
+      assert.equal(twoFaJson.ok, true);
+      assert.equal(twoFaJson.enabled, true);
+      assert.equal(slowAdapter.stats.schemaBatchCalls, 2, "concurrent cold-start requests must share single-flight init (2 schema batch calls total)");
+      assert.ok(elapsedMs < 2500, `concurrent cold-start requests with 300ms/RTT must finish <2500ms, took ${elapsedMs}ms`);
+      coldDb.close();
+    }
+  } else {
+    // Node 20 fallback (node:sqlite requires Node 22.5+): verify batching, single-flight concurrency, and retry with mock D1
+    let schemaBatchCalls = 0;
+    let alterCalls = 0;
+    let failFirst = true;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const mockSchemaCols = {
+      users: ["id", "login_id", "username", "role", "email_verified", "email_verification_required"],
+      sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
+      security_events: ["id", "seq", "prev_hash", "entry_hash"],
+      admin_totp: ["user_id", "pending_secret_enc"],
+      ai_usage_budget: ["period_key", "last_accepted_nonce"],
+    };
+    const makeMockDb = (delayMs = 0) => ({
+      prepare(sql) {
+        return {
+          sql,
+          bind() { return this; },
+          async run() { return { success: true, results: [] }; },
+          async all() { return { success: true, results: [] }; },
+          async first() { return null; },
+        };
+      },
+      async batch(stmts) {
+        schemaBatchCalls++;
+        if (failFirst) { failFirst = false; throw new Error("transient D1 overload"); }
+        await sleep(delayMs);
+        return stmts.map((s) => {
+          const pm = String(s.sql || "").match(/^PRAGMA table_info\((\w+)\)/i);
+          if (pm) return { success: true, results: (mockSchemaCols[pm[1]] || []).map((name) => ({ name })) };
+          if (/^ALTER TABLE/i.test(String(s.sql || ""))) alterCalls++;
+          return { success: true, results: [] };
+        });
+      },
+    });
+    resetSchemaState();
+    await ensureSecuritySchema({ DB: makeMockDb(0) });
+    assert.equal(getSchemaState().ready, false, "failed schema init must NOT mark ready=true (mock)");
+    assert.equal(getSchemaState().inFlight, false, "failed schema init must clear in-flight promise (mock)");
+
+    schemaBatchCalls = 0;
+    const slowMock = makeMockDb(300);
+    const t0 = Date.now();
+    await Promise.all([ensureSecuritySchema({ DB: slowMock }), ensureSecuritySchema({ DB: slowMock })]);
+    const elapsed = Date.now() - t0;
+    assert.equal(getSchemaState().ready, true, "retry must mark ready=true (mock)");
+    assert.equal(schemaBatchCalls, 2, "concurrent cold start must share 2 batch calls (mock)");
+    assert.equal(alterCalls, 0, "up-to-date schema must execute 0 alters (mock)");
+    assert.ok(elapsed < 1500, `concurrent 300ms/RTT mock init must finish <1500ms, took ${elapsed}ms`);
+  }
+}
+
+// ===== Language Detection & Strict English vs Roman Urdu Prompt Tests (Offline, Mocked fetch) =====
+{
+  assert.equal(detectUserLanguageScript("Explain binary search time complexity briefly."), "en");
+  assert.equal(detectUserLanguageScript("pls explane binnary serch time complexty"), "en");
+  assert.equal(detectUserLanguageScript("me no understand recursion function call self how stop"), "en");
+  assert.equal(detectUserLanguageScript("What is the par value of a bond?"), "en");
+  assert.equal(detectUserLanguageScript("binary search ki time complexity samjhao bhai"), "roman_ur");
+  assert.equal(detectUserLanguageScript("yaar mujhe binary search batao"), "roman_ur");
+  assert.equal(detectUserLanguageScript("ye function ka output aur error kya hai"), "roman_ur");
+  assert.equal(detectUserLanguageScript("بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟"), "ur");
+
+  const enDir = buildLanguageDirective("Explain binary search time complexity briefly.");
+  assert.ok(enDir.includes("STRICTLY in clear, natural English"), "English directive must strictly demand English");
+  assert.ok(!enDir.includes("Keep Roman Urdu natural and clear"), "English directive must not prime Roman Urdu");
+
+  const ruDir = buildLanguageDirective("binary search ki time complexity samjhao bhai");
+  assert.ok(ruDir.includes("STRICTLY in clear, natural Roman Urdu"), "Roman Urdu directive must demand Roman Urdu");
+  assert.ok(ruDir.includes("Latin letters only"), "Roman Urdu directive must forbid Urdu script");
+
+  const urDir = buildLanguageDirective("بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟");
+  assert.ok(urDir.includes("Pakistani Urdu script"), "Urdu script directive must demand Urdu script");
+
+  // Voice prompt rule 01 explicitly locks to CURRENT message language
+  const pubPrompt = buildPublicPrompt({}, null, [], "assistant", { isGuest: true });
+  assert.ok(pubPrompt.includes("Never reply in Roman Urdu or Urdu when the student's current message is in English"));
+
+  // Mock fetch to capture outgoing Gemini systemInstruction without any real network/quota usage
+  const origFetch = ctx.fetch;
+  const capturedSystemPrompts = [];
+  ctx.fetch = async (url, init) => {
+    const u = String(url || "");
+    if (u.includes("generativelanguage.googleapis.com")) {
+      const payload = JSON.parse(String((init && init.body) || "{}"));
+      const sysText = payload?.systemInstruction?.parts?.[0]?.text || "";
+      capturedSystemPrompts.push({ url: u, systemPrompt: sysText, userPrompt: payload?.contents?.[0]?.parts?.[0]?.text || "" });
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Binary search runs in O(log n) time because it halves the sorted search range each step." }] } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.includes("en.wikipedia.org/w/api.php") && u.includes("list=search")) {
+      return new Response(JSON.stringify({ query: { search: [{ title: "Binary search" }] } }), { status: 200 });
+    }
+    if (u.includes("en.wikipedia.org/w/api.php") && u.includes("prop=extracts")) {
+      return new Response(
+        JSON.stringify({ query: { pages: { 1: { extract: "Binary search has O(log n) worst-case time complexity." } } } }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("api.duckduckgo.com")) {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    throw new Error("Unexpected mocked fetch URL: " + u);
+  };
+  try {
+    const budgetMap = new Map();
+    const mockBudgetDb = {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              async first() {
+                if (/INSERT INTO ai_usage_budget/i.test(sql)) {
+                  const key = args[0];
+                  const nonce = args[4];
+                  const prev = budgetMap.get(key) || { request_count: 0, estimated_cost_microusd: 0, warn_sent: 0 };
+                  const next = {
+                    request_count: prev.request_count + 1,
+                    estimated_cost_microusd: prev.estimated_cost_microusd + Number(args[1] || 0),
+                    warn_sent: prev.warn_sent,
+                    last_accepted_nonce: nonce,
+                  };
+                  budgetMap.set(key, next);
+                  return next;
+                }
+                if (/INSERT INTO rate_limits/i.test(sql)) {
+                  return { hit_count: 1, reset_at: Date.now() + 60000 };
+                }
+                return null;
+              },
+              async all() { return { success: true, results: [] }; },
+              async run() { return { success: true, results: [], meta: { changes: 1 } }; },
+            };
+          },
+          async first() { return null; },
+          async all() { return { success: true, results: [] }; },
+          async run() { return { success: true, results: [], meta: { changes: 1 } }; },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map(() => ({ success: true, results: [] }));
+      },
+    };
+    const fakeEnv = {
+      GEMINI_API_KEY: "fake-offline-test-key",
+      DB: mockBudgetDb,
+      GEMINI_DAILY_GLOBAL_LIMIT: "1000",
+      GEMINI_DAILY_PER_IP_LIMIT: "1000",
+      GEMINI_DAILY_SPEND_CAP_USD: "100",
+      GEMINI_MONTHLY_SPEND_CAP_USD: "1000",
+    };
+
+    // 1. handlePaperAiAsk with English question + prior Roman Urdu history -> strict English directive & no irrelevant FAST overview
+    capturedSystemPrompts.length = 0;
+    const enPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.10",
+      },
+      body: JSON.stringify({
+        question: "Explain binary search time complexity briefly.",
+        history: [
+          { role: "user", content: "bhai mujhe array samjha do" },
+          { role: "assistant", content: "Array ek contiguous memory structure hai." },
+        ],
+      }),
+    });
+    const enPaperRes = await handlePaperAiAsk(enPaperReq, fakeEnv);
+    assert.equal(enPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts.length >= 1, "handlePaperAiAsk must invoke mocked Gemini");
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural English"), "Paper AI English request must send strict English directive even after Roman Urdu history");
+    assert.ok(!capturedSystemPrompts[0].systemPrompt.includes("Keep Roman Urdu natural and clear"), "Paper AI must remove static Roman Urdu priming");
+    assert.ok(!capturedSystemPrompts[0].userPrompt.includes("VERIFIED PAST PAPER / COURSE CONTEXT"), "Generic unscoped CS question must not inject irrelevant FAST overview JSON");
+
+    // 2. handlePaperAiAsk with Roman Urdu question -> strict Roman Urdu directive
+    capturedSystemPrompts.length = 0;
+    const ruPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.11",
+      },
+      body: JSON.stringify({ question: "binary search ki time complexity samjhao bhai" }),
+    });
+    const ruPaperRes = await handlePaperAiAsk(ruPaperReq, fakeEnv);
+    assert.equal(ruPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural Roman Urdu"), "Paper AI Roman Urdu request must send strict Roman Urdu directive");
+
+    // 3. handlePaperAiAsk with Urdu script question -> strict Urdu script directive
+    capturedSystemPrompts.length = 0;
+    const urPaperReq = new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.12",
+      },
+      body: JSON.stringify({ question: "بائنری سرچ کی ٹائم کمپلیکسٹی کیا ہے؟" }),
+    });
+    const urPaperRes = await handlePaperAiAsk(urPaperReq, fakeEnv);
+    assert.equal(urPaperRes.status, 200);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("Pakistani Urdu script"), "Paper AI Urdu script request must send strict Urdu script directive");
+
+    // 4. lookupLiveInfo with English vs Roman Urdu query
+    capturedSystemPrompts.length = 0;
+    const liveEn = await lookupLiveInfo("Explain binary search time complexity briefly.", fakeEnv, {});
+    assert.equal(liveEn.ok, true);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural English"), "lookupLiveInfo English query must send strict English directive");
+
+    capturedSystemPrompts.length = 0;
+    const liveRu = await lookupLiveInfo("binary search ki time complexity samjhao bhai", fakeEnv, {});
+    assert.equal(liveRu.ok, true);
+    assert.ok(capturedSystemPrompts[0].systemPrompt.includes("STRICTLY in clear, natural Roman Urdu"), "lookupLiveInfo Roman Urdu query must send strict Roman Urdu directive");
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+// ===== Explicit Language Overrides, Code-Block Stripping & Quota-Counted Single Rewrite Guard =====
+{
+  assert.equal(detectUserLanguageScript("Explain polymorphism in Roman Urdu"), "roman_ur");
+  assert.equal(detectUserLanguageScript("Explain 'karo' vs 'karna' in English"), "en");
+
+  const observedBuggyReply =
+    "Binary search ki time complexity **O(log n)** hoti hai. Isay samajhne ka aasaan tareeqa yeh hai ke har step par array half ho jata hai.";
+  assert.equal(looksLikeRomanUrdu(observedBuggyReply), true, "Observed Roman Urdu reply must be flagged");
+
+  const cleanEnglishWithCode = [
+    "Binary search runs in **O(log n)** time because it halves the search range at each step.",
+    "```cpp",
+    "// Roman Urdu comment inside code must NOT trigger false positive: kya hai hota",
+    "int binarySearch(int a[], int n, int target) { return -1; }",
+    "```",
+  ].join("\n");
+  assert.equal(looksLikeRomanUrdu(cleanEnglishWithCode), false, "English prose with code block must NOT be flagged");
+
+  const englishRewrite =
+    "Binary search has **O(log n)** time complexity because each comparison cuts the remaining search interval in half.";
+  const origFetch = ctx.fetch;
+  const mockSchemaCols = {
+    users: ["id", "login_id", "role", "email_verified", "email_verification_required"],
+    sessions: ["token_hash", "user_id", "user_agent", "country", "ip_hash", "device_label", "last_seen_at", "mfa_verified_at"],
+    security_events: ["id", "seq", "prev_hash", "entry_hash"],
+    admin_totp: ["user_id", "pending_secret_enc"],
+    ai_usage_budget: ["period_key", "last_accepted_nonce"],
+  };
+  function makePaperAiMockDb({ rejectSecondBudget = false, rejectSecondGuestDaily = false } = {}) {
+    const rateLimitKeys = [];
+    const budgetKeys = [];
+    let guestDailyHits = 0;
+    let budgetDayCalls = 0;
+    const db = {
+      prepare(sql) {
+        let bound = [];
+        return {
+          sql,
+          bind(...args) {
+            bound = args;
+            return this;
+          },
+          async run() { return { success: true, results: [] }; },
+          async all() { return { success: true, results: [] }; },
+          async first() {
+            if (/INSERT INTO rate_limits/i.test(sql)) {
+              const bucketKey = String(bound[0] || "");
+              rateLimitKeys.push(bucketKey);
+              if (bucketKey.startsWith("rl:gemini:guest:paperask:d:")) {
+                guestDailyHits += 1;
+                if (rejectSecondGuestDaily && guestDailyHits >= 2) {
+                  const limit = Number(bound[2] || 1);
+                  return { hit_count: limit + 1, window_start: Date.now(), blocked_until: Date.now() + 3600 * 1000 };
+                }
+              }
+              return { hit_count: 1, window_start: Date.now(), blocked_until: null };
+            }
+            if (/INSERT INTO ai_usage_budget/i.test(sql)) {
+              const periodKey = String(bound[0] || "");
+              budgetKeys.push(periodKey);
+              if (periodKey.startsWith("day:")) {
+                budgetDayCalls += 1;
+                if (rejectSecondBudget && budgetDayCalls >= 2) {
+                  return {
+                    request_count: Number(bound[2] || 1),
+                    estimated_cost_microusd: Number(bound[3] || 3000),
+                    last_accepted_nonce: "cap-exhausted-nonce",
+                    warn_sent: 1,
+                  };
+                }
+              }
+              return {
+                request_count: 1,
+                estimated_cost_microusd: 3000,
+                last_accepted_nonce: bound[4],
+                warn_sent: 0,
+              };
+            }
+            return null;
+          },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map((s) => {
+          const pm = String(s.sql || "").match(/^PRAGMA table_info\((\w+)\)/i);
+          if (pm) return { success: true, results: (mockSchemaCols[pm[1]] || []).map((name) => ({ name })) };
+          return { success: true, results: [] };
+        });
+      },
+    };
+    return { db, rateLimitKeys, budgetKeys };
+  }
+  function makePaperAiReq() {
+    return new Request("https://olirm.pages.dev/api/papers/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://olirm.pages.dev",
+        "X-Olirm-Guest": "1",
+        "CF-Connecting-IP": "203.0.113.55",
+      },
+      body: JSON.stringify({
+        question: "Explain binary search time complexity briefly.",
+        folder_name: "DSA",
+        paper_title: "Algorithms Final",
+      }),
+    });
+  }
+  try {
+    // 1. Quota & spend cap available -> rewrite runs ONCE and consumes a second quota/budget slot
+    const fetchCalls1 = [];
+    ctx.fetch = async (url, init) => {
+      fetchCalls1.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+      const text = fetchCalls1.length === 1 ? observedBuggyReply : englishRewrite;
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m1 = makePaperAiMockDb();
+    const resp1 = await handlePaperAiAsk(makePaperAiReq(), { DB: m1.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp1.status, 200);
+    const payload1 = await resp1.json();
+    assert.equal(payload1.ok, true);
+    assert.equal(fetchCalls1.length, 2, `Expected exactly 2 LLM calls (initial + 1 rewrite), got ${fetchCalls1.length}`);
+    assert.equal(payload1.answer, englishRewrite);
+    assert.equal(looksLikeRomanUrdu(payload1.answer), false);
+    assert.equal(m1.budgetKeys.length, 4, `Expected 4 ai_usage_budget inserts (2 day + 2 month), got ${m1.budgetKeys.length}`);
+    assert.equal(m1.rateLimitKeys.filter((k) => k.startsWith("rl:gemini:guest:paperask:d:")).length, 2);
+    assert.equal(m1.rateLimitKeys.filter((k) => k.startsWith("rl:gemini:ip:d:")).length, 2);
+    assert.ok((fetchCalls1[1].body?.systemInstruction?.parts?.[0]?.text || "").includes("STRICT REWRITE RULE"));
+
+    // 2. Global budget / spend cap exhausted on rewrite -> skip rewrite, return initial answer cleanly
+    const fetchCalls2 = [];
+    ctx.fetch = async () => {
+      fetchCalls2.push(1);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: observedBuggyReply }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m2 = makePaperAiMockDb({ rejectSecondBudget: true });
+    const resp2 = await handlePaperAiAsk(makePaperAiReq(), { DB: m2.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp2.status, 200);
+    const payload2 = await resp2.json();
+    assert.equal(payload2.ok, true);
+    assert.equal(fetchCalls2.length, 1, `Rewrite must be skipped when budget/spend cap is exhausted, got ${fetchCalls2.length}`);
+    assert.equal(payload2.answer, observedBuggyReply);
+
+    // 3. Guest daily quota exhausted on rewrite -> skip rewrite without charging global budget a 2nd time
+    const fetchCalls3 = [];
+    ctx.fetch = async () => {
+      fetchCalls3.push(1);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: observedBuggyReply }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const m3 = makePaperAiMockDb({ rejectSecondGuestDaily: true });
+    const resp3 = await handlePaperAiAsk(makePaperAiReq(), { DB: m3.db, GEMINI_API_KEY: "test-dummy-key" });
+    assert.equal(resp3.status, 200);
+    const payload3 = await resp3.json();
+    assert.equal(payload3.ok, true);
+    assert.equal(fetchCalls3.length, 1, `Rewrite must be skipped when guest daily quota is exhausted, got ${fetchCalls3.length}`);
+    assert.equal(payload3.answer, observedBuggyReply);
+    assert.equal(m3.budgetKeys.length, 2, `Global ai_usage_budget must NOT be charged a 2nd time, got ${m3.budgetKeys.length}`);
+  } finally {
+    ctx.fetch = origFetch;
+  }
+}
+
+// ===== Account Profile, Username, Export, and Delete Account Tests =====
+{
+  // 1. normalizeUsername validation
+  const uEmpty = normalizeUsername("");
+  assert.equal(uEmpty.ok, true);
+  assert.equal(uEmpty.value, "");
+  const uSpace = normalizeUsername("   ");
+  assert.equal(uSpace.ok, true);
+  assert.equal(uSpace.value, "");
+  const uValid = normalizeUsername("@Alice.Dev_1");
+  assert.equal(uValid.ok, true);
+  assert.equal(uValid.value, "alice.dev_1");
+  assert.equal(normalizeUsername("ab").ok, false, "2-char username must be rejected");
+  assert.equal(normalizeUsername("a".repeat(31)).ok, false, "31-char username must be rejected");
+  assert.equal(normalizeUsername("alice@bob").ok, false, "embedded @ must be rejected");
+  assert.equal(normalizeUsername("alice..bob").ok, false, "consecutive dots must be rejected");
+  assert.equal(normalizeUsername(".alice").ok, false, "leading dot must be rejected");
+  assert.equal(normalizeUsername("alice_").ok, false, "trailing underscore must be rejected");
+  assert.equal(normalizeUsername("admin").ok, false, "reserved username admin must be rejected");
+  assert.equal(normalizeUsername("@Olirm").ok, false, "reserved username olirm must be rejected");
+
+  // 2. Frontend structure checks for Account & Devices panel
+  const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
+  const panelVoiceStart = htmlSrc.indexOf('id="panelVoice"');
+  const panelModeStart = htmlSrc.indexOf('id="panelMode"');
+  const panelAccountStart = htmlSrc.indexOf('id="panelAccount"');
+  assert.ok(panelVoiceStart > 0 && panelModeStart > panelVoiceStart && panelAccountStart > panelModeStart);
+  const panelVoiceHtml = htmlSrc.slice(panelVoiceStart, panelModeStart);
+  const panelAccountHtml = htmlSrc.slice(panelAccountStart);
+  assert.ok(!panelVoiceHtml.includes('id="changePwSection"'), "#panelVoice must not contain #changePwSection");
+  for (const id of [
+    "accountProfileCard",
+    "accFullNameInput",
+    "accUsernameInput",
+    "saveProfileBtn",
+    "changePwSection",
+    "confirmNewPwInput",
+    "toggleChangePwVisBtn",
+    "exportAccountDataBtn",
+    "deleteAccountBtn",
+    "deleteAcctConfirmInput",
+    "logoutAllBtn",
+  ]) {
+    assert.ok(panelAccountHtml.includes(`id="${id}"`), `#panelAccount must include #${id}`);
+  }
+  const appSrc = fs.readFileSync(path.resolve("docs/app.js"), "utf8");
+  assert.ok(!/\.innerHTML\s*=/.test(appSrc), "docs/app.js must not assign innerHTML");
+  assert.ok(appSrc.includes('"/api/auth/profile"') || appSrc.includes("/api/auth/profile"), "app.js must call /api/auth/profile");
+  assert.ok(appSrc.includes("/api/auth/export"), "app.js must call /api/auth/export");
+  assert.ok(appSrc.includes("/api/auth/delete-account"), "app.js must call /api/auth/delete-account");
+  assert.ok(appSrc.includes("/api/auth/resend-verification"), "app.js must call /api/auth/resend-verification");
+
+  // 3. End-to-end SQLite D1 tests (profile update, collision, privilege escalation, username login, export, delete)
+  let sqliteMod = null;
+  try { sqliteMod = await import("node:sqlite"); } catch {}
+  if (sqliteMod && sqliteMod.DatabaseSync) {
+    const { DatabaseSync } = sqliteMod;
+    const schemaSql = fs.readFileSync(path.resolve("cloudflare-worker/schema.sql"), "utf8");
+    const db = new DatabaseSync(":memory:");
+    db.exec(schemaSql);
+    const makeAdapter = (sqlite) => ({
+      prepare(sql) {
+        let bound = [];
+        return {
+          bind(...args) { bound = args; return this; },
+          async first() { return sqlite.prepare(sql).get(...bound) || null; },
+          async all() { return { results: sqlite.prepare(sql).all(...bound) }; },
+          async run() {
+            const info = sqlite.prepare(sql).run(...bound);
+            return { success: true, meta: { changes: Number(info.changes || 0) } };
+          },
+        };
+      },
+      async batch(stmts) {
+        const out = [];
+        for (const s of stmts) out.push(await s.all());
+        return out;
+      },
+    });
+    const env = {
+      DB: makeAdapter(db),
+      PASSWORD_PEPPER: "unit-test-pepper-123456",
+      DATA_ENCRYPTION_KEY: Buffer.from("0123456789abcdef0123456789abcdef").toString("base64"),
+      CSRF_SECRET: "unit-test-csrf-secret-1234567890",
+      ADMIN_EMAILS: "adm@olirm.test",
+    };
+    ctx.__resetSecuritySchemaState();
+    await ensureSecuritySchema(env);
+
+    const now = Date.now();
+    const pwA = await hashPassword("StrongPass!1", undefined, env.PASSWORD_PEPPER);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, 'password', 'user', 0, ?, ?)"
+    ).run("uA", "alice@test.example", "alice@test.example", "Alice Old", pwA.hashHex, pwA.saltHex, now - 86400000, now - 86400000);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'google', 'user', 1, ?, ?)"
+    ).run("uB", "bob@test.example", "bob_handle", "bob@test.example", "Bob", now - 86400000, now - 86400000);
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, NULL, NULL, 'google', 'user', 1, ?, ?)"
+    ).run("uAdm", "adm@olirm.test", "adm@olirm.test", "Admin User", now, now);
+
+    const reqA = (method, pathStr, bodyObj, tok) =>
+      new Request("https://api.olirm.test" + pathStr, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + tok,
+          "CF-Connecting-IP": "198.51.100.10",
+        },
+        body: method === "GET" ? undefined : JSON.stringify(bodyObj || {}),
+      });
+
+    const tokA = await createSession(env, "uA", reqA("GET", "/api/auth/me", null, "init"));
+    const tokB = await createSession(env, "uB", reqA("GET", "/api/auth/me", null, "init"));
+    const tokAdm = await createSession(env, "uAdm", reqA("GET", "/api/auth/me", null, "init"));
+
+    // Update profile: name + username + ignore privilege escalation fields
+    const rUpd = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", {
+        full_name: "Alice New",
+        username: "@Alice.New",
+        role: "admin",
+        email_verified: true,
+        email: "evil@test.example",
+        is_admin: true,
+      }, tokA),
+      env
+    );
+    assert.equal(rUpd.status, 200);
+    const jUpd = await rUpd.json();
+    assert.equal(jUpd.ok, true);
+    assert.equal(jUpd.user.full_name, "Alice New");
+    assert.equal(jUpd.user.username, "alice.new");
+    assert.equal(jUpd.user.role, "user", "role must ignore escalation attempt");
+    assert.equal(jUpd.user.email, "alice@test.example", "email must not be mutable via profile endpoint");
+    assert.equal(jUpd.user.email_verified, false, "email_verified must not be mutable via profile endpoint");
+    assert.equal(jUpd.user.is_admin, false);
+
+    // Duplicate username conflict -> 409
+    const rDup = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", { username: "bob_handle" }, tokA),
+      env
+    );
+    assert.equal(rDup.status, 409);
+
+    // Username colliding with another user's login_id -> 409
+    db.prepare(
+      "INSERT INTO users (id, login_id, username, email, full_name, password_hash, password_salt, provider, role, email_verified, created_at, updated_at) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, 'password', 'user', 0, ?, ?)"
+    ).run("uC", "taken_id", "Carol", now, now);
+    const rLoginIdCol = await handleUpdateProfile(
+      reqA("POST", "/api/auth/profile", { username: "taken_id" }, tokA),
+      env
+    );
+    assert.equal(rLoginIdCol.status, 409);
+
+    // Password login using username works
+    const rLoginU = await handleLogin(
+      new Request("https://api.olirm.test/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+        body: JSON.stringify({ login_id: "alice.new", password: "StrongPass!1" }),
+      }),
+      env
+    );
+    assert.equal(rLoginU.status, 200);
+    const jLoginU = await rLoginU.json();
+    assert.equal(jLoginU.user.username, "alice.new");
+
+    // Seed encrypted memory & chat for export check
+    const encMem = await encryptField("Alice likes tea", env);
+    const encTitle = await encryptField("Morning chat", env);
+    const encMsg = await encryptField("Hello Olirm", env);
+    db.prepare("INSERT INTO user_memories (id, user_id, category, fact_key, fact_text, source, created_at, updated_at) VALUES (?, ?, 'personal', 'tea', ?, 'call', ?, ?)").run("m1", "uA", encMem, now, now);
+    db.prepare("INSERT INTO chat_conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run("c1", "uA", encTitle, now, now);
+    db.prepare("INSERT INTO chat_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)").run("msg1", "c1", "uA", encMsg, now);
+
+    // Export returns decrypted data & strips secrets
+    const rExp = await handleExportAccountData(reqA("GET", "/api/auth/export", null, tokA), env);
+    assert.equal(rExp.status, 200);
+    assert.ok((rExp.headers.get("Content-Disposition") || "").includes("olirm-account-data.json"));
+    const expText = await rExp.text();
+    for (const forbidden of ["password_hash", "password_salt", "token_hash", "ip_hash", "secret_enc"]) {
+      assert.ok(!expText.includes(forbidden), `Export must not expose ${forbidden}`);
+    }
+    const expJson = JSON.parse(expText);
+    assert.equal(expJson.account.username, "alice.new");
+    assert.ok(expJson.memories.some((m) => m.fact_text === "Alice likes tea"));
+    assert.equal(expJson.conversations[0].title, "Morning chat");
+    assert.equal(expJson.conversations[0].messages[0].content, "Hello Olirm");
+
+    // Delete account guardrails
+    const rDelNoText = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { current_password: "StrongPass!1" }, tokA), env);
+    assert.equal(rDelNoText.status, 400);
+    const rDelWrongPw = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", current_password: "Wrong!1" }, tokA), env);
+    assert.equal(rDelWrongPw.status, 401);
+    const rDelWrongEmail = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", confirm_email: "wrong@test.example" }, tokB), env);
+    assert.equal(rDelWrongEmail.status, 400);
+
+    // Admin with 2FA enabled cannot delete without verified MFA session
+    db.prepare("INSERT INTO admin_totp (user_id, secret_enc, enabled, created_at, updated_at) VALUES (?, 'enc', 1, ?, ?)").run("uAdm", now, now);
+    const rDelAdmNoMfa = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", confirm_email: "adm@olirm.test" }, tokAdm), env);
+    assert.equal(rDelAdmNoMfa.status, 403);
+
+    // Successful delete of password user removes user + sessions + memories + chats and clears cookies
+    const rDelOk = await handleDeleteAccount(reqA("POST", "/api/auth/delete-account", { confirm_text: "DELETE", current_password: "StrongPass!1" }, tokA), env);
+    assert.equal(rDelOk.status, 200);
+    const setCookies = rDelOk.headers.getSetCookie ? rDelOk.headers.getSetCookie().join(";") : (rDelOk.headers.get("Set-Cookie") || "");
+    assert.ok(setCookies.includes("Max-Age=0"), "Delete must clear session cookies");
+    assert.equal(db.prepare("SELECT id FROM users WHERE id = 'uA'").get(), undefined);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM user_memories WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id = 'uA'").get().c, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM chat_messages WHERE user_id = 'uA'").get().c, 0);
+
+    // Verify resend auth rejects Google OAuth user cleanly
+    const rResendOauth = await handleResendVerificationAuth(reqA("POST", "/api/auth/resend-verification", {}, tokB), env);
+    assert.equal(rResendOauth.status, 400);
+  }
+}
+
+console.log("ALL COMBINED WORKER SECURITY TESTS PASSED (M7, M8, L1, L2, H1-H4, Audit Items 2/3/4/5/7/8, 30-pt Upgrades #1/#3/#4/#6/#7/#8/#9/#10/#11/#14, PasswordVerify+Revoke+NoLoadVerify+SameSiteLax, Admin2FA+GeminiBudget+Webhook+Uploads415+PagesCSP+ZeroInnerHTML+SafeFetchManual+Admin2FAUI+QR+InstantRefresh+BatchedSchemaColdStart+LanguageDetection+QuotaCountedRewrite+AccountProfileSettings).");

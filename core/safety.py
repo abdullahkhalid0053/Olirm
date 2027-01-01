@@ -97,6 +97,24 @@ def is_affirmative_reply(transcript: str) -> bool:
     return bool(_AFFIRMATIVE_RE.search(text))
 
 
+_WHATSAPP_TOOLS = frozenset(
+    {
+        "whatsapp_open_chat",
+        "whatsapp_send_message",
+        "whatsapp_call",
+        "mobile_send_whatsapp",
+    }
+)
+_EXPLICIT_WHATSAPP_RE = re.compile(r"(?i)\b(whats\s*app|wa)\b")
+
+
+def requires_explicit_messaging_app(tool_name: str, user_text: str) -> bool:
+    """Return True when a WhatsApp tool call must be blocked because the user did not name WhatsApp."""
+    if str(tool_name or "").strip().lower() not in _WHATSAPP_TOOLS:
+        return False
+    return not bool(_EXPLICIT_WHATSAPP_RE.search(str(user_text or "")))
+
+
 class SafetyGate:
     """Classifies tool calls into SAFE vs DESTRUCTIVE and asks voice or UI confirmation."""
 
@@ -233,13 +251,12 @@ class SafetyGate:
             )
 
         if tool_name == "whatsapp_send_message":
-            rec = str(args.get("recipient") or "").strip()
-            if rec.lower() not in {"", "me", "myself", "my phone", "my whatsapp", "self"}:
-                return SafetyDecision(
-                    SafetyTier.DESTRUCTIVE,
-                    f"Send WhatsApp message to {rec}.",
-                    f"I'm about to send a WhatsApp message to {rec}. Say confirm or yes to send.",
-                )
+            rec = str(args.get("recipient") or "").strip() or "that recipient"
+            return SafetyDecision(
+                SafetyTier.DESTRUCTIVE,
+                f"Send WhatsApp message to {rec}.",
+                f"I'm about to send a WhatsApp message to {rec}. Say confirm or yes to send.",
+            )
 
         if tool_name == "whatsapp_call":
             rec = str(args.get("recipient") or "").strip()
@@ -251,13 +268,12 @@ class SafetyGate:
                 )
 
         if tool_name == "mobile_send_whatsapp":
-            rec = str(args.get("recipient") or "").strip()
-            if rec.lower() not in {"", "me", "myself", "my phone", "self"}:
-                return SafetyDecision(
-                    SafetyTier.DESTRUCTIVE,
-                    f"Send mobile WhatsApp message to {rec}.",
-                    f"I'm about to trigger a WhatsApp message to {rec} on your phone. Say confirm or yes to proceed.",
-                )
+            rec = str(args.get("recipient") or "").strip() or "that recipient"
+            return SafetyDecision(
+                SafetyTier.DESTRUCTIVE,
+                f"Send mobile WhatsApp message to {rec}.",
+                f"I'm about to trigger a WhatsApp message to {rec} on your phone. Say confirm or yes to proceed.",
+            )
 
         if tool_name == "mobile_dial_or_sms":
             rec = str(args.get("recipient") or args.get("phone_number") or "that contact").strip()

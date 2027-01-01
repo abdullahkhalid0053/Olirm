@@ -791,3 +791,66 @@ class MemoryStore:
                 (int(entry_id),),
             ).fetchone()
             return dict(row) if row else None
+
+
+_SESSION_CORRECTION_PATTERNS = (
+    re.compile(r"(?i)^\s*(?:actually|correction|no,?\s*i\s*meant|i\s*meant|sorry,?\s*i\s*meant|update)\s*[:,\-]?\s*(.+)$"),
+    re.compile(r"(?i)\b(?:actually|correction)\s*[:,\-]\s*(.+)$"),
+    re.compile(r"(?i)\b(?:use\s+.+?\s+instead\s+of\s+.+|don't\s+use\s+.+?,?\s*use\s+.+|call\s+me\s+.+\s+in\s+this\s+chat)\b"),
+    re.compile(r"(?i)\b(?:nahi\s+mera\s+matlab|nahi,?\s*mera\s+matlab|galti\s+hai,?\s*asal\s+mein|asal\s+mein|matlab\s+tha)\b(.+)$"),
+    re.compile(r"(?:نہیں\s*میرا\s*مطلب|غلطی\s*ہے|اصل\s*میں)(.+)$"),
+)
+
+
+class SessionCorrectionTracker:
+    """In-memory tracker for user corrections scoped strictly to the current conversation.
+
+    SECURITY INVARIANTS:
+    - Never persists to SQLite MemoryStore or any long-term storage.
+    - Strictly rejects any input whose `source != "user"` (web pages, files, emails, tools).
+    - Cleared completely on conversation reset via `clear()`.
+    """
+
+    def __init__(self, max_items: int = 12) -> None:
+        self._max_items = max(1, int(max_items))
+        self._lock = threading.Lock()
+        self._items: list[str] = []
+
+    def record_from_user_message(self, text: str, *, source: str = "user") -> str | None:
+        """Record an explicit correction ONLY if it came directly from a user message."""
+        if str(source or "").strip().lower() != "user":
+            return None
+        cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not cleaned or len(cleaned) > 320:
+            return None
+        if not any(pat.search(cleaned) for pat in _SESSION_CORRECTION_PATTERNS):
+            return None
+        with self._lock:
+            if cleaned not in self._items:
+                self._items.append(cleaned)
+                if len(self._items) > self._max_items:
+                    self._items = self._items[-self._max_items :]
+        return cleaned
+
+    def items(self) -> list[str]:
+        """Return a copy of active session-only corrections."""
+        with self._lock:
+            return list(self._items)
+
+    def clear(self) -> None:
+        """Clear all session-only corrections (call on new conversation/reset)."""
+        with self._lock:
+            self._items.clear()
+
+    def format_for_prompt(self) -> str:
+        """Render active session-only corrections for the system prompt."""
+        with self._lock:
+            if not self._items:
+                return ""
+            lines = [
+                "[ACTIVE SESSION CORRECTIONS — CURRENT CONVERSATION ONLY]",
+                "Apply these explicit corrections from the user for this conversation only (do not save to long-term memory):",
+            ]
+            for entry in self._items:
+                lines.append(f"- {entry}")
+            return "\n".join(lines)

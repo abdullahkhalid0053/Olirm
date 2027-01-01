@@ -53,7 +53,6 @@
     let currentUser = null;
     let resViewTab = "all";
     let resTypeFilter = "all";
-    let resYearFilterValue = "";
     let chatFilterValue = "all";
     let chatBulkMode = false;
     let bmBulkMode = false;
@@ -318,11 +317,43 @@
     const voicePicker = document.getElementById("voicePicker");
     const modePicker = document.getElementById("modePicker");
     const changePwSection = document.getElementById("changePwSection");
+    const oauthPasswordNote = document.getElementById("oauthPasswordNote");
+    const oauthPasswordNoteText = document.getElementById("oauthPasswordNoteText");
     const curPwInput = document.getElementById("curPwInput");
     const newPwInput = document.getElementById("newPwInput");
+    const confirmNewPwInput = document.getElementById("confirmNewPwInput");
+    const toggleChangePwVisBtn = document.getElementById("toggleChangePwVisBtn");
     const changePwSubmitBtn = document.getElementById("changePwSubmitBtn");
     const changePwMsg = document.getElementById("changePwMsg");
     const logoutAllBtn = document.getElementById("logoutAllBtn");
+    const accAvatarBadge = document.getElementById("accAvatarBadge");
+    const accDisplayName = document.getElementById("accDisplayName");
+    const accUsernameHandle = document.getElementById("accUsernameHandle");
+    const accProviderBadge = document.getElementById("accProviderBadge");
+    const accVerifiedBadge = document.getElementById("accVerifiedBadge");
+    const accRoleBadge = document.getElementById("accRoleBadge");
+    const accEmailValue = document.getElementById("accEmailValue");
+    const accCopyEmailBtn = document.getElementById("accCopyEmailBtn");
+    const accResendVerifyBtn = document.getElementById("accResendVerifyBtn");
+    const accLoginIdRow = document.getElementById("accLoginIdRow");
+    const accLoginIdValue = document.getElementById("accLoginIdValue");
+    const accMemberSinceValue = document.getElementById("accMemberSinceValue");
+    const accSessionCountValue = document.getElementById("accSessionCountValue");
+    const accVerifyMsg = document.getElementById("accVerifyMsg");
+    const accFullNameInput = document.getElementById("accFullNameInput");
+    const accUsernameInput = document.getElementById("accUsernameInput");
+    const saveProfileBtn = document.getElementById("saveProfileBtn");
+    const accProfileMsg = document.getElementById("accProfileMsg");
+    const exportAccountDataBtn = document.getElementById("exportAccountDataBtn");
+    const accExportMsg = document.getElementById("accExportMsg");
+    const deleteAccountDetails = document.getElementById("deleteAccountDetails");
+    const deleteAcctPwWrap = document.getElementById("deleteAcctPwWrap");
+    const deleteAcctPwInput = document.getElementById("deleteAcctPwInput");
+    const deleteAcctEmailWrap = document.getElementById("deleteAcctEmailWrap");
+    const deleteAcctEmailInput = document.getElementById("deleteAcctEmailInput");
+    const deleteAcctConfirmInput = document.getElementById("deleteAcctConfirmInput");
+    const deleteAccountBtn = document.getElementById("deleteAccountBtn");
+    const deleteAccountMsg = document.getElementById("deleteAccountMsg");
     const guestBadgePill = document.getElementById("guestBadgePill");
     const topSignInBtn = document.getElementById("topSignInBtn");
     const cornerLogoutWrap = document.getElementById("cornerLogoutWrap");
@@ -659,6 +690,33 @@
       if (chatBubblesHost) chatBubblesHost.textContent = "";
       const activeDevicesHost = document.getElementById("activeDevicesList");
       if (activeDevicesHost) activeDevicesHost.textContent = "";
+      if (accSessionCountValue) accSessionCountValue.textContent = "—";
+      if (accAvatarBadge) accAvatarBadge.textContent = "O";
+      if (accDisplayName) accDisplayName.textContent = "Olirm User";
+      if (accUsernameHandle) accUsernameHandle.textContent = "No username set";
+      if (accProviderBadge) accProviderBadge.textContent = "Password";
+      if (accVerifiedBadge) {
+        accVerifiedBadge.textContent = "Unverified";
+        accVerifiedBadge.classList.remove("is-ok", "is-warn");
+      }
+      if (accRoleBadge) accRoleBadge.classList.add("hidden");
+      if (accEmailValue) accEmailValue.textContent = "—";
+      if (accCopyEmailBtn) accCopyEmailBtn.classList.add("hidden");
+      if (accResendVerifyBtn) accResendVerifyBtn.classList.add("hidden");
+      if (accLoginIdRow) accLoginIdRow.classList.add("hidden");
+      if (accLoginIdValue) accLoginIdValue.textContent = "—";
+      if (accMemberSinceValue) accMemberSinceValue.textContent = "—";
+      [accFullNameInput, accUsernameInput, curPwInput, newPwInput, confirmNewPwInput, deleteAcctPwInput, deleteAcctEmailInput, deleteAcctConfirmInput].forEach((el) => {
+        if (el) el.value = "";
+      });
+      if (deleteAccountDetails) deleteAccountDetails.open = false;
+      [accVerifyMsg, accProfileMsg, changePwMsg, accExportMsg, deleteAccountMsg].forEach((el) => {
+        if (el) showAccountMsg(el, "", "");
+      });
+      if (curPwInput) curPwInput.type = "password";
+      if (newPwInput) newPwInput.type = "password";
+      if (confirmNewPwInput) confirmNewPwInput.type = "password";
+      if (toggleChangePwVisBtn) toggleChangePwVisBtn.textContent = "Show";
       if (typeof loginPasswordInput !== "undefined" && loginPasswordInput) loginPasswordInput.value = "";
       if (typeof signupPasswordInput !== "undefined" && signupPasswordInput) signupPasswordInput.value = "";
       if (typeof signupConfirmInput !== "undefined" && signupConfirmInput) signupConfirmInput.value = "";
@@ -1341,6 +1399,7 @@
 
     let resourcesManifest = null;
     let resourcesLoading = false;
+    let resourcesLoadFailed = false;
     let activeCampusId = null;
     let activeResourceFolder = null;
 
@@ -1937,52 +1996,51 @@
       });
     }
 
-    function extractPaperYear(fileItem) {
-      const text = `${(fileItem && fileItem.title) || ""} ${(fileItem && fileItem.file) || ""}`;
-      const m = text.match(/\b(20[12]\d)\b/);
-      return m ? m[1] : "";
+    const VALID_PAPER_CATEGORIES = new Set(["mid", "final", "quiz", "lab", "solution", "book", "other"]);
+
+    function resSectionLabel(type = resTypeFilter) {
+      if (type === "mid") return "mid papers";
+      if (type === "final") return "final papers";
+      if (type === "quiz") return "quizzes";
+      if (type === "lab") return "lab papers";
+      if (type === "solution") return "solutions";
+      if (type === "book") return "books";
+      if (type === "other") return "other papers";
+      return "past papers";
+    }
+
+    function resSectionTitle(type = resTypeFilter) {
+      if (type === "mid") return "Mid Papers";
+      if (type === "final") return "Final Papers";
+      if (type === "quiz") return "Quizzes";
+      if (type === "lab") return "Lab Papers";
+      if (type === "solution") return "Solutions";
+      if (type === "book") return "Books";
+      if (type === "other") return "Other Papers";
+      return "";
+    }
+
+    function classifyPaperCategory(fileItem) {
+      if (!fileItem) return "other";
+      const explicit = String(fileItem.category || "").toLowerCase();
+      if (VALID_PAPER_CATEGORIES.has(explicit)) return explicit;
+      const raw = `${fileItem.title || ""} ${fileItem.file || ""}`;
+      const cleanedForSol = raw.replace(/\b(without\s+answer\s*sheet|without\s+answersheet|without\s+sol(?:ution)?s?|unsolved|no\s+sol(?:ution)?s?)\b/gi, " ");
+      if (/(?:^|[^a-z])(sol|sols|solution|solutions|solved|answer[\s_-]*key|answers?heet|key)(?:$|[^a-z])/i.test(cleanedForSol)) return "solution";
+      if (/(?:^|[^a-z])(lab|labs)(?:$|\d|[^a-z])/i.test(raw)) return "lab";
+      if (/(?:^|[^a-z])(quiz|quizzes)(?:$|\d|[^a-z])/i.test(raw)) return "quiz";
+      if (/(?:^|[^a-z])(mid|mids|midterm|midterms|sessional|sessionals|s[12])(?:$|\d|[^a-z])/i.test(raw)) return "mid";
+      if (/(?:final|finals)/i.test(raw)) return "final";
+      if (/(?:^|[^a-z])(book|books|textbook|textbooks|handbook)(?:$|[^a-z])/i.test(raw)) return "book";
+      return "other";
     }
 
     function matchesResourceFilters(fileItem) {
       if (!fileItem) return false;
-      const hay = `${fileItem.title || ""} ${fileItem.file || ""}`.toLowerCase();
       if (resTypeFilter !== "all") {
-        if (resTypeFilter === "mid" && !/\b(mid|sessional|midterm)\b/.test(hay)) return false;
-        if (resTypeFilter === "final" && !/\bfinal\b/.test(hay)) return false;
-        if (resTypeFilter === "quiz" && !/\bquiz\b/.test(hay)) return false;
-        if (resTypeFilter === "lab" && !/\blab\b/.test(hay)) return false;
-        if (resTypeFilter === "solution" && !/\b(sol|solution|solved|key)\b/.test(hay)) return false;
-      }
-      if (resYearFilterValue) {
-        if (extractPaperYear(fileItem) !== resYearFilterValue) return false;
+        return classifyPaperCategory(fileItem) === resTypeFilter;
       }
       return true;
-    }
-
-    function populateResourceYears() {
-      const sel = document.getElementById("resYearFilter");
-      if (!sel || !resourcesManifest || !Array.isArray(resourcesManifest.folders)) return;
-      const years = new Set();
-      resourcesManifest.folders.forEach((folder) => {
-        (folder.files || []).forEach((f) => {
-          const y = extractPaperYear(f);
-          if (y) years.add(y);
-        });
-      });
-      const sorted = Array.from(years).sort((a, b) => b.localeCompare(a));
-      const prev = sel.value || resYearFilterValue;
-      sel.textContent = "";
-      const allOpt = document.createElement("option");
-      allOpt.value = "";
-      allOpt.textContent = "All Years";
-      sel.appendChild(allOpt);
-      sorted.forEach((y) => {
-        const opt = document.createElement("option");
-        opt.value = y;
-        opt.textContent = y;
-        sel.appendChild(opt);
-      });
-      if (prev && sorted.includes(prev)) sel.value = prev;
     }
 
     function updateBookmarkBulkBar() {
@@ -2072,12 +2130,40 @@
 
     function countCampusPapers(campusId) {
       const folders = resourcesManifest && Array.isArray(resourcesManifest.folders) ? resourcesManifest.folders : [];
-      return folders.reduce((count, folder) => count + resourceFilesForCampus(folder, campusId).length, 0);
+      return folders.reduce(
+        (count, folder) => count + resourceFilesForCampus(folder, campusId).filter((f) => matchesResourceFilters(f)).length,
+        0
+      );
     }
 
     function currentResourceContextName(folder = activeResourceFolder) {
+      if (resTypeFilter === "book") {
+        return (folder && folder.name) || "Books";
+      }
       const campus = getResourceCampus();
       return [campus && campus.name, folder && folder.name].filter(Boolean).join(" / ") || "Past Papers";
+    }
+
+    function updateResourceLocationUi() {
+      if (!resCampusHead) return;
+      const isBooksMode = resTypeFilter === "book";
+      const secTitle = resSectionTitle(resTypeFilter);
+      const campus = getResourceCampus();
+      const hasManifest = Boolean(resourcesManifest && Array.isArray(resourcesManifest.folders));
+      const showCampusHead = resViewTab !== "bookmarked" && hasManifest && !isBooksMode && Boolean(campus);
+      resCampusHead.classList.toggle("hidden", !showCampusHead);
+      if (showCampusHead && resCampusTitle) {
+        resCampusTitle.textContent = campus.name;
+      }
+      if (resViewTab !== "bookmarked" && hasManifest && activeResourceFolder) {
+        const fname = String(activeResourceFolder.name || "Folder");
+        if (resFolderTitle) {
+          resFolderTitle.textContent = secTitle ? `${fname} · ${secTitle}` : fname;
+          resFolderTitle.title = currentResourceContextName(activeResourceFolder);
+        }
+        if (resBackBtn) resBackBtn.textContent = isBooksMode ? "\u2190 All Books" : "\u2190 Courses";
+        if (resCampusHomeBtn) resCampusHomeBtn.classList.toggle("hidden", isBooksMode);
+      }
     }
 
     function appendResourceCard(container, name, subtitle, count, onClick, iconType = "folder") {
@@ -2133,8 +2219,8 @@
       if (!resFolderView || !resFilesHost) return;
       updateBookmarkCountUi();
       updateBookmarkBulkBar();
+      updateResourceLocationUi();
       if (resViewTab === "bookmarked") {
-        if (resCampusHead) resCampusHead.classList.add("hidden");
         resFilesView.classList.add("hidden");
         resFolderView.classList.remove("hidden");
         resFolderView.textContent = "";
@@ -2153,7 +2239,7 @@
         if (!saved.length) {
           appendResourceEmpty(
             resFolderView,
-            q || resTypeFilter !== "all" || resYearFilterValue
+            q || resTypeFilter !== "all"
               ? "No bookmarked papers match that filter."
               : "No bookmarked papers yet. Tap ☆ on any past paper to save it locally here."
           );
@@ -2171,72 +2257,178 @@
         return;
       }
       if (!resourcesManifest || !Array.isArray(resourcesManifest.folders)) {
-        if (resCampusHead) resCampusHead.classList.add("hidden");
         resFolderView.textContent = "";
-        appendResourceEmpty(resFolderView, resourcesLoading ? "Loading past papers..." : "No PDF library available yet.");
+        if (resourcesLoading) {
+          appendResourceEmpty(resFolderView, "Loading past papers...");
+        } else if (resourcesLoadFailed) {
+          appendResourceEmpty(resFolderView, "Could not load past papers right now.");
+          const retryWrap = document.createElement("div");
+          retryWrap.style.textAlign = "center";
+          retryWrap.style.marginTop = "12px";
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "res-btn res-btn-primary";
+          retryBtn.textContent = "Retry";
+          retryBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            loadResourcesManifest();
+          });
+          retryWrap.appendChild(retryBtn);
+          resFolderView.appendChild(retryWrap);
+        } else {
+          appendResourceEmpty(resFolderView, "No PDF library available yet.");
+        }
         return;
       }
       const campuses = Array.isArray(resourcesManifest.campuses) ? resourcesManifest.campuses : [];
       const campus = getResourceCampus();
-      if (resCampusHead) resCampusHead.classList.toggle("hidden", !campus || Boolean(activeResourceFolder));
-      if (resCampusTitle && campus) resCampusTitle.textContent = campus.name;
+      const isBooksMode = resTypeFilter === "book";
       if (resSearchInput) {
-        resSearchInput.placeholder = activeCampusId ? "Filter courses & PDFs..." : "Filter campuses...";
-        resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
+        if (isBooksMode) {
+          resSearchInput.placeholder = "Filter books...";
+          resSearchInput.setAttribute("aria-label", "Filter books");
+        } else {
+          resSearchInput.placeholder = activeCampusId ? "Filter courses & PDFs..." : "Filter campuses...";
+          resSearchInput.setAttribute("aria-label", activeCampusId ? "Filter courses and PDFs in this campus" : "Filter campuses");
+        }
       }
       const q = (resSearchInput && resSearchInput.value || "").trim().toLowerCase();
-      const hasPaperFilter = resTypeFilter !== "all" || Boolean(resYearFilterValue);
-      if (q || (activeCampusId && hasPaperFilter)) {
+      const sectionLabel = resSectionLabel(resTypeFilter);
+      const hasPaperFilter = resTypeFilter !== "all";
+      if (activeResourceFolder) {
+        resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
+        resFilesHost.scrollTop = 0;
+        const fname = String(activeResourceFolder.name || "");
+        const folderMatch = !q || (fname + " " + String(activeResourceFolder.id || "") + " " + String(activeResourceFolder.subtitle || "")).toLowerCase().includes(q);
+        const baseFiles = isBooksMode
+          ? (Array.isArray(activeResourceFolder.files) ? activeResourceFolder.files : [])
+          : resourceFilesForCampus(activeResourceFolder);
+        const files = baseFiles.filter((f) => {
+          if (!matchesResourceFilters(f)) return false;
+          if (!q || folderMatch) return true;
+          const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
+          return hay.includes(q);
+        });
+        const frag = document.createDocumentFragment();
+        if (!files.length) {
+          appendResourceEmpty(
+            frag,
+            q || hasPaperFilter
+              ? `No ${sectionLabel} in this course match your filter.`
+              : "No past papers are available in this course for this campus."
+          );
+        }
+        for (const f of files) frag.appendChild(buildPdfCard(f, ""));
+        resFilesHost.appendChild(frag);
+        return;
+      }
+      if (q) {
         resFolderView.classList.remove("hidden"); resFilesView.classList.add("hidden"); resFolderView.textContent = "";
         resFolderView.scrollTop = 0;
         const frag = document.createDocumentFragment();
         let matches = 0;
-        if (!activeCampusId) {
-          for (const campusOption of campuses) {
-            if (q && !String(campusOption.name || "").toLowerCase().includes(q)) continue;
-            const count = countCampusPapers(campusOption.id);
-            appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
-            matches += 1;
-          }
-        } else {
-          const searchFolders = activeResourceFolder ? [activeResourceFolder] : resourcesManifest.folders;
-          for (const folder of searchFolders) {
+        if (isBooksMode) {
+          for (const folder of resourcesManifest.folders) {
             const fname = String(folder.name || "");
-            const folderMatch = !q || (fname + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
-            for (const f of resourceFilesForCampus(folder)) {
+            const folderMatch = (fname + " " + String(folder.id || "") + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const candidateFiles = Array.isArray(folder.files) ? folder.files : [];
+            for (const f of candidateFiles) {
               if (!matchesResourceFilters(f)) continue;
               const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
-              if (folderMatch || hay.includes(q)) { frag.appendChild(buildPdfCard(f, fname)); matches += 1; }
+              if (folderMatch || hay.includes(q)) {
+                frag.appendChild(buildPdfCard(f, fname));
+                matches += 1;
+              }
+            }
+          }
+          if (!matches) appendResourceEmpty(frag, "No books match that filter.");
+          resFolderView.appendChild(frag);
+          return;
+        }
+        if (!activeCampusId && !hasPaperFilter) {
+          for (const campusOption of campuses) {
+            if (!String(campusOption.name || "").toLowerCase().includes(q)) continue;
+            const count = countCampusPapers(campusOption.id);
+            appendResourceCard(frag, campusOption.name, count ? `${count} ${sectionLabel}` : `No ${sectionLabel} added yet`, count, () => openResourceCampus(campusOption), "campus");
+            matches += 1;
+          }
+        }
+        if (activeCampusId) {
+          const campusBack = document.createElement("button");
+          campusBack.type = "button"; campusBack.className = "chat-back-btn res-campus-back-inline";
+          campusBack.textContent = "\u2190 Back to campuses";
+          campusBack.addEventListener("click", showResourceCampuses);
+          frag.appendChild(campusBack);
+        }
+        const campusNameById = new Map(campuses.map((c) => [c.id, c.name]));
+        if (activeCampusId || hasPaperFilter) {
+          for (const folder of resourcesManifest.folders) {
+            const fname = String(folder.name || "");
+            const folderMatch = (fname + " " + String(folder.id || "") + " " + String(folder.subtitle || "")).toLowerCase().includes(q);
+            const candidateFiles = activeCampusId ? resourceFilesForCampus(folder) : (Array.isArray(folder.files) ? folder.files : []);
+            for (const f of candidateFiles) {
+              if (!matchesResourceFilters(f)) continue;
+              const hay = (String(f.title || "") + " " + String(f.file || "")).toLowerCase();
+              if (folderMatch || hay.includes(q)) {
+                let label = fname;
+                if (!activeCampusId) {
+                  const ids = Array.isArray(f.campuses) ? f.campuses : [f.campus || f.campus_id].filter(Boolean);
+                  const cLabel = ids.map((id) => campusNameById.get(id) || id).filter(Boolean).join(", ");
+                  if (cLabel) label = `${cLabel} / ${fname}`;
+                }
+                frag.appendChild(buildPdfCard(f, label));
+                matches += 1;
+              }
             }
           }
         }
         if (!matches) {
-          appendResourceEmpty(frag, activeCampusId ? "No courses or PDFs match those filters in this campus." : "No campuses match that filter.");
+          appendResourceEmpty(
+            frag,
+            activeCampusId
+              ? `No courses or ${sectionLabel} match that filter in this campus.`
+              : (hasPaperFilter ? `No ${sectionLabel} match that filter.` : "No campuses match that filter.")
+          );
         }
         resFolderView.appendChild(frag);
-        return;
-      }
-      if (activeResourceFolder) {
-        resFolderView.classList.add("hidden"); resFilesView.classList.remove("hidden"); resFilesHost.textContent = "";
-        resFilesHost.scrollTop = 0;
-        if (resBackBtn) resBackBtn.textContent = "\u2190 Courses";
-        const files = resourceFilesForCampus(activeResourceFolder);
-        const frag = document.createDocumentFragment();
-        if (!files.length) appendResourceEmpty(frag, "No past papers are available in this course for this campus.");
-        for (const f of files) frag.appendChild(buildPdfCard(f, ""));
-        resFilesHost.appendChild(frag);
         return;
       }
       resFilesView.classList.add("hidden"); resFolderView.classList.remove("hidden"); resFolderView.textContent = "";
       resFolderView.scrollTop = 0;
       const frag = document.createDocumentFragment();
+      if (isBooksMode) {
+        const hint = document.createElement("div"); hint.className = "res-folder-hint";
+        hint.textContent = "All campuses included · Free open-access textbooks. Double-click any book to ask Olirm AI.";
+        frag.appendChild(hint);
+        let bookCount = 0;
+        for (const folder of resourcesManifest.folders) {
+          const fname = String(folder.name || "Books");
+          const files = (Array.isArray(folder.files) ? folder.files : []).filter((f) => matchesResourceFilters(f));
+          for (const f of files) {
+            frag.appendChild(buildPdfCard(f, fname));
+            bookCount += 1;
+          }
+        }
+        if (!bookCount) appendResourceEmpty(frag, "No books are available yet.");
+        resFolderView.appendChild(frag);
+        return;
+      }
       if (!activeCampusId) {
         const hint = document.createElement("div"); hint.className = "res-folder-hint";
-        hint.textContent = "Choose a campus to browse its course folders and past papers.";
+        hint.textContent = hasPaperFilter
+          ? `Choose a campus to browse its ${sectionLabel}.`
+          : "Choose a campus to browse its course folders and past papers.";
         frag.appendChild(hint);
         for (const campusOption of campuses) {
           const count = countCampusPapers(campusOption.id);
-          appendResourceCard(frag, campusOption.name, count ? `${count} past papers` : "No past papers added yet", count, () => openResourceCampus(campusOption), "campus");
+          appendResourceCard(
+            frag,
+            campusOption.name,
+            count ? `${count} ${sectionLabel}` : `No ${sectionLabel} added yet`,
+            count,
+            () => openResourceCampus(campusOption),
+            "campus"
+          );
         }
         if (!campuses.length) appendResourceEmpty(frag, "No campus folders are available yet.");
         resFolderView.appendChild(frag);
@@ -2248,29 +2440,68 @@
       campusBack.addEventListener("click", showResourceCampuses);
       frag.appendChild(campusBack);
       const hint = document.createElement("div"); hint.className = "res-folder-hint";
-      hint.textContent = `Choose a course to see its past papers from ${campus ? campus.name : "this campus"}.`;
+      hint.textContent = `Choose a course to see its ${sectionLabel} from ${campus ? campus.name : "this campus"}.`;
       frag.appendChild(hint);
       let courseCount = 0;
       for (const folder of resourcesManifest.folders) {
-        const files = resourceFilesForCampus(folder);
+        const files = resourceFilesForCampus(folder).filter((f) => matchesResourceFilters(f));
         if (!files.length) continue;
         courseCount += 1;
         appendResourceCard(frag, String(folder.name || "Folder"), String(folder.subtitle || "Past Papers"), files.length, () => openResourceFolder(folder));
       }
-      if (!courseCount) appendResourceEmpty(frag, `No past papers are currently available for ${campus ? campus.name : "this campus"}.`);
+      if (!courseCount) appendResourceEmpty(frag, `No ${sectionLabel} are currently available for ${campus ? campus.name : "this campus"}.`);
       resFolderView.appendChild(frag);
     }
 
     async function loadResourcesManifest() {
       if (resourcesManifest || resourcesLoading) { renderResources(); return; }
-      resourcesLoading = true; renderResources();
+      resourcesLoading = true;
+      resourcesLoadFailed = false;
+      renderResources();
+      const rawCandidates = ["./resources/manifest.json", "/resources/manifest.json"];
+      const candidates = [];
+      const seenUrls = new Set();
+      for (const c of rawCandidates) {
+        let resolved = c;
+        try { resolved = new URL(c, location.href).href; } catch (_) {}
+        if (!seenUrls.has(resolved)) {
+          seenUrls.add(resolved);
+          candidates.push(c);
+        }
+      }
+      const delays = [0, 400, 1000];
       try {
-        const resp = await fetch("./resources/manifest.json", { cache: "no-store" });
-        if (!resp.ok) throw new Error("manifest " + resp.status);
-        resourcesManifest = await resp.json();
-        populateResourceYears();
-      } catch (_) { resourcesManifest = null; }
-      finally {
+        for (let attempt = 0; attempt < delays.length; attempt++) {
+          if (delays[attempt] > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          }
+          for (const url of candidates) {
+            let timer = null;
+            try {
+              const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+              if (ctrl) timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 15000);
+              const resp = await fetch(url, {
+                cache: attempt === 0 ? "default" : "reload",
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+              });
+              if (!resp || !resp.ok) continue;
+              const ct = String((resp.headers && resp.headers.get("content-type")) || "").toLowerCase();
+              if (ct.includes("text/html")) continue;
+              const data = await resp.json();
+              if (data && Array.isArray(data.folders) && data.folders.length > 0) {
+                resourcesManifest = data;
+                break;
+              }
+            } catch (_) {
+              // retry next candidate / backoff
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+          if (resourcesManifest) break;
+        }
+      } finally {
+        resourcesLoadFailed = !(resourcesManifest && Array.isArray(resourcesManifest.folders));
         resourcesLoading = false;
         if (activePanelName === "resources" && !activeResourceFolder && resourcesManifest && Array.isArray(resourcesManifest.folders)) {
           try {
@@ -2322,7 +2553,7 @@
         design: "DESIGN",
         voice: "VOICE & SETTINGS",
         mode: "CALL MODE",
-        account: "ACCOUNT",
+        account: "ACCOUNT & DEVICES",
       };
       if (drawerPanelTitle) drawerPanelTitle.textContent = titles[panelName] || "MENU";
       const isChat = panelName === "chats";
@@ -2339,15 +2570,12 @@
 
       if (panelName === "voice") {
         refreshPickerChips();
-        if (changePwSection) {
-          const isLocalPw = !guestMode && Boolean(currentUser && currentUser.provider === "password");
-          changePwSection.classList.toggle("hidden", !isLocalPw);
-        }
       } else if (panelName === "mode") {
         refreshPickerChips();
       } else if (panelName === "account") {
         if (drawerAuthActions) drawerAuthActions.classList.toggle("hidden", guestMode || !AUTH_REQUIRED);
         if (drawerGuestActions) drawerGuestActions.classList.toggle("hidden", !guestMode);
+        if (!guestMode && typeof renderAccountProfile === "function") renderAccountProfile(true);
         if (!guestMode && typeof loadActiveDevices === "function") loadActiveDevices();
         if (!guestMode && typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
         if (!guestMode && typeof loadAdmin2faStatus === "function") loadAdmin2faStatus();
@@ -2482,12 +2710,32 @@
         syncUserPreferencesToServer();
       });
     }
+    if (toggleChangePwVisBtn) {
+      toggleChangePwVisBtn.addEventListener("click", () => {
+        const show = curPwInput ? curPwInput.type === "password" : true;
+        const nextType = show ? "text" : "password";
+        if (curPwInput) curPwInput.type = nextType;
+        if (newPwInput) newPwInput.type = nextType;
+        if (confirmNewPwInput) confirmNewPwInput.type = nextType;
+        toggleChangePwVisBtn.textContent = show ? "Hide" : "Show";
+      });
+    }
     if (changePwSubmitBtn) {
       changePwSubmitBtn.addEventListener("click", async () => {
         const curPw = curPwInput ? curPwInput.value : "";
         const newPw = newPwInput ? newPwInput.value : "";
-        if (!curPw || !newPw) {
-          showAccountMsg(changePwMsg, "Enter both current and new password.", "err");
+        const confirmPw = confirmNewPwInput ? confirmNewPwInput.value : "";
+        if (!curPw || !newPw || !confirmPw) {
+          showAccountMsg(changePwMsg, "Enter your current password, new password, and confirmation.", "err");
+          return;
+        }
+        if (newPw !== confirmPw) {
+          showAccountMsg(changePwMsg, "New password and confirmation do not match.", "err");
+          return;
+        }
+        const pwChecks = checkStrongPassword(newPw);
+        if (!pwChecks.len || !pwChecks.upper || !pwChecks.lower || !pwChecks.special) {
+          showAccountMsg(changePwMsg, "New password must be 8+ characters with uppercase, lowercase, and a symbol.", "err");
           return;
         }
         changePwSubmitBtn.disabled = true;
@@ -2507,12 +2755,179 @@
             if (data.csrf_token) setStoredCsrf(data.csrf_token);
             if (curPwInput) curPwInput.value = "";
             if (newPwInput) newPwInput.value = "";
-            showAccountMsg(changePwMsg, data.message || "Password updated.", "ok");
+            if (confirmNewPwInput) confirmNewPwInput.value = "";
+            showAccountMsg(changePwMsg, data.message || "Password updated. Other devices have been signed out.", "ok");
+            if (typeof loadActiveDevices === "function") loadActiveDevices();
           }
         } catch (_) {
           showAccountMsg(changePwMsg, "Network error updating password.", "err");
         } finally {
           changePwSubmitBtn.disabled = false;
+        }
+      });
+    }
+    if (accCopyEmailBtn) {
+      accCopyEmailBtn.addEventListener("click", async () => {
+        const val = accEmailValue ? String(accEmailValue.textContent || "").trim() : "";
+        if (!val || val === "—") return;
+        try {
+          await navigator.clipboard.writeText(val);
+          accCopyEmailBtn.textContent = "Copied";
+          setTimeout(() => { accCopyEmailBtn.textContent = "Copy"; }, 1600);
+        } catch (_) {
+          showAccountMsg(accVerifyMsg, "Could not copy email automatically.", "err");
+        }
+      });
+    }
+    if (accResendVerifyBtn) {
+      accResendVerifyBtn.addEventListener("click", async () => {
+        accResendVerifyBtn.disabled = true;
+        showAccountMsg(accVerifyMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/resend-verification`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({}),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(accVerifyMsg, data.error || "Could not send verification email.", "err");
+          } else {
+            showAccountMsg(accVerifyMsg, data.message || "Verification email sent.", "ok");
+          }
+        } catch (_) {
+          showAccountMsg(accVerifyMsg, "Network error sending verification email.", "err");
+        } finally {
+          accResendVerifyBtn.disabled = false;
+        }
+      });
+    }
+    if (saveProfileBtn) {
+      saveProfileBtn.addEventListener("click", async () => {
+        const fullName = accFullNameInput ? accFullNameInput.value.trim() : "";
+        const usernameRaw = accUsernameInput ? accUsernameInput.value.trim() : "";
+        if (!fullName) {
+          showAccountMsg(accProfileMsg, "Display name cannot be empty.", "err");
+          return;
+        }
+        saveProfileBtn.disabled = true;
+        showAccountMsg(accProfileMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/profile`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ full_name: fullName, username: usernameRaw }),
+          });
+          if (resp.status === 401) { handleExpiredSession(); return; }
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(accProfileMsg, data.error || "Could not update profile.", "err");
+          } else {
+            if (data.user) {
+              currentUser = data.user;
+              setStoredUser(data.user);
+            }
+            if (typeof renderAccountProfile === "function") renderAccountProfile(true);
+            showAccountMsg(accProfileMsg, data.message || "Profile updated.", "ok");
+          }
+        } catch (_) {
+          showAccountMsg(accProfileMsg, "Network error updating profile.", "err");
+        } finally {
+          saveProfileBtn.disabled = false;
+        }
+      });
+    }
+    if (exportAccountDataBtn) {
+      exportAccountDataBtn.addEventListener("click", async () => {
+        exportAccountDataBtn.disabled = true;
+        showAccountMsg(accExportMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetchWithTimeout(`${edgeBase}/api/auth/export`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 15000);
+          if (resp.status === 401) { handleExpiredSession(); return; }
+          if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            showAccountMsg(accExportMsg, errData.error || "Could not export account data.", "err");
+            return;
+          }
+          const blob = await resp.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "olirm-account-data.json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1000);
+          showAccountMsg(accExportMsg, "Account data downloaded (olirm-account-data.json).", "ok");
+        } catch (_) {
+          showAccountMsg(accExportMsg, "Network error exporting account data.", "err");
+        } finally {
+          exportAccountDataBtn.disabled = false;
+        }
+      });
+    }
+    if (deleteAccountBtn) {
+      deleteAccountBtn.addEventListener("click", async () => {
+        const confirmText = deleteAcctConfirmInput ? deleteAcctConfirmInput.value.trim() : "";
+        if (confirmText !== "DELETE") {
+          showAccountMsg(deleteAccountMsg, "Type DELETE to confirm permanent account deletion.", "err");
+          return;
+        }
+        const isLocalPw = Boolean(currentUser && currentUser.provider === "password");
+        const payload = { confirm_text: confirmText };
+        if (isLocalPw) {
+          const pw = deleteAcctPwInput ? deleteAcctPwInput.value : "";
+          if (!pw) {
+            showAccountMsg(deleteAccountMsg, "Enter your current password to confirm deletion.", "err");
+            return;
+          }
+          payload.current_password = pw;
+        } else {
+          const em = deleteAcctEmailInput ? deleteAcctEmailInput.value.trim() : "";
+          if (!em) {
+            showAccountMsg(deleteAccountMsg, "Enter your account email to confirm deletion.", "err");
+            return;
+          }
+          payload.confirm_email = em;
+        }
+        deleteAccountBtn.disabled = true;
+        showAccountMsg(deleteAccountMsg, "", "");
+        try {
+          const edgeBase = await ensureAuthEdgeBase();
+          if (!edgeBase || !isAuthenticated) return;
+          const resp = await fetch(`${edgeBase}/api/auth/delete-account`, {
+            method: "POST",
+            credentials: "include",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showAccountMsg(deleteAccountMsg, data.error || "Could not delete account.", "err");
+            return;
+          }
+          setStoredGuestMode(false);
+          if (typeof toggleAccountPopover === "function") toggleAccountPopover(false);
+          showAuthScreen("login", data.message || "Your account has been permanently deleted.", "info");
+          teardownAudioAndMic("account_deleted");
+          resetClientAccountState();
+        } catch (_) {
+          showAccountMsg(deleteAccountMsg, "Network error deleting account.", "err");
+        } finally {
+          deleteAccountBtn.disabled = false;
         }
       });
     }
@@ -4545,6 +4960,7 @@
       currentUser = user || null;
       if (csrf) setStoredCsrf(csrf);
       if (user) setStoredUser(user);
+      if (typeof renderAccountProfile === "function") renderAccountProfile(true);
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
     }
 
@@ -4766,6 +5182,7 @@
       try { localStorage.setItem(ONBOARDED_STORAGE_KEY, "1"); } catch (_) {}
       currentUser = user || null;
       if (user) setStoredUser(user);
+      if (typeof renderAccountProfile === "function") renderAccountProfile(true);
       if (typeof syncAdmin2faVisibility === "function") syncAdmin2faVisibility();
       if (serverPrefs) {
         applyUserPreferences(serverPrefs, user && user.id, enteringFromHidden);
@@ -5514,7 +5931,7 @@
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 4500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== epoch) return;
           if (res.status === 401) {
@@ -5546,7 +5963,7 @@
       hydrateInFlight = fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 4500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== expectedEpoch) return;
           if (res.status === 401) {
@@ -5577,7 +5994,7 @@
       fetchWithTimeout(`${edgeBase}/api/auth/me`, {
         credentials: "include",
         cache: "no-store",
-      }, 3500)
+      }, 12000)
         .then(async (res) => {
           if (authSessionEpoch !== epoch || isAuthenticated || guestMode || !res.ok) return;
           const data = await res.json();
@@ -6329,9 +6746,13 @@
         tilt = Math.max(-0.16, Math.min(0.16, ((e.clientX - (cachedWrapRect.left + cachedWrapRect.width / 2)) / 360) * 0.18));
       }, { passive: true });
 
+      let lastRenderedMascotKey = "";
       function renderFrame(now) {
         requestAnimationFrame(renderFrame);
-        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive)) return;
+        const mascotKey = `${activeTheme || "light"}|${selectedMode || ""}`;
+        const needsRedraw = mascotKey !== lastRenderedMascotKey;
+        if (document.hidden || (appShell && appShell.classList.contains("hidden")) || (isDrawerOpen() && !callLive && !needsRedraw)) return;
+        lastRenderedMascotKey = mascotKey;
         const dt = lastFrameTs ? Math.min(0.05, Math.max(0.008, ((now || performance.now()) - lastFrameTs) / 1000)) : 0.016;
         lastFrameTs = now || performance.now();
         elapsed += dt;
@@ -7302,15 +7723,19 @@
       }
 
       let lastAmbTs = 0;
+      let lastRenderedAmbientTheme = "";
       function renderAmbient(now) {
         requestAnimationFrame(renderAmbient);
-        if (document.hidden || isDrawerOpen()) return;
+        const ambThemeNow = activeTheme || "light";
+        const ambNeedsRedraw = ambThemeNow !== lastRenderedAmbientTheme;
+        if (document.hidden || (isDrawerOpen() && !ambNeedsRedraw)) return;
         const authOn = authShell && !authShell.classList.contains("hidden");
         if (authOn) {
           ctx.clearRect(0, 0, w, h);
           return;
         }
-        if (now && now - lastAmbTs < 32) return;
+        if (!ambNeedsRedraw && now && now - lastAmbTs < 32) return;
+        lastRenderedAmbientTheme = ambThemeNow;
         lastAmbTs = now || performance.now();
 
         t += 0.032;
@@ -7454,6 +7879,258 @@
         }
       }
       renderAmbient();
+    })();
+
+    (function initAuroraCursorTrail() {
+      const canvas = document.getElementById("auroraTrailCanvas");
+      if (!canvas || !canvas.getContext) return;
+      const ctx = canvas.getContext("2d");
+      const glowCanvas = document.createElement("canvas");
+      const glowCtx = glowCanvas.getContext ? glowCanvas.getContext("2d") : null;
+      if (!glowCtx) return;
+
+      const AURORA_TRAIL_PALETTES = {
+        light: { core: [165, 224, 255], mid: [96, 178, 250], outer: [37, 99, 235], shadow: [26, 78, 216] },
+        sunset: { core: [255, 214, 130], mid: [245, 158, 56], outer: [217, 95, 26], shadow: [168, 59, 20] },
+        mint: { core: [186, 248, 120], mid: [104, 212, 68], outer: [34, 158, 66], shadow: [21, 128, 61] },
+        aurora: { core: [214, 190, 255], mid: [168, 122, 248], outer: [118, 66, 218], shadow: [76, 29, 149] },
+        pink: { core: [255, 196, 210], mid: [244, 114, 152], outer: [215, 58, 98], shadow: [190, 18, 60] },
+        ocean: { core: [164, 242, 224], mid: [72, 206, 182], outer: [20, 148, 136], shadow: [15, 118, 110] },
+        cosmic: { core: [208, 184, 255], mid: [156, 112, 242], outer: [109, 40, 217], shadow: [76, 29, 149] },
+        midnight: { core: [154, 238, 206], mid: [64, 196, 152], outer: [16, 148, 108], shadow: [6, 95, 70] },
+        gold: { core: [255, 226, 138], mid: [242, 184, 62], outer: [202, 118, 18], shadow: [154, 52, 18] },
+        wine: { core: [255, 196, 210], mid: [244, 114, 152], outer: [215, 58, 98], shadow: [190, 18, 60] },
+      };
+
+      const GLOW_SCALE = 0.5;
+      let w = 0, h = 0, dpr = 1, gw = 1, gh = 1;
+      function resize() {
+        dpr = Math.min(1.5, window.devicePixelRatio || 1);
+        w = window.innerWidth || document.documentElement.clientWidth || 390;
+        h = window.innerHeight || document.documentElement.clientHeight || 844;
+        canvas.width = Math.max(1, Math.floor(w * dpr));
+        canvas.height = Math.max(1, Math.floor(h * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        gw = Math.max(1, Math.floor(w * GLOW_SCALE));
+        gh = Math.max(1, Math.floor(h * GLOW_SCALE));
+        glowCanvas.width = gw;
+        glowCanvas.height = gh;
+        glowCtx.setTransform(GLOW_SCALE, 0, 0, GLOW_SCALE, 0, 0);
+      }
+      resize();
+      window.addEventListener("resize", resize, { passive: true });
+
+      const MAX_NODES = 110;
+      const nodes = [];
+      let rafId = null;
+      let lastFrameTs = 0;
+      let lastPtrX = null;
+      let lastPtrY = null;
+      let lastPtrTs = 0;
+      let strokeId = 0;
+      let headGlow = 0;
+      let headX = 0;
+      let headY = 0;
+
+      function rgba(rgb, alpha) {
+        return "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + Math.max(0, Math.min(1, alpha)).toFixed(3) + ")";
+      }
+
+      function addNode(x, y, vx, vy, baseR) {
+        nodes.push({
+          x,
+          y,
+          vx,
+          vy,
+          age: 0,
+          life: 1.05 + Math.random() * 0.25,
+          baseR,
+          seed: Math.random() * Math.PI * 2,
+          strokeId,
+        });
+        if (nodes.length > MAX_NODES) {
+          nodes.splice(0, nodes.length - MAX_NODES);
+        }
+      }
+
+      function startLoop() {
+        if (rafId !== null) return;
+        lastFrameTs = performance.now();
+        rafId = requestAnimationFrame(render);
+      }
+
+      function handlePointer(e, isDown) {
+        if (document.hidden || isDrawerOpen()) return;
+        const x = e.clientX;
+        const y = e.clientY;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        const now = performance.now();
+        if (isDown || lastPtrX === null || now - lastPtrTs > 130) {
+          strokeId += 1;
+          lastPtrX = x;
+          lastPtrY = y;
+          lastPtrTs = now;
+          headX = x;
+          headY = y;
+          headGlow = Math.min(1, headGlow + (isDown ? 0.5 : 0.35));
+          addNode(x, y, (Math.random() - 0.5) * 14, -18 - Math.random() * 10, isDown ? 14 : 10);
+          startLoop();
+          return;
+        }
+        const dx = x - lastPtrX;
+        const dy = y - lastPtrY;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 3) return;
+        const dt = Math.max(0.008, (now - lastPtrTs) / 1000);
+        const rawVx = Math.max(-220, Math.min(220, (dx / dt) * 0.16));
+        const rawVy = Math.max(-220, Math.min(220, (dy / dt) * 0.16));
+        const speedBoost = Math.min(7, dist * 0.10);
+        const steps = Math.min(14, Math.max(1, Math.floor(dist / 10)));
+        for (let i = 1; i <= steps; i++) {
+          const frac = i / steps;
+          addNode(
+            lastPtrX + dx * frac,
+            lastPtrY + dy * frac,
+            rawVx * (0.72 + Math.random() * 0.34),
+            rawVy * (0.72 + Math.random() * 0.34) - 10,
+            8 + speedBoost
+          );
+        }
+        lastPtrX = x;
+        lastPtrY = y;
+        lastPtrTs = now;
+        headX = x;
+        headY = y;
+        headGlow = Math.min(1, headGlow + Math.min(0.4, dist * 0.012));
+        startLoop();
+      }
+
+      window.addEventListener("pointermove", (e) => handlePointer(e, false), { passive: true });
+      window.addEventListener("pointerdown", (e) => handlePointer(e, true), { passive: true });
+
+      function drawRibbonOn(targetCtx, pts, widthScale, alphaScale, colorRgb) {
+        if (pts.length < 2) return;
+        targetCtx.lineCap = "round";
+        targetCtx.lineJoin = "round";
+        for (let i = 1; i < pts.length; i++) {
+          const p0 = pts[i - 1];
+          const p1 = pts[i];
+          if (p0.strokeId !== p1.strokeId) continue;
+          const lifeFrac = Math.min(1 - p0.age / p0.life, 1 - p1.age / p1.life);
+          if (lifeFrac <= 0) continue;
+          const fade = Math.pow(lifeFrac, 1.4);
+          const growth = 1 + (1 - lifeFrac) * 0.85;
+          const segW = Math.max(2, ((p0.baseR + p1.baseR) * 0.5) * widthScale * growth * Math.max(0.28, lifeFrac));
+          const mx = (p0.x + p1.x) * 0.5;
+          const my = (p0.y + p1.y) * 0.5;
+          const prevX = i > 1 && pts[i - 2].strokeId === p0.strokeId ? (pts[i - 2].x + p0.x) * 0.5 : p0.x;
+          const prevY = i > 1 && pts[i - 2].strokeId === p0.strokeId ? (pts[i - 2].y + p0.y) * 0.5 : p0.y;
+          targetCtx.beginPath();
+          targetCtx.moveTo(prevX, prevY);
+          targetCtx.quadraticCurveTo(p0.x, p0.y, mx, my);
+          targetCtx.lineTo(p1.x, p1.y);
+          targetCtx.strokeStyle = rgba(colorRgb, fade * alphaScale);
+          targetCtx.lineWidth = segW;
+          targetCtx.stroke();
+        }
+      }
+
+      const supportsFilter = typeof ctx.filter === "string";
+
+      function render(now) {
+        const dt = Math.min(0.05, Math.max(0.004, (now - lastFrameTs) / 1000));
+        lastFrameTs = now;
+        const flowT = now * 0.0016;
+
+        ctx.clearRect(0, 0, w, h);
+        glowCtx.clearRect(0, 0, w, h);
+
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const n = nodes[i];
+          n.age += dt;
+          if (n.age >= n.life) {
+            nodes.splice(i, 1);
+            continue;
+          }
+          // Smooth curl-like swirl vortex flow field + buoyant upward aurora drift
+          const nx = n.x * 0.0048;
+          const ny = n.y * 0.0048;
+          const angle = Math.sin(nx + flowT + n.seed * 0.35) * 2.25 + Math.cos(ny - flowT * 0.9) * 2.25;
+          n.vx += Math.cos(angle) * 18 * dt;
+          n.vy += (Math.sin(angle) * 18 - 10) * dt;
+          n.vx *= Math.pow(0.24, dt);
+          n.vy *= Math.pow(0.24, dt);
+          n.x += n.vx * dt;
+          n.y += n.vy * dt;
+        }
+
+        headGlow = Math.max(0, headGlow - dt * 2.0);
+
+        if (nodes.length === 0 && headGlow <= 0.01) {
+          ctx.clearRect(0, 0, w, h);
+          glowCtx.clearRect(0, 0, w, h);
+          rafId = null;
+          return;
+        }
+
+        const th = activeTheme || "light";
+        const pal = AURORA_TRAIL_PALETTES[th] || AURORA_TRAIL_PALETTES.light;
+        const pulse = 0.88 + 0.12 * Math.sin(now * 0.009);
+
+        // Pass 1 (glowCanvas, source-over): Subtle monochromatic theme-colored mist & soft cursor aura
+        glowCtx.globalCompositeOperation = "source-over";
+        drawRibbonOn(glowCtx, nodes, 1.35, 0.11, pal.outer);
+        drawRibbonOn(glowCtx, nodes, 0.78, 0.15, pal.mid);
+        for (let i = 0; i < nodes.length; i += 2) {
+          const n = nodes[i];
+          const lifeFrac = 1 - n.age / n.life;
+          if (lifeFrac <= 0) continue;
+          const r = n.baseR * (1.25 + (1 - lifeFrac) * 0.9);
+          const g = glowCtx.createRadialGradient(n.x, n.y, 0, n.x, n.y, r);
+          g.addColorStop(0, rgba(pal.mid, lifeFrac * 0.11));
+          g.addColorStop(0.55, rgba(pal.outer, lifeFrac * 0.05));
+          g.addColorStop(1, rgba(pal.outer, 0));
+          glowCtx.fillStyle = g;
+          glowCtx.beginPath();
+          glowCtx.arc(n.x, n.y, r, 0, Math.PI * 2);
+          glowCtx.fill();
+        }
+        if (headGlow > 0.01 && !document.hidden && !isDrawerOpen()) {
+          const hr = (22 + headGlow * 14) * pulse;
+          const hg = glowCtx.createRadialGradient(headX, headY, 0, headX, headY, hr);
+          hg.addColorStop(0, rgba(pal.core, headGlow * 0.18));
+          hg.addColorStop(0.45, rgba(pal.mid, headGlow * 0.10));
+          hg.addColorStop(1, rgba(pal.outer, 0));
+          glowCtx.fillStyle = hg;
+          glowCtx.beginPath();
+          glowCtx.arc(headX, headY, hr, 0, Math.PI * 2);
+          glowCtx.fill();
+        }
+
+        // Pass 2: Composite soft blurred theme mist onto full-res canvas (no additive burnout)
+        ctx.save();
+        ctx.globalCompositeOperation = "source-over";
+        ctx.imageSmoothingEnabled = true;
+        if (supportsFilter) {
+          ctx.filter = "blur(6px)";
+          ctx.globalAlpha = 0.56;
+          ctx.drawImage(glowCanvas, 0, 0, gw, gh, 0, 0, w, h);
+          ctx.filter = "none";
+        } else {
+          ctx.globalAlpha = 0.45;
+          ctx.drawImage(glowCanvas, 0, 0, gw, gh, 0, 0, w, h);
+        }
+        ctx.restore();
+
+        // Pass 3 (full-res source-over): Delicate theme-tinted silk ribbon (no white lightning bolt)
+        ctx.save();
+        ctx.globalCompositeOperation = "source-over";
+        const freshNodes = nodes.filter((n) => n.age / n.life < 0.55);
+        drawRibbonOn(ctx, freshNodes, 0.26, 0.18, pal.core);
+        ctx.restore();
+
+        rafId = requestAnimationFrame(render);
+      }
     })();
 
     // Reusable Hold-to-Confirm helper for top "← Home" and bottom-left circular Logout
@@ -7664,6 +8341,78 @@
       });
     }
 
+    function renderAccountProfile(syncInputs = false) {
+      if (guestMode || !currentUser) return;
+      const u = currentUser;
+      const displayName = String(u.full_name || "").trim() || String(u.username || u.email || u.login_id || "Olirm User").trim();
+      const username = String(u.username || "").trim();
+      const email = String(u.email || "").trim();
+      const loginId = String(u.login_id || "").trim();
+      const providerRaw = String(u.provider || "password").trim().toLowerCase();
+      const providerLabel = providerRaw === "google" ? "Google" : (providerRaw === "apple" ? "Apple" : "Password");
+      const isLocalPw = providerRaw === "password";
+      const isVerified = Boolean(u.email_verified);
+      const isAdmin = Boolean(u.is_admin === true);
+
+      if (accAvatarBadge) {
+        const parts = displayName.split(/\s+/).filter(Boolean);
+        let initials = "O";
+        if (parts.length >= 2) initials = (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+        else if (parts.length === 1) initials = parts[0].slice(0, 2).toUpperCase();
+        accAvatarBadge.textContent = initials || "O";
+      }
+      if (accDisplayName) accDisplayName.textContent = displayName;
+      if (accUsernameHandle) accUsernameHandle.textContent = username ? ("@" + username) : "No username set";
+      if (accProviderBadge) accProviderBadge.textContent = providerLabel;
+      if (accVerifiedBadge) {
+        accVerifiedBadge.classList.remove("is-ok", "is-warn");
+        if (isVerified) {
+          accVerifiedBadge.textContent = "Verified";
+          accVerifiedBadge.classList.add("is-ok");
+        } else if (email) {
+          accVerifiedBadge.textContent = "Unverified";
+          accVerifiedBadge.classList.add("is-warn");
+        } else {
+          accVerifiedBadge.textContent = "Local ID";
+        }
+      }
+      if (accRoleBadge) accRoleBadge.classList.toggle("hidden", !isAdmin);
+      if (accEmailValue) accEmailValue.textContent = email || "Not set";
+      if (accCopyEmailBtn) accCopyEmailBtn.classList.toggle("hidden", !email);
+      if (accResendVerifyBtn) accResendVerifyBtn.classList.toggle("hidden", !(isLocalPw && email && !isVerified));
+      if (accLoginIdRow && accLoginIdValue) {
+        const showLoginId = Boolean(loginId && loginId.toLowerCase() !== email.toLowerCase());
+        accLoginIdRow.classList.toggle("hidden", !showLoginId);
+        accLoginIdValue.textContent = showLoginId ? loginId : "—";
+      }
+      if (accMemberSinceValue) {
+        if (u.created_at) {
+          try {
+            accMemberSinceValue.textContent = new Date(Number(u.created_at)).toLocaleDateString(undefined, {
+              year: "numeric",
+              month: "short",
+              day: "numeric",
+            });
+          } catch (_) {
+            accMemberSinceValue.textContent = "—";
+          }
+        } else {
+          accMemberSinceValue.textContent = "—";
+        }
+      }
+      if (syncInputs) {
+        if (accFullNameInput) accFullNameInput.value = String(u.full_name || "");
+        if (accUsernameInput) accUsernameInput.value = username;
+      }
+      if (changePwSection) changePwSection.classList.toggle("hidden", !isLocalPw);
+      if (oauthPasswordNote) oauthPasswordNote.classList.toggle("hidden", isLocalPw);
+      if (oauthPasswordNoteText && !isLocalPw) {
+        oauthPasswordNoteText.textContent = `Your password is managed through ${providerLabel}. You can manage active devices and export your data below.`;
+      }
+      if (deleteAcctPwWrap) deleteAcctPwWrap.classList.toggle("hidden", !isLocalPw);
+      if (deleteAcctEmailWrap) deleteAcctEmailWrap.classList.toggle("hidden", isLocalPw);
+    }
+
     // ===== Active Logged-In Devices (#8) =====
     async function loadActiveDevices() {
       const host = document.getElementById("activeDevicesList");
@@ -7676,15 +8425,28 @@
       try {
         const edgeBase = await ensureAuthEdgeBase();
         if (!edgeBase) return;
-        const resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
-          credentials: "include",
-          headers: buildApiHeaders(false),
-          cache: "no-store",
-        }, 5000);
+        let resp;
+        try {
+          resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 12000);
+        } catch (_) {
+          await new Promise((res) => setTimeout(res, 400));
+          resp = await fetchWithTimeout(`${edgeBase}/api/auth/sessions`, {
+            credentials: "include",
+            headers: buildApiHeaders(false),
+            cache: "no-store",
+          }, 12000);
+        }
         if (resp.status === 401) { handleExpiredSession(); return; }
         if (!resp.ok) throw new Error("sessions " + resp.status);
         const data = await resp.json();
         const list = Array.isArray(data.sessions) ? data.sessions : [];
+        if (accSessionCountValue) {
+          accSessionCountValue.textContent = String(list.length);
+        }
         host.textContent = "";
         if (!list.length) {
           const empty = document.createElement("div");
@@ -8092,11 +8854,21 @@
       try {
         const edgeBase = await ensureAuthEdgeBase();
         if (!edgeBase || !isAuthenticated) return;
-        const r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
-          method: "GET",
-          credentials: "include",
-          headers: buildApiHeaders(false),
-        }, 6000);
+        let r;
+        try {
+          r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+          }, 12000);
+        } catch (_) {
+          await new Promise((res) => setTimeout(res, 400));
+          r = await fetchWithTimeout(`${edgeBase}/api/admin/2fa/status`, {
+            method: "GET",
+            credentials: "include",
+            headers: buildApiHeaders(false),
+          }, 12000);
+        }
         const data = await r.json().catch(() => ({}));
         if (!r.ok || !data.ok) {
           if (admin2faBadge) {
@@ -8531,21 +9303,20 @@
     }
 
     const resFilterBar = document.getElementById("resFilterBar");
-    const resYearFilter = document.getElementById("resYearFilter");
     if (resFilterBar) {
       resFilterBar.addEventListener("click", (e) => {
         const btn = e.target.closest("[data-res-type]");
         if (!btn) return;
         resTypeFilter = btn.getAttribute("data-res-type") || "all";
+        if (resTypeFilter === "book" && activeResourceFolder) {
+          const folderFiles = Array.isArray(activeResourceFolder.files) ? activeResourceFolder.files : [];
+          if (!folderFiles.some((f) => matchesResourceFilters(f))) {
+            activeResourceFolder = null;
+          }
+        }
         resFilterBar.querySelectorAll("[data-res-type]").forEach((b) => {
           b.classList.toggle("is-active", b === btn);
         });
-        renderResources();
-      });
-    }
-    if (resYearFilter) {
-      resYearFilter.addEventListener("change", () => {
-        resYearFilterValue = resYearFilter.value || "";
         renderResources();
       });
     }
