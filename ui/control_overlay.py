@@ -1,4 +1,4 @@
-"""On-screen PyQt6 Skydive v1 overlay card + click-through UIA target highlight box."""
+"""On-screen PyQt6 Olirm Control overlay card + click-through UIA target highlight box."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.skydive.models import SkydiveSnapshot, SkydiveState
+from core.control.models import ControlSnapshot, ControlState
 
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
@@ -40,14 +40,14 @@ def _exclude_from_capture(widget: QWidget) -> None:
         pass
 
 
-class SkydiveHighlightOverlay(QWidget):
+class ControlHighlightOverlay(QWidget):
     """Click-through glowing rectangle outlining the active UIA target control."""
 
     def __init__(self) -> None:
         super().__init__()
         self._label = ""
         self._accent = QColor("#22D3EE")
-        self.setWindowTitle("Olirm Skydive Highlight")
+        self.setWindowTitle("Olirm Control Highlight")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -96,7 +96,7 @@ class SkydiveHighlightOverlay(QWidget):
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, self._label)
 
 
-class SkydiveOverlayCard(QWidget):
+class ControlOverlayCard(QWidget):
     """Floating dark glassmorphic step, Gemini disclosure, redirect & stop overlay."""
 
     snapshot_signal = pyqtSignal(object)
@@ -125,9 +125,9 @@ class SkydiveOverlayCard(QWidget):
         self._drag_pos = None
         self._running = False
         self._paused = False
-        self._highlight = SkydiveHighlightOverlay()
+        self._highlight = ControlHighlightOverlay()
 
-        self.setWindowTitle("Olirm Skydive Mode")
+        self.setWindowTitle("Olirm Control")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -174,7 +174,7 @@ class SkydiveOverlayCard(QWidget):
         # Header row
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        self.badge = QLabel("SKYDIVE • NOTEPAD BLANK TAB")
+        self.badge = QLabel("OLIRM CONTROL • STAGE 1")
         self.badge.setStyleSheet(
             "color: #38BDF8; font-family: 'Segoe UI'; font-size: 10px; font-weight: 800; "
             "background: rgba(56,189,248,28); border: 1px solid rgba(56,189,248,90); "
@@ -195,7 +195,7 @@ class SkydiveOverlayCard(QWidget):
         root.addLayout(hdr)
 
         # Status line
-        self.status_lbl = QLabel("Ready — describe a task for a new blank Notepad tab.")
+        self.status_lbl = QLabel("Ready — describe a task (Notepad, Calculator, Paint).")
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet("color: #F8FAFC; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600;")
         root.addWidget(self.status_lbl)
@@ -341,19 +341,22 @@ class SkydiveOverlayCard(QWidget):
         self._highlight.hide()
         self.hide()
 
-    def emit_snapshot_threadsafe(self, snapshot: SkydiveSnapshot) -> None:
+    def emit_snapshot_threadsafe(self, snapshot: ControlSnapshot) -> None:
         self.snapshot_signal.emit(snapshot)
 
-    def _apply_snapshot(self, snap: SkydiveSnapshot) -> None:
+    def _apply_snapshot(self, snap: ControlSnapshot) -> None:
         self._running = snap.state in {
-            SkydiveState.OBSERVING,
-            SkydiveState.PLANNING,
-            SkydiveState.WAITING_CONFIRMATION,
-            SkydiveState.ACTING,
-            SkydiveState.VERIFYING,
-            SkydiveState.PAUSED,
+            ControlState.OBSERVING,
+            ControlState.PLANNING,
+            ControlState.WAITING_CONFIRMATION,
+            ControlState.HANDOFF_USER,
+            ControlState.ACTING,
+            ControlState.VERIFYING,
+            ControlState.PAUSED,
         }
-        self._paused = snap.state == SkydiveState.PAUSED
+        self._paused = snap.state in {ControlState.PAUSED, ControlState.HANDOFF_USER}
+        app_label = (snap.active_app_key or "Notepad / Calc / Paint").upper()
+        self.badge.setText(f"OLIRM CONTROL • {app_label}")
         self.go_btn.setText("Redirect" if self._running else "Start")
         self.pause_btn.setText("Resume" if self._paused else "Pause")
         self.meta_lbl.setText(
@@ -380,7 +383,7 @@ class SkydiveOverlayCard(QWidget):
         else:
             self.disclosure_lbl.setText("Nothing sent to Gemini yet (UIA-first, zero fallback providers).")
 
-        show_confirm = snap.state == SkydiveState.WAITING_CONFIRMATION and bool(snap.pending_confirm_reason)
+        show_confirm = snap.state == ControlState.WAITING_CONFIRMATION and bool(snap.pending_confirm_reason)
         self.confirm_frame.setVisible(show_confirm)
         if show_confirm:
             self.confirm_lbl.setText(snap.pending_confirm_reason)
@@ -389,6 +392,7 @@ class SkydiveOverlayCard(QWidget):
             "ok": "✓",
             "running": "…",
             "waiting": "?",
+            "handoff": "⇄",
             "blocked": "⊘",
             "stopped": "■",
             "error": "!",

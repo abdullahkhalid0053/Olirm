@@ -434,7 +434,7 @@ class ToolRegistry:
             (
                 "earthglide",
                 "earth glide",
-                "skydive",
+                "olirm control",
                 "computer use",
                 "desktop control",
                 "teach mode",

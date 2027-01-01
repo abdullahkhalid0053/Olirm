@@ -1,4 +1,4 @@
-"""Closed enums and typed data models for Olirm Skydive v1."""
+"""Closed enums, allowlist specs, and typed data models for Olirm Control (Stage 1)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,59 @@ from pathlib import Path
 from typing import Any
 
 
-class AllowedAction(str, Enum):
-    """Closed allowlist of actions permitted in Skydive v1 (Notepad-only)."""
+# Stage 1 strict allowlist: ONLY these ordinary apps are allowed by default.
+# Adding any other app requires explicit user approval.
+DEFAULT_ALLOWED_APPS: tuple[str, ...] = ("notepad", "calculator", "paint")
 
+
+@dataclass(frozen=True)
+class AllowedAppSpec:
+    """Exact launch command & process/window signature for an allowlisted app."""
+
+    key: str
+    display_name: str
+    launch_exe: str
+    process_names: frozenset[str]
+    title_keywords: tuple[str, ...] = ()
+
+
+ALLOWED_APP_SPECS: dict[str, AllowedAppSpec] = {
+    "notepad": AllowedAppSpec(
+        key="notepad",
+        display_name="Notepad",
+        launch_exe="notepad.exe",
+        process_names=frozenset({"notepad", "notepad.exe"}),
+    ),
+    "calculator": AllowedAppSpec(
+        key="calculator",
+        display_name="Calculator",
+        launch_exe="calc.exe",
+        process_names=frozenset(
+            {"calculatorapp", "calculatorapp.exe", "calculator", "calculator.exe", "applicationframehost", "applicationframehost.exe"}
+        ),
+        title_keywords=("calculator",),
+    ),
+    "paint": AllowedAppSpec(
+        key="paint",
+        display_name="Paint",
+        launch_exe="mspaint.exe",
+        process_names=frozenset({"mspaint", "mspaint.exe"}),
+    ),
+}
+
+# Constraints reserved for later stages (recorded here so policy stays consistent):
+# - Stage 2 (files): approved folders only, delete to Recycle Bin, never create/run scripts or programs.
+# - Stage 3 (browser): isolated profile over a private pipe (no open debugging port).
+DISALLOWED_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".js", ".jse", ".wsf", ".wsh", ".exe", ".msi", ".scr", ".com", ".reg", ".py", ".sh"}
+)
+
+
+class AllowedAction(str, Enum):
+    """Closed allowlist of actions permitted in Olirm Control (Stage 1)."""
+
+    LIST_WINDOWS = "list_windows"
+    OPEN_APP = "open_app"
     FOCUS_APP = "focus_app"
     OBSERVE_UIA = "observe_uia"
     OBSERVE_SCREENSHOT_FALLBACK = "observe_screenshot_fallback"
@@ -19,7 +69,9 @@ class AllowedAction(str, Enum):
     PRESS_SHORTCUT = "press_shortcut"
     SCROLL = "scroll"
     WAIT = "wait"
+    HANDOFF_USER = "handoff_user"
     ASK_USER = "ask_user"
+    CANNOT_DO = "cannot_do"
     FINISH = "finish"
 
 
@@ -31,24 +83,29 @@ class WindowContextKind(str, Enum):
     NOTEPAD_SAVE_DIALOG = "notepad_save_dialog"
     NOTEPAD_CONFIRM_DIALOG = "notepad_confirm_dialog"
     NOTEPAD_UNKNOWN_DIALOG = "notepad_unknown_dialog"
+    ALLOWED_APP_WINDOW = "allowed_app_window"
+    UNCLEAR_LOGIN_OR_PAYMENT = "unclear_login_or_payment"
+    BLOCKED_APP_OR_WINDOW = "blocked_app_or_window"
     FOREIGN_OR_UNKNOWN = "foreign_or_unknown"
 
 
 class PolicyOutcome(str, Enum):
-    """Deterministic decision returned by SkydivePolicy."""
+    """Deterministic decision returned by ControlPolicy."""
 
     ALLOW = "allow"
     ASK_USER = "ask_user"
+    HANDOFF_USER = "handoff_user"
     BLOCK = "block"
 
 
-class SkydiveState(str, Enum):
-    """State machine phases for a Skydive v1 session."""
+class ControlState(str, Enum):
+    """State machine phases for an Olirm Control session."""
 
     IDLE = "IDLE"
     OBSERVING = "OBSERVING"
     PLANNING = "PLANNING"
     WAITING_CONFIRMATION = "WAITING_CONFIRMATION"
+    HANDOFF_USER = "HANDOFF_USER"
     ACTING = "ACTING"
     VERIFYING = "VERIFYING"
     PAUSED = "PAUSED"
@@ -58,10 +115,10 @@ class SkydiveState(str, Enum):
 
 
 @dataclass(frozen=True)
-class SkydiveConfig:
-    """Bounded safety limits for a single Skydive v1 session."""
+class ControlConfig:
+    """Bounded safety limits and allowlist for a single Olirm Control session."""
 
-    target_app: str = "notepad.exe"
+    allowed_apps: tuple[str, ...] = DEFAULT_ALLOWED_APPS
     stop_hotkey: str = "ctrl+shift+x"
     max_steps: int = 12
     timeout_seconds: float = 90.0
@@ -69,12 +126,19 @@ class SkydiveConfig:
     focus_poll_interval_seconds: float = 0.15
     type_chunk_size: int = 8
     type_chunk_delay_seconds: float = 0.02
-    save_dir: Path = field(default_factory=lambda: Path("data") / "skydive_test_saves")
-    logs_dir: Path = field(default_factory=lambda: Path("logs") / "skydive")
+    save_dir: Path = field(default_factory=lambda: Path("data") / "olirm_control_workspace")
+    logs_dir: Path = field(default_factory=lambda: Path("logs") / "olirm_control")
 
-    def normalized(self) -> "SkydiveConfig":
-        return SkydiveConfig(
-            target_app="notepad.exe",
+    def normalized(self) -> "ControlConfig":
+        norm_apps = tuple(
+            dict.fromkeys(
+                a.strip().lower()
+                for a in (self.allowed_apps or DEFAULT_ALLOWED_APPS)
+                if a and a.strip()
+            )
+        )
+        return ControlConfig(
+            allowed_apps=norm_apps or DEFAULT_ALLOWED_APPS,
             stop_hotkey=(self.stop_hotkey or "ctrl+shift+x").strip().lower(),
             max_steps=max(1, min(25, int(self.max_steps))),
             timeout_seconds=max(5.0, min(300.0, float(self.timeout_seconds))),
@@ -115,11 +179,13 @@ class UIAElementInfo:
 
 @dataclass
 class ScreenObservation:
-    """Snapshot of the locked Notepad window (UIA-first, screenshot fallback only)."""
+    """Snapshot of the active allowlisted window (UIA-first, screenshot fallback only)."""
 
     hwnd: int = 0
     pid: int = 0
+    app_key: str = ""
     process_name: str = ""
+    process_exe_path: str = ""
     window_class: str = ""
     window_title: str = ""
     active_tab_title: str = ""
@@ -149,17 +215,18 @@ class StepProposal:
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    """Outcome of SkydivePolicy.evaluate()."""
+    """Outcome of ControlPolicy.evaluate()."""
 
     outcome: PolicyOutcome
     reason: str
     category: str = "policy"
     safe_save_path: str = ""
+    resolved_app_path: str = ""
 
 
 @dataclass(frozen=True)
 class GeminiPayloadDisclosure:
-    """Human-readable disclosure shown on the overlay BEFORE each Gemini call."""
+    """Exact metadata shown on the overlay before every Gemini call (never leaks raw screen text)."""
 
     model: str
     observation_mode: str  # "uia" | "screenshot_fallback"
@@ -173,24 +240,25 @@ class GeminiPayloadDisclosure:
 
 @dataclass(frozen=True)
 class StepRecord:
-    """Step item rendered in the overlay timeline (no screen text, no screenshots)."""
+    """Single step shown in the Olirm Control overlay feed."""
 
     step_no: int
     action: str
     label: str
-    status: str  # "running" | "ok" | "waiting" | "blocked" | "stopped" | "error"
+    status: str  # "running" | "ok" | "waiting" | "handoff" | "blocked" | "stopped" | "error"
     observation_mode: str = "uia"
     detail: str = ""
     highlight_rect: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
-class SkydiveSnapshot:
-    """Immutable UI snapshot pushed from SkydiveSessionManager to the overlay."""
+class ControlSnapshot:
+    """Immutable UI snapshot pushed from ControlSessionManager to the overlay."""
 
-    state: SkydiveState
+    state: ControlState
     session_id: str = ""
-    target_app: str = "Notepad (New Blank Tab)"
+    target_app: str = "Notepad / Calculator / Paint"
+    active_app_key: str = ""
     goal: str = ""
     redirects: tuple[str, ...] = ()
     step_count: int = 0
@@ -203,6 +271,7 @@ class SkydiveSnapshot:
     last_disclosure: GeminiPayloadDisclosure | None = None
     pending_confirm_reason: str = ""
     pending_confirm_action: str = ""
+    handoff_reason: str = ""
     steps: tuple[StepRecord, ...] = ()
     highlight_rect: tuple[int, int, int, int] | None = None
     highlight_label: str = ""

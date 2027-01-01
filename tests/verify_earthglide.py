@@ -1,4 +1,4 @@
-"""Verification suite for NUVOS EarthGlide (Skydive-style) integration."""
+"""Verification suite for NUVOS EarthGlide (desktop-control) integration."""
 
 from __future__ import annotations
 

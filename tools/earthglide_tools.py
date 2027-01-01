@@ -1,4 +1,4 @@
-"""EarthGlide (Skydive-style) owner-only Windows computer-use tools for NUVOS."""
+"""EarthGlide (desktop-control) owner-only Windows computer-use tools for NUVOS."""
 
 from __future__ import annotations
 

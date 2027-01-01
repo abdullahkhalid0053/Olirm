@@ -37,10 +37,10 @@ jobs:
         env:
           NUVOS_DISABLE_TOASTS: "1"
         run: python -m unittest discover -s tests -p "test_security_fixes.py" -v
-      - name: Run Skydive v1 security tests
+      - name: Run Olirm Control security tests
         env:
           NUVOS_DISABLE_TOASTS: "1"
-        run: python -m unittest discover -s tests -p "test_skydive_v1.py" -v
+        run: python -m unittest discover -s tests -p "test_olirm_control.py" -v
       - name: Run understanding grounding & messaging safety tests
         env:
           NUVOS_DISABLE_TOASTS: "1"
@@ -68,10 +68,10 @@ jobs:
         env:
           NUVOS_DISABLE_TOASTS: "1"
         run: python -m unittest discover -s tests -p "test_security_fixes.py" -v
-      - name: Run Skydive v1 security tests
+      - name: Run Olirm Control security tests
         env:
           NUVOS_DISABLE_TOASTS: "1"
-        run: python -m unittest discover -s tests -p "test_skydive_v1.py" -v
+        run: python -m unittest discover -s tests -p "test_olirm_control.py" -v
       - name: Run understanding grounding & messaging safety tests
         env:
           NUVOS_DISABLE_TOASTS: "1"

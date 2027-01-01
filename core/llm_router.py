@@ -458,6 +458,7 @@ class LLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_text_chunk: Callable[[str], None] | None = None,
+        response_mime_type: str | None = None,
     ) -> LLMResponse:
         client = self._get_gemini_client()
         declarations = self.build_gemini_declarations(tools)
@@ -484,6 +485,8 @@ class LLMRouter:
                 "tools": gemini_tools,
                 "temperature": 0.2,
             }
+            if response_mime_type:
+                config_kwargs["response_mime_type"] = response_mime_type
             if candidate.strip().lower().startswith("gemini-4"):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(
                     thinking_level="LOW"  # type: ignore[arg-type]
@@ -867,6 +870,7 @@ class LLMRouter:
         prompt: str,
         mime_type: str = "image/png",
         system_prompt: str = "",
+        response_mime_type: str | None = None,
     ) -> str:
         client = self._get_gemini_client()
         contents = [
@@ -887,6 +891,8 @@ class LLMRouter:
             config_kwargs: dict[str, Any] = {"temperature": 0.2}
             if system_prompt.strip():
                 config_kwargs["system_instruction"] = system_prompt.strip()
+            if response_mime_type:
+                config_kwargs["response_mime_type"] = response_mime_type
             if candidate.strip().lower().startswith("gemini-4"):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(
                     thinking_level="LOW"  # type: ignore[arg-type]
@@ -967,17 +973,19 @@ class LLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_text_chunk: Callable[[str], None] | None = None,
+        response_mime_type: str | None = None,
     ) -> LLMResponse:
         """Execute a tool/chat turn strictly on Gemini — never falls back to other providers."""
         if not (self.settings.gemini_api_key or "").strip():
             raise RuntimeError(
-                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+                "Olirm Control requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
             )
         return await self._chat_gemini(
             system_prompt=system_prompt,
             messages=messages,
             tools=tools,
             on_text_chunk=on_text_chunk,
+            response_mime_type=response_mime_type,
         )
 
     async def analyze_image_gemini_only(
@@ -986,17 +994,19 @@ class LLMRouter:
         prompt: str,
         mime_type: str = "image/png",
         system_prompt: str = "",
+        response_mime_type: str | None = None,
     ) -> str:
         """Analyze a screen image strictly on Gemini — never falls back to other providers."""
         if not image_bytes:
             return "Error: No image data provided to analyze."
         if not (self.settings.gemini_api_key or "").strip():
             raise RuntimeError(
-                "Skydive mode requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
+                "Olirm Control requires GEMINI_API_KEY. Fallback providers (FreeLLMAPI/Ollama/OpenJarvis) are disabled."
             )
         return await self._analyze_image_gemini(
             image_bytes=image_bytes,
             prompt=prompt,
             mime_type=mime_type,
             system_prompt=system_prompt,
+            response_mime_type=response_mime_type,
         )
