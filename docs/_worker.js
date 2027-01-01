@@ -18,6 +18,9 @@ export const RESOURCE_SHARD_REPOS = {
   p7: "abdullahkhalid0053/olirm-papers-7",
   p8: "abdullahkhalid0053/olirm-papers-8",
   p9: "abdullahkhalid0053/olirm-papers-9",
+  p10: "abdullahkhalid0053/olirm-papers-10",
+  p11: "abdullahkhalid0053/olirm-papers-11",
+  p12: "abdullahkhalid0053/olirm-papers-12",
 };
 
 export function resolveResourceUpstream(pathname = "") {
@@ -28,7 +31,7 @@ export function resolveResourceUpstream(pathname = "") {
       url: "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json",
     };
   }
-  const shardMatch = p.match(/^\/resources\/(p[2-9][0-9]*)\/(.+)$/);
+  const shardMatch = p.match(/^\/resources\/(p(?:[2-9]|[1-9][0-9]+))\/(.+)$/);
   if (shardMatch) {
     const shard = shardMatch[1];
     const rest = shardMatch[2];

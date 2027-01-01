@@ -1514,6 +1514,18 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.equal(p9Res.type, "shard");
   assert.equal(p9Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-9/main/resources/algo-exams/sample.pdf");
 
+  const p10Res = resolveResourceUpstream("/resources/p10/algo-exams/sample.pdf");
+  assert.equal(p10Res.type, "shard");
+  assert.equal(p10Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-10/main/resources/algo-exams/sample.pdf");
+
+  const p11Res = resolveResourceUpstream("/resources/p11/os-exams/sample.pdf");
+  assert.equal(p11Res.type, "shard");
+  assert.equal(p11Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-11/main/resources/os-exams/sample.pdf");
+
+  const p12Res = resolveResourceUpstream("/resources/p12/web-dev-exams/sample.pdf");
+  assert.equal(p12Res.type, "shard");
+  assert.equal(p12Res.url, "https://raw.githubusercontent.com/abdullahkhalid0053/olirm-papers-12/main/resources/web-dev-exams/sample.pdf");
+
   const manRes = resolveResourceUpstream("/resources/manifest.json");
   assert.equal(manRes.type, "manifest");
   assert.equal(manRes.url, "https://raw.githubusercontent.com/abdullahkhalid0053/Olirm/main/docs/resources/manifest.json");
@@ -1567,7 +1579,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
     assert.ok(Array.isArray(folder.files), `Folder ${folder.id} must have files array`);
     for (const item of folder.files) {
       const cleaned = String(item.path || "").replace(/^\.\//, "");
-      if (/^resources\/p[2-9][0-9]*\//.test(cleaned)) {
+      if (/^resources\/p(?:[2-9]|[1-9][0-9]+)\//.test(cleaned)) {
         assert.ok(manifestPathRe.test(cleaned), `New shard manifest path violates SIGNED_URL_PATH_RE: ${cleaned}`);
       }
       assert.ok(!seenManifestPaths.has(cleaned), `Duplicate manifest path: ${cleaned}`);
@@ -1782,7 +1794,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   // Structural checks across voice-app.html, app.js, and sw.js
   const htmlSrc = fs.readFileSync(path.resolve("docs/voice-app.html"), "utf8");
   assert.ok(htmlSrc.includes('./app-boot.js?v=1'), "voice-app.html must load ./app-boot.js?v=1");
-  assert.ok(htmlSrc.includes('./app.js?v=63'), "voice-app.html must load ./app.js?v=63");
+  assert.ok(htmlSrc.includes('./app.js?v=64'), "voice-app.html must load ./app.js?v=64");
   assert.ok(!htmlSrc.includes('id="resOpenBadge"'), "voice-app.html must not include removed #resOpenBadge");
   assert.ok(htmlSrc.includes('id="resCampusHead"'), "voice-app.html must include #resCampusHead");
   const bookChipPos = htmlSrc.indexOf('data-res-type="book"');
@@ -1846,9 +1858,9 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   assert.ok(appSrc.includes("lastRenderedMascotKey"), "app.js must redraw mascot immediately on theme/mode change while drawer is open");
   assert.ok(appSrc.includes("lastRenderedAmbientTheme"), "app.js must redraw ambient canvas immediately on theme change while drawer is open");
   const swSrc = fs.readFileSync(path.resolve("docs/sw.js"), "utf8");
-  assert.ok(swSrc.includes('olirm-shell-v67'), "sw.js must bump CACHE_NAME to olirm-shell-v67");
+  assert.ok(swSrc.includes('olirm-shell-v68'), "sw.js must bump CACHE_NAME to olirm-shell-v68");
   assert.ok(swSrc.includes('./app-boot.js?v=1'), "sw.js must precache ./app-boot.js?v=1");
-  assert.ok(swSrc.includes('./app.js?v=63'), "sw.js must precache ./app.js?v=63");
+  assert.ok(swSrc.includes('./app.js?v=64'), "sw.js must precache ./app.js?v=64");
   assert.ok(swSrc.includes("isVersionedJs"), "sw.js must serve versioned JS cache-first");
   assert.ok(appSrc.includes("let resourcesLoadFailed = false;"), "app.js must track resourcesLoadFailed state");
   assert.ok(appSrc.includes("Could not load past papers right now."), "app.js must show retryable error text on manifest fetch failure");
@@ -1888,7 +1900,7 @@ assert.equal(sf1, 42); assert.equal(sf2, 42); assert.equal(sf3, 42);
   const sumCatCounts = Object.values(catCounts).reduce((a, b) => a + b, 0);
   assert.equal(sumCatCounts, totalManifestFiles, "manifest category counts must partition all entries exactly");
   assert.ok(totalManifestFiles > 0, "manifest.json must contain past paper entries");
-  assert.ok(catCounts.book > 0, "manifest.json must contain open-access book entries");
+  assert.ok(catCounts.book >= 35, `manifest.json must contain open-access book entries (>=35), got ${catCounts.book}`);
   const pfFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-exams");
   const pfLabFolder = (manifestData.folders || []).find((fl) => fl.id === "pf-lab-exams");
   assert.ok(pfFolder && pfFolder.name === "Programming Fundamentals", "pf-exams must be named Programming Fundamentals");
