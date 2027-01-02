@@ -1280,6 +1280,7 @@ class OlirmControlStage1Tests(unittest.TestCase):
             self.assertNotIn(secret_doc, log_blob)
 
     def test_29_open_allowed_app_requires_three_consecutive_trusted_foreground_polls(self) -> None:
+        import psutil  # noqa: F401 — cache before patching sys.platform on Linux CI
         from core.control.uia_backend import WindowsControlBackend
 
         backend = WindowsControlBackend()
@@ -1479,10 +1480,12 @@ class OlirmControlStage1Tests(unittest.TestCase):
                 6363: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
             }.get(pid, "")
 
+        fake_psutil = SimpleNamespace(Process=_fake_proc)
+
         # Case A: spoofed Notepad exe path -> MUST reject, never call AllowSetForegroundWindow or SetForegroundWindow
         with patch("core.control.uia_backend.sys.platform", "win32"), \
              patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
-             patch("psutil.Process", side_effect=_fake_proc), \
+             patch.dict(sys.modules, {"psutil": fake_psutil}), \
              patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
              patch.object(backend, "_window_title", return_value="Untitled - Notepad"):
             ok_spoof = backend._bring_trusted_window_to_foreground(2002, 5252, app_key="notepad")
@@ -1493,7 +1496,7 @@ class OlirmControlStage1Tests(unittest.TestCase):
         # Case B: blocked app (powershell) -> MUST reject
         with patch("core.control.uia_backend.sys.platform", "win32"), \
              patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
-             patch("psutil.Process", side_effect=_fake_proc), \
+             patch.dict(sys.modules, {"psutil": fake_psutil}), \
              patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
              patch.object(backend, "_window_title", return_value="Windows PowerShell"):
             ok_blk = backend._bring_trusted_window_to_foreground(3003, 6363, app_key="notepad")
@@ -1503,7 +1506,7 @@ class OlirmControlStage1Tests(unittest.TestCase):
         # Case C: verified Notepad -> AllowSetForegroundWindow(4242), NEVER -1
         with patch("core.control.uia_backend.sys.platform", "win32"), \
              patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
-             patch("psutil.Process", side_effect=_fake_proc), \
+             patch.dict(sys.modules, {"psutil": fake_psutil}), \
              patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
              patch.object(backend, "_window_title", return_value="Untitled - Notepad"):
             ok_real = backend._bring_trusted_window_to_foreground(1001, 4242, app_key="notepad")
