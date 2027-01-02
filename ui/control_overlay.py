@@ -145,6 +145,12 @@ class ControlOverlayCard(QWidget):
         self._timer.timeout.connect(self._refresh_window_affinity)
         self._timer.setSingleShot(True)
 
+        self._last_snap: ControlSnapshot | None = None
+        self._tick_anchor_mono: float = 0.0
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(1000)
+        self._tick_timer.timeout.connect(self._update_live_meta_label)
+
     def showEvent(self, event: object) -> None:
         super().showEvent(event)
         _exclude_from_capture(self)
@@ -186,7 +192,7 @@ class ControlOverlayCard(QWidget):
             "background: rgba(52,211,153,24); border: 1px solid rgba(52,211,153,80); "
             "border-radius: 8px; padding: 3px 7px;"
         )
-        self.meta_lbl = QLabel("0/12 • 0s/90s")
+        self.meta_lbl = QLabel("0/12 • 0s/90s • Gemini 0s")
         self.meta_lbl.setStyleSheet("color: #CBD5E1; font-family: 'Segoe UI'; font-size: 10px; font-weight: 600;")
         hdr.addWidget(self.badge)
         hdr.addWidget(self.mode_pill)
@@ -338,13 +344,31 @@ class ControlOverlayCard(QWidget):
         self.adjustSize()
 
     def _hide_all(self) -> None:
+        self._tick_timer.stop()
         self._highlight.hide()
         self.hide()
+
+    def _update_live_meta_label(self) -> None:
+        snap = self._last_snap
+        if snap is None:
+            return
+        import time as _time
+
+        extra = max(0.0, _time.monotonic() - self._tick_anchor_mono) if (self._running and self._tick_anchor_mono > 0) else 0.0
+        elapsed = snap.elapsed_seconds + extra
+        gem_wait = snap.gemini_wait_seconds + (extra if snap.state == ControlState.PLANNING else 0.0)
+        self.meta_lbl.setText(
+            f"{snap.step_count}/{snap.max_steps} • {int(elapsed)}s/{int(snap.timeout_seconds)}s • Gemini {int(round(gem_wait))}s"
+        )
 
     def emit_snapshot_threadsafe(self, snapshot: ControlSnapshot) -> None:
         self.snapshot_signal.emit(snapshot)
 
     def _apply_snapshot(self, snap: ControlSnapshot) -> None:
+        import time as _time
+
+        self._last_snap = snap
+        self._tick_anchor_mono = _time.monotonic()
         self._running = snap.state in {
             ControlState.OBSERVING,
             ControlState.PLANNING,
@@ -354,13 +378,18 @@ class ControlOverlayCard(QWidget):
             ControlState.VERIFYING,
             ControlState.PAUSED,
         }
+        if self._running:
+            if not self._tick_timer.isActive():
+                self._tick_timer.start()
+        else:
+            self._tick_timer.stop()
         self._paused = snap.state in {ControlState.PAUSED, ControlState.HANDOFF_USER}
         app_label = (snap.active_app_key or "Notepad / Calc / Paint").upper()
         self.badge.setText(f"OLIRM CONTROL • {app_label}")
         self.go_btn.setText("Redirect" if self._running else "Start")
         self.pause_btn.setText("Resume" if self._paused else "Pause")
         self.meta_lbl.setText(
-            f"{snap.step_count}/{snap.max_steps} • {int(snap.elapsed_seconds)}s/{int(snap.timeout_seconds)}s"
+            f"{snap.step_count}/{snap.max_steps} • {int(snap.elapsed_seconds)}s/{int(snap.timeout_seconds)}s • Gemini {int(round(snap.gemini_wait_seconds))}s"
         )
         if snap.observation_mode == "screenshot_fallback":
             self.mode_pill.setText("SCREENSHOT FALLBACK")

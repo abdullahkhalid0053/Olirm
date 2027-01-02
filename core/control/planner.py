@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -46,7 +47,7 @@ Strict Security Rules:
    - "finish" (params: {"summary": str})
 4. Never switch Notepad tabs, never open existing files, never type passwords/codes/card numbers, never run commands, and never save outside the dedicated workspace folder.
 5. App flows:
-   - Calculator: use "click_control" on digit/operator/Equals buttons, read active_text_preview (CalculatorResults), then "open_app" with {"app": "notepad"}, "type_text" the verified result, then "finish".
+   - Calculator: check RECENT_STEPS_COMPLETED so you never repeat already-clicked digits/operators. Click multi-digit numbers one digit at a time (e.g. for "12 + 30", click One, Two, Plus, Three, Zero, Equals), read active_text_preview (CalculatorResults / CalculatorExpression), then "open_app" with {"app": "notepad"}, "type_text" the verified result, then "finish".
    - Paint: use "click_control" on the requested tool button (e.g. Pencil, Brushes, Eraser), then "finish".
    - Notepad Save As: (1) "press_shortcut" {"keys": "ctrl+s"} (do NOT pass save_path on ctrl+s); (2) in notepad_save_dialog, "type_text" {"text": "<full validated workspace path>"} (never navigate folders or click unexpected buttons); (3) after typing succeeds, "press_shortcut" {"keys": "enter", "save_path": "<same full workspace path>"}; (4) "finish".
 6. Output ONLY a single raw JSON object (no markdown fences, no commentary):
@@ -143,6 +144,17 @@ def build_disclosure(
 _TRANSIENT_SERVER_RE = re.compile(r"(?i)\b(503|504|unavailable|deadline_exceeded|overloaded)\b")
 _QUOTA_ERR_RE = re.compile(r"(?i)\b(429|resource_exhausted|quota)\b")
 _TRANSIENT_RETRY_BACKOFFS = (2.0, 4.0, 8.0)
+_CONTROL_MAX_GEMINI_MODELS = 2  # primary + at most 1 backup Gemini model per step
+
+
+def _method_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    # Require an explicit named parameter so *args/**kwargs wrappers forwarding
+    # to older router signatures don't hit TypeError.
+    return kwarg in sig.parameters
 
 
 def _is_transient_gemini_server_error(exc: Exception) -> bool:
@@ -168,8 +180,10 @@ class ControlPlanner:
         step_no: int,
         max_steps: int,
         last_action_summary: str = "",
+        recent_steps: Iterable[str] = (),
         allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
         on_disclosure: Callable[[GeminiPayloadDisclosure], None] | None = None,
+        on_wait_status: Callable[[str], None] | None = None,
         deadline_monotonic: float | None = None,
         stop_event: threading.Event | None = None,
     ) -> tuple[StepProposal, GeminiPayloadDisclosure, list[str]]:
@@ -189,6 +203,8 @@ class ControlPlanner:
             on_disclosure(disclosure)
 
         redirects_block = "\n".join(f"- {r}" for r in user_redirects) if user_redirects else "(none)"
+        recent_list = [str(s).strip() for s in recent_steps if str(s).strip()][-10:]
+        recent_block = "\n".join(f"- {s}" for s in recent_list) if recent_list else "(none yet)"
         allowed_list = ", ".join(allowed_apps)
         user_msg = (
             f"TRUSTED_USER_GOAL:\n{user_goal.strip()}\n\n"
@@ -196,6 +212,7 @@ class ControlPlanner:
             f"APPROVED_APPS: {allowed_list}\n"
             f"SESSION_PROGRESS: step {step_no} of {max_steps}\n"
             f"DEDICATED_WORKSPACE_FOLDER_NAME: {save_dir_name}\n"
+            f"RECENT_STEPS_COMPLETED:\n{recent_block}\n"
             f"PREVIOUS_STEP_RESULT: {last_action_summary or '(none yet)'}\n\n"
             f"{wrapped_obs}\n\n"
             "Return ONLY the single JSON object for the next step."
@@ -218,20 +235,26 @@ class ControlPlanner:
             for net_attempt in range(len(_TRANSIENT_RETRY_BACKOFFS) + 1):
                 try:
                     if obs.observation_mode == "screenshot_fallback" and obs.screenshot_bytes:
-                        raw_text = await self.router.analyze_image_gemini_only(
-                            image_bytes=obs.screenshot_bytes,
-                            prompt=prompt_text,
-                            mime_type="image/png",
-                            system_prompt=_CONTROL_SYSTEM_PROMPT,
-                            response_mime_type="application/json",
-                        )
+                        img_kwargs: dict[str, Any] = {
+                            "image_bytes": obs.screenshot_bytes,
+                            "prompt": prompt_text,
+                            "mime_type": "image/png",
+                            "system_prompt": _CONTROL_SYSTEM_PROMPT,
+                            "response_mime_type": "application/json",
+                        }
+                        if _method_accepts_kwarg(self.router.analyze_image_gemini_only, "max_models"):
+                            img_kwargs["max_models"] = _CONTROL_MAX_GEMINI_MODELS
+                        raw_text = await self.router.analyze_image_gemini_only(**img_kwargs)
                     else:
-                        resp = await self.router.chat_turn_gemini_only(
-                            system_prompt=_CONTROL_SYSTEM_PROMPT,
-                            messages=[{"role": "user", "content": prompt_text}],
-                            tools=[],
-                            response_mime_type="application/json",
-                        )
+                        chat_kwargs: dict[str, Any] = {
+                            "system_prompt": _CONTROL_SYSTEM_PROMPT,
+                            "messages": [{"role": "user", "content": prompt_text}],
+                            "tools": [],
+                            "response_mime_type": "application/json",
+                        }
+                        if _method_accepts_kwarg(self.router.chat_turn_gemini_only, "max_models"):
+                            chat_kwargs["max_models"] = _CONTROL_MAX_GEMINI_MODELS
+                        resp = await self.router.chat_turn_gemini_only(**chat_kwargs)
                         raw_text = resp.text or ""
                     break
                 except Exception as exc:
@@ -244,6 +267,13 @@ class ControlPlanner:
                         remaining = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else None
                         if remaining is not None and remaining < (backoff + 5.0):
                             raise
+                        if on_wait_status is not None:
+                            try:
+                                on_wait_status(
+                                    f"Waiting on Gemini (503/504 retry {net_attempt + 1}/{len(_TRANSIENT_RETRY_BACKOFFS)})..."
+                                )
+                            except Exception:
+                                pass
                         logger.warning(
                             "Olirm Control transient Gemini 503/504 (step=%d attempt=%d/%d err=%s); retrying in %.0fs...",
                             step_no,

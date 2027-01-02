@@ -265,6 +265,7 @@ class ControlSnapshot:
     max_steps: int = 12
     elapsed_seconds: float = 0.0
     timeout_seconds: float = 90.0
+    gemini_wait_seconds: float = 0.0
     observation_mode: str = "uia"
     status_detail: str = "Ready"
     stop_reason: str = ""

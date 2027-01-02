@@ -459,6 +459,7 @@ class LLMRouter:
         tools: list[dict[str, Any]],
         on_text_chunk: Callable[[str], None] | None = None,
         response_mime_type: str | None = None,
+        max_models: int | None = None,
     ) -> LLMResponse:
         client = self._get_gemini_client()
         declarations = self.build_gemini_declarations(tools)
@@ -468,6 +469,8 @@ class LLMRouter:
 
         contents = self._to_gemini_contents(messages)
         candidates_models = self._candidate_gemini_models()
+        if max_models is not None:
+            candidates_models = candidates_models[: max(1, int(max_models))]
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         raw_content: Any = None
@@ -871,6 +874,7 @@ class LLMRouter:
         mime_type: str = "image/png",
         system_prompt: str = "",
         response_mime_type: str | None = None,
+        max_models: int | None = None,
     ) -> str:
         client = self._get_gemini_client()
         contents = [
@@ -886,6 +890,8 @@ class LLMRouter:
         ]
 
         candidates_models = self._candidate_gemini_models()
+        if max_models is not None:
+            candidates_models = candidates_models[: max(1, int(max_models))]
         last_exc: Exception | None = None
         for idx, candidate in enumerate(candidates_models):
             config_kwargs: dict[str, Any] = {"temperature": 0.2}
@@ -974,6 +980,7 @@ class LLMRouter:
         tools: list[dict[str, Any]],
         on_text_chunk: Callable[[str], None] | None = None,
         response_mime_type: str | None = None,
+        max_models: int | None = None,
     ) -> LLMResponse:
         """Execute a tool/chat turn strictly on Gemini — never falls back to other providers."""
         if not (self.settings.gemini_api_key or "").strip():
@@ -986,6 +993,7 @@ class LLMRouter:
             tools=tools,
             on_text_chunk=on_text_chunk,
             response_mime_type=response_mime_type,
+            max_models=max_models,
         )
 
     async def analyze_image_gemini_only(
@@ -995,6 +1003,7 @@ class LLMRouter:
         mime_type: str = "image/png",
         system_prompt: str = "",
         response_mime_type: str | None = None,
+        max_models: int | None = None,
     ) -> str:
         """Analyze a screen image strictly on Gemini — never falls back to other providers."""
         if not image_bytes:
@@ -1009,4 +1018,5 @@ class LLMRouter:
             mime_type=mime_type,
             system_prompt=system_prompt,
             response_mime_type=response_mime_type,
+            max_models=max_models,
         )
