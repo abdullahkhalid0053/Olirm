@@ -1337,6 +1337,7 @@ class OlirmControlStage1Tests(unittest.TestCase):
              patch("core.control.uia_backend.ctypes.windll", create=True), \
              patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock_b["t"]), \
              patch("core.control.uia_backend.time.sleep", side_effect=lambda s: clock_b.__setitem__("t", clock_b["t"] + float(s))), \
+             patch.object(backend, "list_allowlisted_windows", return_value=[]), \
              patch.object(backend, "get_foreground_info", side_effect=_get_fg_b), \
              patch.object(backend, "_window_title", side_effect=lambda h: "Calculator" if h == 9101 else ""):
             ok_b, _hb, _pb, _lb, err_b = backend.open_allowed_app("calculator")
