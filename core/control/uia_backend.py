@@ -388,6 +388,8 @@ while ($true) {
         $docPreview = ''
         $docIsBlank = $false
         $foundDoc = $false
+        $calcResults = ''
+        $calcExpr = ''
         if ($root -ne $null) {
             $wanted = @('Document','Edit','Button','CheckBox','RadioButton','ComboBox','ListItem','SplitButton','Text')
             $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -422,12 +424,18 @@ while ($true) {
                                 $docPreview = $rawDoc
                             }
                         }
-                    } elseif (-not $foundDoc -and $converted.automation_id -eq 'CalculatorResults') {
-                        $docPreview = $converted.name
+                    } elseif ($converted.automation_id -eq 'CalculatorResults') {
+                        $calcResults = [string]$converted.name
+                        $docPreview = $calcResults
                         $docIsBlank = ([string]::IsNullOrWhiteSpace($docPreview))
                         $foundDoc = $true
+                    } elseif ($converted.automation_id -eq 'CalculatorExpression') {
+                        $calcExpr = [string]$converted.name
                     }
                 } catch {}
+            }
+            if ($calcResults -and $calcExpr) {
+                $docPreview = "$calcResults | $calcExpr"
             }
         }
         Write-Reply ([PSCustomObject]@{
@@ -1294,6 +1302,8 @@ $docPreview = ''
 $docIsBlank = $false
 $foundDoc = $false
 
+$calcResults = ''
+$calcExpr = ''
 if ($root -ne $null) {
     $wanted = @('Document','Edit','Button','CheckBox','RadioButton','ComboBox','ListItem','SplitButton','Text')
     $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -1325,12 +1335,18 @@ if ($root -ne $null) {
                         $docPreview = $rawDoc
                     }
                 }
-            } elseif (-not $foundDoc -and $converted.automation_id -eq 'CalculatorResults') {
-                $docPreview = $converted.name
+            } elseif ($converted.automation_id -eq 'CalculatorResults') {
+                $calcResults = [string]$converted.name
+                $docPreview = $calcResults
                 $docIsBlank = ([string]::IsNullOrWhiteSpace($docPreview))
                 $foundDoc = $true
+            } elseif ($converted.automation_id -eq 'CalculatorExpression') {
+                $calcExpr = [string]$converted.name
             }
         } catch {}
+    }
+    if ($calcResults -and $calcExpr) {
+        $docPreview = "$calcResults | $calcExpr"
     }
 }
 
@@ -1542,7 +1558,9 @@ class WindowsControlBackend:
         return buf.value
 
     def list_allowlisted_windows(
-        self, allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS
+        self,
+        allowed_apps: Iterable[str] = DEFAULT_ALLOWED_APPS,
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
     ) -> list[dict[str, Any]]:
         """List visible windows strictly for approved allowlisted apps (never reveals blocked/foreign titles)."""
         if sys.platform != "win32":
@@ -1571,10 +1589,10 @@ class WindowsControlBackend:
             if is_blocked_app_or_window(process_name=proc, window_title=title, resolved_path=exe_path):
                 return True
             for key in norm_allowed:
-                spec = ALLOWED_APP_SPECS.get(key)
+                spec = ALLOWED_APP_SPECS.get(key) or (extra_app_specs.get(key) if extra_app_specs else None)
                 if not spec or proc not in spec.process_names:
                     continue
-                if not is_trusted_app_exe_path(key, exe_path):
+                if not is_trusted_app_exe_path(key, exe_path, extra_app_specs):
                     continue
                 if spec.title_keywords and not any(kw in title.lower() for kw in spec.title_keywords):
                     continue
@@ -1584,6 +1602,117 @@ class WindowsControlBackend:
 
         user32.EnumWindows(_cb, 0)
         return found
+
+    def _bring_trusted_window_to_foreground(
+        self,
+        hwnd: int,
+        pid: int,
+        *,
+        app_key: str,
+        extra_app_specs: dict[str, AllowedAppSpec] | None = None,
+    ) -> bool:
+        """Bring a verified allowlisted/session-approved window to foreground (never uses wildcard ASFW)."""
+        if sys.platform != "win32":
+            return False
+        target_hwnd = int(hwnd or 0)
+        target_pid = int(pid or 0)
+        if not target_hwnd or not target_pid:
+            return False
+        key = normalize_app_key(app_key)
+        spec = ALLOWED_APP_SPECS.get(key) or (extra_app_specs.get(key) if extra_app_specs else None)
+        if spec is None:
+            return False
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        import psutil
+
+        actual_pid_val = wintypes.DWORD()
+        target_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(target_hwnd), ctypes.byref(actual_pid_val)) or 0)
+        actual_pid = int(actual_pid_val.value or 0)
+        if not actual_pid or actual_pid != target_pid:
+            return False
+        try:
+            proc_name = str(psutil.Process(actual_pid).name() or "").lower()
+        except Exception:
+            return False
+        exe_path = _get_process_exe_path(actual_pid)
+        title = self._window_title(target_hwnd)
+        if (
+            proc_name not in spec.process_names
+            or not is_trusted_app_exe_path(key, exe_path, extra_app_specs)
+            or is_blocked_app_or_window(process_name=proc_name, window_title=title, resolved_path=exe_path)
+            or (spec.title_keywords and not any(kw in title.lower() for kw in spec.title_keywords))
+        ):
+            return False
+
+        try:
+            user32.AllowSetForegroundWindow(wintypes.DWORD(actual_pid))
+        except Exception:
+            pass
+        try:
+            if user32.IsIconic(ctypes.c_void_p(target_hwnd)):
+                user32.ShowWindow(ctypes.c_void_p(target_hwnd), 9)  # SW_RESTORE
+            user32.BringWindowToTop(ctypes.c_void_p(target_hwnd))
+            user32.SetForegroundWindow(ctypes.c_void_p(target_hwnd))
+        except Exception:
+            pass
+
+        cur_fg = int(user32.GetForegroundWindow() or 0)
+        if cur_fg == target_hwnd:
+            return True
+
+        # Only attach thread input if the CURRENT foreground window belongs to
+        # Olirm itself or a verified trusted allowlisted/session-approved app.
+        if cur_fg and target_tid:
+            cur_pid_val = wintypes.DWORD()
+            cur_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(cur_fg), ctypes.byref(cur_pid_val)) or 0)
+            cur_pid = int(cur_pid_val.value or 0)
+            trusted_holder = cur_pid == os.getpid()
+            if not trusted_holder and cur_pid:
+                try:
+                    cur_proc = str(psutil.Process(cur_pid).name() or "").lower()
+                except Exception:
+                    cur_proc = ""
+                cur_exe = _get_process_exe_path(cur_pid)
+                cur_title = self._window_title(cur_fg)
+                if cur_proc and not is_blocked_app_or_window(
+                    process_name=cur_proc, window_title=cur_title, resolved_path=cur_exe
+                ):
+                    all_specs: dict[str, AllowedAppSpec] = dict(ALLOWED_APP_SPECS)
+                    if extra_app_specs:
+                        all_specs.update(extra_app_specs)
+                    for ak, sp in all_specs.items():
+                        if cur_proc in sp.process_names and is_trusted_app_exe_path(ak, cur_exe, extra_app_specs):
+                            if not sp.title_keywords or any(kw in cur_title.lower() for kw in sp.title_keywords):
+                                trusted_holder = True
+                                break
+            if trusted_holder and cur_tid:
+                my_tid = int(kernel32.GetCurrentThreadId() or 0)
+                attached_cur = False
+                attached_tgt = False
+                try:
+                    if my_tid and cur_tid != my_tid:
+                        attached_cur = bool(user32.AttachThreadInput(wintypes.DWORD(my_tid), wintypes.DWORD(cur_tid), True))
+                    if my_tid and target_tid != my_tid and target_tid != cur_tid:
+                        attached_tgt = bool(user32.AttachThreadInput(wintypes.DWORD(my_tid), wintypes.DWORD(target_tid), True))
+                    user32.BringWindowToTop(ctypes.c_void_p(target_hwnd))
+                    user32.SetForegroundWindow(ctypes.c_void_p(target_hwnd))
+                except Exception:
+                    pass
+                finally:
+                    if attached_tgt:
+                        try:
+                            user32.AttachThreadInput(wintypes.DWORD(my_tid), wintypes.DWORD(target_tid), False)
+                        except Exception:
+                            pass
+                    if attached_cur:
+                        try:
+                            user32.AttachThreadInput(wintypes.DWORD(my_tid), wintypes.DWORD(cur_tid), False)
+                        except Exception:
+                            pass
+
+        return int(user32.GetForegroundWindow() or 0) == target_hwnd
 
     def _run_uia_ps(
         self,
@@ -1646,7 +1775,9 @@ class WindowsControlBackend:
         except OSError as exc:
             return (False, 0, 0, "", f"Could not launch {spec.display_name}: {type(exc).__name__}")
 
-        deadline = time.monotonic() + 8.0
+        start_ts = time.monotonic()
+        deadline = start_ts + 8.0
+        last_activate_ts = -1.0
         fg = ForegroundInfo(0, 0, "", "")
         stable_polls = 0
         last_fg_hwnd = 0
@@ -1681,6 +1812,14 @@ class WindowsControlBackend:
                 stable_polls = 0
                 last_fg_hwnd = 0
                 last_fg_pid = 0
+                now_ts = time.monotonic()
+                if (now_ts - start_ts) >= 0.5 and (last_activate_ts < 0.0 or (now_ts - last_activate_ts) >= 0.6):
+                    last_activate_ts = now_ts
+                    for w in self.list_allowlisted_windows((key,), extra_app_specs=extra_app_specs):
+                        if self._bring_trusted_window_to_foreground(
+                            w["hwnd"], w["pid"], app_key=key, extra_app_specs=extra_app_specs
+                        ):
+                            break
                 time.sleep(0.15)
         return (False, 0, 0, "", f"{spec.display_name} did not come to the foreground.")
 
@@ -1702,7 +1841,9 @@ class WindowsControlBackend:
         except OSError as exc:
             return (False, 0, 0, "", f"Could not launch Notepad: {type(exc).__name__}")
 
-        deadline = time.monotonic() + 5.0
+        start_ts = time.monotonic()
+        deadline = start_ts + 6.0
+        last_activate_ts = -1.0
         fg = ForegroundInfo(0, 0, "", "")
         while time.monotonic() < deadline:
             fg = self.get_foreground_info()
@@ -1713,6 +1854,12 @@ class WindowsControlBackend:
                 and is_trusted_app_exe_path("notepad", fg.exe_path)
             ):
                 break
+            now_ts = time.monotonic()
+            if (now_ts - start_ts) >= 0.45 and (last_activate_ts < 0.0 or (now_ts - last_activate_ts) >= 0.6):
+                last_activate_ts = now_ts
+                for w in self.list_allowlisted_windows(("notepad",)):
+                    if self._bring_trusted_window_to_foreground(w["hwnd"], w["pid"], app_key="notepad"):
+                        break
             time.sleep(0.15)
         if (
             fg.process_name.lower() not in {"notepad", "notepad.exe"}

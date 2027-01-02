@@ -1429,6 +1429,392 @@ class OlirmControlStage1Tests(unittest.TestCase):
         self.assertEqual(r_c.attempts, 1)
         self.assertEqual(sleeps_c, [])
 
+    def test_32_targeted_foreground_activation_verifies_exe_and_never_uses_wildcard(self) -> None:
+        from types import SimpleNamespace
+        from core.control.uia_backend import WindowsControlBackend
+
+        backend = WindowsControlBackend()
+        allow_calls: list[int] = []
+        set_fg_calls: list[int] = []
+        fg_state = {"hwnd": 9999}
+
+        def _fake_get_wt_pid(hwnd_ptr, pid_ref):
+            h = int(hwnd_ptr.value if hasattr(hwnd_ptr, "value") else hwnd_ptr or 0)
+            pid_map = {1001: 4242, 2002: 5252, 3003: 6363, 9999: 4242}
+            pid_ref._obj.value = pid_map.get(h, 0)
+            return 777 if h == 9999 else 888
+
+        def _fake_allow(pid_arg):
+            val = int(pid_arg.value if hasattr(pid_arg, "value") else pid_arg)
+            allow_calls.append(val)
+            return True
+
+        def _fake_set_fg(hwnd_ptr):
+            h = int(hwnd_ptr.value if hasattr(hwnd_ptr, "value") else hwnd_ptr or 0)
+            set_fg_calls.append(h)
+            fg_state["hwnd"] = h
+            return True
+
+        fake_user32 = SimpleNamespace(
+            GetWindowThreadProcessId=_fake_get_wt_pid,
+            AllowSetForegroundWindow=_fake_allow,
+            IsIconic=lambda _h: False,
+            ShowWindow=lambda _h, _c: True,
+            BringWindowToTop=lambda _h: True,
+            SetForegroundWindow=_fake_set_fg,
+            GetForegroundWindow=lambda: fg_state["hwnd"],
+            AttachThreadInput=lambda _a, _b, _f: True,
+        )
+        fake_kernel32 = SimpleNamespace(GetCurrentThreadId=lambda: 111)
+        fake_windll = SimpleNamespace(user32=fake_user32, kernel32=fake_kernel32)
+
+        def _fake_proc(pid: int):
+            names = {4242: "notepad.exe", 5252: "notepad.exe", 6363: "powershell.exe"}
+            return SimpleNamespace(name=lambda: names.get(pid, "unknown.exe"))
+
+        def _fake_exe(pid: int) -> str:
+            return {
+                4242: r"C:\Windows\System32\notepad.exe",
+                5252: r"C:\Temp\notepad.exe",  # spoofed!
+                6363: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            }.get(pid, "")
+
+        # Case A: spoofed Notepad exe path -> MUST reject, never call AllowSetForegroundWindow or SetForegroundWindow
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
+             patch("psutil.Process", side_effect=_fake_proc), \
+             patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
+             patch.object(backend, "_window_title", return_value="Untitled - Notepad"):
+            ok_spoof = backend._bring_trusted_window_to_foreground(2002, 5252, app_key="notepad")
+        self.assertFalse(ok_spoof)
+        self.assertEqual(allow_calls, [])
+        self.assertEqual(set_fg_calls, [])
+
+        # Case B: blocked app (powershell) -> MUST reject
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
+             patch("psutil.Process", side_effect=_fake_proc), \
+             patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
+             patch.object(backend, "_window_title", return_value="Windows PowerShell"):
+            ok_blk = backend._bring_trusted_window_to_foreground(3003, 6363, app_key="notepad")
+        self.assertFalse(ok_blk)
+        self.assertEqual(allow_calls, [])
+
+        # Case C: verified Notepad -> AllowSetForegroundWindow(4242), NEVER -1
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
+             patch("psutil.Process", side_effect=_fake_proc), \
+             patch("core.control.uia_backend._get_process_exe_path", side_effect=_fake_exe), \
+             patch.object(backend, "_window_title", return_value="Untitled - Notepad"):
+            ok_real = backend._bring_trusted_window_to_foreground(1001, 4242, app_key="notepad")
+        self.assertTrue(ok_real)
+        self.assertEqual(allow_calls, [4242])
+        self.assertNotIn(-1, allow_calls)
+        self.assertNotIn(0xFFFFFFFF, allow_calls)
+        self.assertEqual(set_fg_calls, [1001])
+
+        # Case D: open_fresh_blank_notepad_tab brings verified Notepad forward after waiting >= 0.45s
+        fg_np = ForegroundInfo(
+            hwnd=1001,
+            pid=4242,
+            process_name="Notepad.exe",
+            window_class="Notepad",
+            exe_path=r"C:\Windows\System32\notepad.exe",
+        )
+        fg_other = ForegroundInfo(
+            hwnd=8888,
+            pid=8888,
+            process_name="ApplicationFrameHost.exe",
+            window_class="ApplicationFrameWindow",
+            exe_path=r"C:\Windows\System32\ApplicationFrameHost.exe",
+        )
+        activated = {"done": False}
+        clock = {"t": 0.0}
+
+        def _dyn_fg():
+            return fg_np if activated["done"] else fg_other
+
+        def _fake_bring(hwnd, pid, *, app_key, extra_app_specs=None):
+            if app_key == "notepad" and hwnd == 1001 and pid == 4242:
+                activated["done"] = True
+                return True
+            return False
+
+        def _fake_obs(**_kw):
+            obs = _notepad_obs(hwnd=1001, pid=4242, title="Untitled - Notepad", active_tab="Untitled", doc_blank=True)
+            obs.process_exe_path = r"C:\Windows\System32\notepad.exe"
+            return obs
+
+        with patch("core.control.uia_backend.sys.platform", "win32"), \
+             patch("core.control.uia_backend.subprocess.Popen"), \
+             patch("core.control.uia_backend.ctypes.windll", fake_windll, create=True), \
+             patch("core.control.uia_backend.time.monotonic", side_effect=lambda: clock["t"]), \
+             patch("core.control.uia_backend.time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + float(s))), \
+             patch.object(backend, "get_foreground_info", side_effect=_dyn_fg), \
+             patch.object(backend, "list_allowlisted_windows", return_value=[{"app_key": "notepad", "hwnd": 1001, "pid": 4242, "display_name": "Notepad"}]), \
+             patch.object(backend, "_bring_trusted_window_to_foreground", side_effect=_fake_bring), \
+             patch.object(backend, "_window_title", return_value="Untitled - Notepad"), \
+             patch.object(backend, "observe_uia", side_effect=_fake_obs):
+            ok_tab, hwnd_t, pid_t, tab_t, err_t = backend.open_fresh_blank_notepad_tab()
+        self.assertTrue(ok_tab, f"Expected ok=True, got err={err_t!r}")
+        self.assertTrue(activated["done"])
+        self.assertEqual((hwnd_t, pid_t, tab_t), (1001, 4242, "Untitled"))
+
+        # Case E: failed switch restores previous _locked_pid so focus watchdog is never blinded
+        with tempfile.TemporaryDirectory() as td:
+            class _FailSwitchBackend(FakeBackend):
+                def open_allowed_app(self, app_key: str):
+                    if app_key == "notepad":
+                        return (False, 0, 0, "", "Notepad did not come to the foreground.")
+                    return super().open_allowed_app(app_key)
+
+            mgr = ControlSessionManager(
+                backend=_FailSwitchBackend(),
+                planner=ControlPlanner(FakeGeminiRouter([])),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l"),
+            )
+            mgr._locked_pid = 5151
+            ok_sw, _msg = mgr._open_and_lock_app("notepad")
+            self.assertFalse(ok_sw)
+            self.assertEqual(mgr._locked_pid, 5151)
+
+    def test_33_stops_after_two_consecutive_app_switch_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            class _NotepadAlwaysFails(FakeBackend):
+                def open_allowed_app(self, app_key: str):
+                    if app_key == "notepad":
+                        return (False, 0, 0, "", "Notepad did not come to the foreground.")
+                    return super().open_allowed_app(app_key)
+
+            router = FakeGeminiRouter(
+                [{"action": "open_app", "params": {"app": "notepad"}} for _ in range(5)]
+            )
+            mgr = ControlSessionManager(
+                backend=_NotepadAlwaysFails(),
+                planner=ControlPlanner(router),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=12),
+            )
+            mgr.start("Open Calculator then switch to Notepad", initial_app="calculator", blocking=True)
+            snap = mgr.snapshot()
+            self.assertEqual(snap.state, ControlState.STOPPED)
+            self.assertEqual(snap.stop_reason, "app_switch_failed")
+            self.assertEqual(snap.step_count, 2)
+            self.assertIn("Please click Notepad once", snap.status_detail)
+
+    def test_34_calculator_math_verification_stops_on_wrong_answer_and_passes_recent_steps(self) -> None:
+        from decimal import Decimal
+        from core.control.session import extract_goal_arithmetic, parse_calculator_display
+
+        # Pure helper checks
+        expr, val = extract_goal_arithmetic(
+            "Open Calculator, calculate 12 + 30, then open a new Notepad tab and type: Dummy result 12 + 30 = 42"
+        )
+        self.assertEqual(expr, "12 + 30")
+        self.assertEqual(val, Decimal("42"))
+        self.assertEqual(extract_goal_arithmetic("Calculate 7×6")[1], Decimal("42"))
+        self.assertEqual(extract_goal_arithmetic("Compute 8 x 5")[1], Decimal("40"))
+        self.assertEqual(extract_goal_arithmetic("Compute 10 ÷ 4")[1], Decimal("2.5"))
+        self.assertIsNone(extract_goal_arithmetic("Open Notepad on 2027-01-02 and type hello"))
+        self.assertEqual(parse_calculator_display("Display is 1,234.5 | Expression is 1000+234.5"), Decimal("1234.5"))
+        self.assertEqual(parse_calculator_display("Display is 23"), Decimal("23"))
+        self.assertIsNone(parse_calculator_display("Nothing here"))
+
+        # Wrong Calculator answer (23 instead of 42) -> stops immediately after Equals, NEVER opens Notepad
+        with tempfile.TemporaryDirectory() as td:
+            wrong_obs = _calc_obs(result_text="Display is 23")
+            backend_bad = FakeBackend(obs_queue=[wrong_obs, wrong_obs, wrong_obs])
+            router_bad = FakeGeminiRouter([
+                {"action": "click_control", "params": {"control_id": 4, "expected_name": "Equals"}},
+                {"action": "open_app", "params": {"app": "notepad"}},
+                {"action": "type_text", "params": {"text": "23"}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            mgr_bad = ControlSessionManager(
+                backend=backend_bad,
+                planner=ControlPlanner(router_bad),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=10),
+            )
+            mgr_bad.start("Open Calculator, calculate 12 + 30, then open Notepad and type result", initial_app="calculator", blocking=True)
+            snap_bad = mgr_bad.snapshot()
+            self.assertEqual(snap_bad.state, ControlState.STOPPED)
+            self.assertEqual(snap_bad.stop_reason, "calculator_result_mismatch")
+            self.assertIn("23", snap_bad.status_detail)
+            self.assertIn("42", snap_bad.status_detail)
+            self.assertEqual(backend_bad.opened_apps, ["calculator"])
+            self.assertEqual(backend_bad.typed, [])
+
+        # Right Calculator answer (42 == 42) -> proceeds to Notepad AND passes RECENT_STEPS_COMPLETED without raw doc leak
+        with tempfile.TemporaryDirectory() as td:
+            right_obs = _calc_obs(result_text="Display is 42")
+            np_obs = _notepad_obs(doc_preview="SENSITIVE_DOC_SECRET_999")
+            backend_ok = FakeBackend(obs_queue=[right_obs, right_obs, right_obs, np_obs])
+            router_ok = FakeGeminiRouter([
+                {"action": "click_control", "params": {"control_id": 4, "expected_name": "Equals"}},
+                {"action": "open_app", "params": {"app": "notepad"}},
+                {"action": "finish", "params": {"summary": "done"}},
+            ])
+            mgr_ok = ControlSessionManager(
+                backend=backend_ok,
+                planner=ControlPlanner(router_ok),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=10),
+            )
+            mgr_ok.start("Open Calculator, calculate 12 + 30, then open Notepad", initial_app="calculator", blocking=True)
+            self.assertEqual(mgr_ok.snapshot().state, ControlState.COMPLETED)
+            self.assertEqual(backend_ok.opened_apps, ["calculator", "notepad"])
+            self.assertGreaterEqual(len(router_ok.calls), 2)
+            step2_prompt = router_ok.calls[1][1]
+            self.assertIn("RECENT_STEPS_COMPLETED:", step2_prompt)
+            self.assertIn("Clicked 'Equals' (Button) successfully.", step2_prompt)
+            # Check step 3 prompt (after notepad obs) doesn't leak raw doc inside RECENT_STEPS_COMPLETED
+            step3_prompt = router_ok.calls[2][1]
+            recent_section = step3_prompt.split("RECENT_STEPS_COMPLETED:", 1)[1].split("PREVIOUS_STEP_RESULT:", 1)[0]
+            self.assertNotIn("SENSITIVE_DOC_SECRET_999", recent_section)
+
+    def test_35_gemini_wait_time_tracked_in_snapshot_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wait_msgs: list[str] = []
+
+            class _SlowRouter(FakeGeminiRouter):
+                async def chat_turn_gemini_only(self, *args, **kwargs):
+                    await asyncio.sleep(0.06)
+                    return await super().chat_turn_gemini_only(*args, **kwargs)
+
+            planner = ControlPlanner(_SlowRouter([{"action": "finish", "params": {"summary": "done"}}]))
+            mgr = ControlSessionManager(
+                backend=FakeBackend(),
+                planner=planner,
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=4),
+            )
+            self.assertEqual(mgr.config.timeout_seconds, 90.0)
+            mgr.start("Type hi", blocking=True)
+            snap = mgr.snapshot()
+            self.assertEqual(snap.state, ControlState.COMPLETED)
+            self.assertGreaterEqual(snap.gemini_wait_seconds, 0.04)
+            self.assertEqual(snap.timeout_seconds, 90.0)
+
+            # Verify overlay source shows Gemini wait time
+            overlay_src = (ROOT / "ui" / "control_overlay.py").read_text(encoding="utf-8")
+            self.assertIn("Gemini {int(", overlay_src)
+
+            # Verify on_wait_status fires on 503 retry
+            class _One503Router(FakeGeminiRouter):
+                def __init__(self) -> None:
+                    super().__init__([{"action": "finish", "params": {"summary": "ok"}}])
+                    self.n = 0
+
+                async def chat_turn_gemini_only(self, *args, **kwargs):
+                    self.n += 1
+                    if self.n == 1:
+                        raise RuntimeError("503 UNAVAILABLE: busy")
+                    return await super().chat_turn_gemini_only(*args, **kwargs)
+
+            with patch("core.control.planner.asyncio.sleep", return_value=None):
+                asyncio.run(
+                    ControlPlanner(_One503Router()).plan_next_step(
+                        user_goal="Test",
+                        user_redirects=[],
+                        obs=_notepad_obs(),
+                        save_dir_name="ws",
+                        step_no=1,
+                        max_steps=4,
+                        on_wait_status=wait_msgs.append,
+                    )
+                )
+            self.assertTrue(any("Waiting on Gemini" in m and "1/3" in m for m in wait_msgs), f"Got {wait_msgs}")
+
+    def test_36_control_caps_gemini_models_to_two_and_stops_cleanly_when_busy(self) -> None:
+        from types import SimpleNamespace
+        from core.llm_router import LLMRouter
+
+        # 1) LLMRouter caps candidates strictly to max_models=2 (primary + 1 backup)
+        settings = NuvosSettings(
+            gemini_api_key="dummy-key-for-unit-test",
+            gemini_model="gemini-3.5-flash-lite",
+            gemini_fallback_models=(
+                "gemini-3.6-flash",
+                "gemini-3.8-flash",
+                "gemini-3.7-flash",
+                "gemini-3.1-flash-lite",
+            ),
+        )
+        router = LLMRouter(settings)
+        tried_chat: list[str] = []
+        tried_img: list[str] = []
+
+        async def _fail_chat(*, model, contents, config):
+            tried_chat.append(model)
+            raise RuntimeError("503 UNAVAILABLE: overloaded")
+
+        async def _fail_img(*, model, contents, config):
+            tried_img.append(model)
+            raise RuntimeError("504 DEADLINE_EXCEEDED: timeout")
+
+        router._gemini_client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=_fail_chat)))
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            asyncio.run(
+                router.chat_turn_gemini_only(
+                    system_prompt="sys",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[],
+                    max_models=2,
+                )
+            )
+        self.assertEqual(tried_chat, ["gemini-3.5-flash-lite", "gemini-3.6-flash"])
+
+        router._model_cooldown_until.clear()
+        router._gemini_client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=_fail_img)))
+        with self.assertRaisesRegex(RuntimeError, "504"):
+            asyncio.run(
+                router.analyze_image_gemini_only(
+                    image_bytes=_FAKE_PNG,
+                    prompt="hi",
+                    max_models=2,
+                )
+            )
+        self.assertEqual(tried_img, ["gemini-3.5-flash-lite", "gemini-3.6-flash"])
+
+        # 2) ControlPlanner forwards max_models=2 to routers that accept it
+        seen_max_models: list[int | None] = []
+
+        class _KwargCapturingRouter(FakeGeminiRouter):
+            async def chat_turn_gemini_only(
+                self, system_prompt, messages, tools, on_text_chunk=None, response_mime_type=None, max_models=None
+            ):
+                seen_max_models.append(max_models)
+                return await super().chat_turn_gemini_only(
+                    system_prompt, messages, tools, on_text_chunk=on_text_chunk, response_mime_type=response_mime_type
+                )
+
+        asyncio.run(
+            ControlPlanner(_KwargCapturingRouter([{"action": "finish", "params": {"summary": "ok"}}])).plan_next_step(
+                user_goal="Test",
+                user_redirects=[],
+                obs=_notepad_obs(),
+                save_dir_name="ws",
+                step_no=1,
+                max_steps=4,
+            )
+        )
+        self.assertEqual(seen_max_models, [2])
+
+        # 3) ControlSessionManager stops cleanly with gemini_busy on persistent 503/504
+        with tempfile.TemporaryDirectory() as td:
+            class _AlwaysBusyRouter(FakeGeminiRouter):
+                async def chat_turn_gemini_only(self, *args, **kwargs):
+                    raise RuntimeError("503 UNAVAILABLE: overloaded")
+
+            mgr = ControlSessionManager(
+                backend=FakeBackend(),
+                planner=ControlPlanner(_AlwaysBusyRouter([])),
+                config=ControlConfig(save_dir=Path(td) / "s", logs_dir=Path(td) / "l", max_steps=4),
+            )
+            with patch("core.control.planner.asyncio.sleep", return_value=None):
+                mgr.start("Type hi", blocking=True)
+            snap = mgr.snapshot()
+            self.assertEqual(snap.state, ControlState.STOPPED)
+            self.assertEqual(snap.stop_reason, "gemini_busy")
+            self.assertEqual(snap.status_detail, "Gemini is busy, please try again in a minute.")
+
 
 if __name__ == "__main__":
     unittest.main()

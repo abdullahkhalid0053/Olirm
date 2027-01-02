@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+from decimal import Decimal, InvalidOperation
 import logging
 from pathlib import Path, PureWindowsPath
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import uuid
 
 from core.control.action_log import ControlActionLog
@@ -26,7 +28,7 @@ from core.control.models import (
     StepRecord,
     WindowContextKind,
 )
-from core.control.planner import ControlPlanner
+from core.control.planner import ControlPlanner, _is_transient_gemini_server_error
 from core.control.policy import (
     ControlPolicy,
     is_blocked_app_or_window,
@@ -38,6 +40,106 @@ from core.control.policy import (
 from core.control.uia_backend import ControlBackend, WindowsControlBackend, normalize_line_endings
 
 logger = logging.getLogger("nuvos.control.session")
+
+_ARITH_EXPR_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"(\d+(?:\.\d+)?(?:\s*(?:[+\-*/×÷]|\s[xX]\s)\s*\d+(?:\.\d+)?)+)"
+    r"(?![A-Za-z0-9_.])"
+)
+_CALC_DISPLAY_RE = re.compile(r"(?i)display\s+is\s+([−\-]?\s*[\d,]+(?:\.\d+)?)")
+_CALC_NUM_ONLY_RE = re.compile(r"^\s*([−\-]?[\d,]+(?:\.\d+)?)\s*$")
+_ARITH_TOLERANCE = Decimal("1e-6")
+
+
+def _eval_arithmetic_ast(node: ast.AST) -> Decimal | None:
+    if isinstance(node, ast.Expression):
+        return _eval_arithmetic_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return Decimal(str(node.value))
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_arithmetic_ast(node.operand)
+        if val is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return val
+        if isinstance(node.op, ast.USub):
+            return -val
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_arithmetic_ast(node.left)
+        right = _eval_arithmetic_ast(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                return None
+            return left / right
+        return None
+    return None
+
+
+def extract_goal_arithmetic(goal: str, redirects: Iterable[str] = ()) -> tuple[str, Decimal] | None:
+    """Extract and safely evaluate a simple arithmetic expression from trusted user goal/redirects."""
+    # Prefer the latest redirect if it introduces an arithmetic expression.
+    sources = list(reversed([str(r) for r in redirects if r])) + [str(goal or "")]
+    for src in sources:
+        # Ignore anything after '=' inside phrases like "12 + 30 = 42" when extracting the expression.
+        # Match regex only on the expression part (regex stops before '=' automatically).
+        for m in _ARITH_EXPR_RE.finditer(src):
+            raw = m.group(1).strip()
+            # Reject date-like patterns such as 2027-01-02 (two hyphens with 4-digit year).
+            if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", raw):
+                continue
+            normalized = (
+                raw.replace("×", "*")
+                .replace("÷", "/")
+                .replace("−", "-")
+            )
+            normalized = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", " * ", normalized)
+            normalized = re.sub(r"\s+", " ", normalized).strip()
+            try:
+                tree = ast.parse(normalized, mode="eval")
+            except SyntaxError:
+                continue
+            val = _eval_arithmetic_ast(tree)
+            if val is not None:
+                return (re.sub(r"\s+", " ", raw).strip(), val)
+    return None
+
+
+def parse_calculator_display(preview: str) -> Decimal | None:
+    """Parse numeric result strictly from Calculator's 'Display is ...' preview (ignores '| Expression is ...')."""
+    head = str(preview or "").split("|", 1)[0].strip()
+    if not head:
+        return None
+    m = _CALC_DISPLAY_RE.search(head)
+    raw_num = m.group(1) if m else ""
+    if not raw_num:
+        m2 = _CALC_NUM_ONLY_RE.match(head)
+        raw_num = m2.group(1) if m2 else ""
+    if not raw_num:
+        return None
+    cleaned = raw_num.replace("−", "-").replace(",", "").replace(" ", "").strip()
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def _decimals_match(actual: Decimal, expected: Decimal) -> bool:
+    return abs(actual - expected) <= _ARITH_TOLERANCE
+
+
+def _fmt_decimal(d: Decimal) -> str:
+    norm = d.normalize()
+    text = format(norm, "f")
+    return "0" if text in {"-0", "-0.0"} else text
 
 
 class ControlSessionManager:
@@ -89,6 +191,9 @@ class ControlSessionManager:
         self._allowed_unsaved_labels: set[str] = set()
         self._last_shortcut = ""
         self._verified_save_path: Path | None = None
+        self._consecutive_switch_failures: dict[str, int] = {}
+        self._gemini_wait_seconds: float = 0.0
+        self._planning_started_monotonic: float = 0.0
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -154,6 +259,11 @@ class ControlSessionManager:
                 if self._started_monotonic > 0
                 else 0.0
             )
+            gemini_wait = self._gemini_wait_seconds + (
+                max(0.0, time.monotonic() - self._planning_started_monotonic)
+                if self._planning_started_monotonic > 0
+                else 0.0
+            )
             entries = tuple(self._action_log.entries()) if self._action_log is not None else ()
             return ControlSnapshot(
                 state=self._state,
@@ -166,6 +276,7 @@ class ControlSessionManager:
                 max_steps=self.config.max_steps,
                 elapsed_seconds=elapsed,
                 timeout_seconds=self.config.timeout_seconds,
+                gemini_wait_seconds=gemini_wait,
                 observation_mode=self._observation_mode,
                 status_detail=self._status_detail,
                 stop_reason=self._stop_reason,
@@ -301,6 +412,9 @@ class ControlSessionManager:
             self._allowed_unsaved_labels = set()
             self._last_shortcut = ""
             self._verified_save_path = None
+            self._consecutive_switch_failures.clear()
+            self._gemini_wait_seconds = 0.0
+            self._planning_started_monotonic = 0.0
             self._state = ControlState.OBSERVING
 
         self._action_log.append(
@@ -354,6 +468,10 @@ class ControlSessionManager:
                 self._highlight_label = ""
             # Session-approved unlisted apps ALWAYS expire immediately when the session stops.
             self._session_approved_apps.clear()
+            self._consecutive_switch_failures.clear()
+            if self._planning_started_monotonic > 0:
+                self._gemini_wait_seconds += max(0.0, time.monotonic() - self._planning_started_monotonic)
+                self._planning_started_monotonic = 0.0
         if was_running and self._action_log is not None:
             self._action_log.append(
                 step_no=self._step_count,
@@ -393,6 +511,7 @@ class ControlSessionManager:
             self._pending_confirm_action = ""
             self._handoff_reason = ""
             self._verified_save_path = None
+            self._consecutive_switch_failures.clear()
         self._redirect_event.set()
         self._pause_event.clear()
         self._confirm_value = False
@@ -551,6 +670,15 @@ class ControlSessionManager:
             loop.run_until_complete(self._session_loop())
         except Exception as exc:
             if not self._stop_event.is_set():
+                if _is_transient_gemini_server_error(exc):
+                    logger.warning("Olirm Control stopped cleanly: Gemini busy (%s)", type(exc).__name__)
+                    self.stop(reason="gemini_busy")
+                    self._set_state(
+                        ControlState.STOPPED,
+                        "Gemini is busy, please try again in a minute.",
+                        clear_highlight=True,
+                    )
+                    return
                 logger.warning("Olirm Control session error (%s)", type(exc).__name__)
                 if self._action_log is not None:
                     self._action_log.append(
@@ -578,8 +706,10 @@ class ControlSessionManager:
         """Open/focus an allowlisted app (or current-session approved app) and update lock state atomically."""
         if app_key not in self._effective_allowed_apps():
             return (False, f"'{app_key}' is not in the approved apps list.")
-        # Temporarily clear locked_pid so watchdog does not kill us during an approved switch
+        # Temporarily clear locked_pid so watchdog does not kill us during an approved switch;
+        # restore prev_pid if the switch fails so a failed switch never blinds the watchdog.
         with self._lock:
+            prev_pid = self._locked_pid
             self._locked_pid = None
         if app_key in self._session_approved_apps:
             ok, hwnd, pid, label, err = self.backend.open_allowed_app(
@@ -588,8 +718,11 @@ class ControlSessionManager:
         else:
             ok, hwnd, pid, label, err = self.backend.open_allowed_app(app_key)
         if not ok or not pid or not hwnd:
+            with self._lock:
+                self._locked_pid = prev_pid
             return (False, err or f"Unable to open {app_key}.")
         with self._lock:
+            self._consecutive_switch_failures.pop(app_key, None)
             self._active_app_key = app_key
             self._locked_hwnd = hwnd
             self._locked_pid = pid
@@ -750,22 +883,40 @@ class ControlSessionManager:
             with self._lock:
                 goal_copy = self._goal
                 redirects_copy = list(self._redirects)
+                recent_steps_copy = [
+                    f"[{s.step_no}] {s.label}"
+                    for s in self._steps[-10:]
+                    if s.label
+                ]
+
+            def _on_gemini_wait(msg: str) -> None:
+                self._set_state(ControlState.PLANNING, msg)
 
             t0 = time.monotonic()
+            with self._lock:
+                self._planning_started_monotonic = t0
             deadline_mono = (self._started_monotonic + self.config.timeout_seconds) if self._started_monotonic else None
-            proposal, disclosure, inj_warnings = await self.planner.plan_next_step(
-                user_goal=goal_copy,
-                user_redirects=redirects_copy,
-                obs=obs,
-                save_dir_name=save_dir_name,
-                step_no=step_no,
-                max_steps=self.config.max_steps,
-                last_action_summary=last_summary,
-                allowed_apps=self.config.allowed_apps,
-                on_disclosure=self._on_disclosure,
-                deadline_monotonic=deadline_mono,
-                stop_event=self._stop_event,
-            )
+            try:
+                proposal, disclosure, inj_warnings = await self.planner.plan_next_step(
+                    user_goal=goal_copy,
+                    user_redirects=redirects_copy,
+                    obs=obs,
+                    save_dir_name=save_dir_name,
+                    step_no=step_no,
+                    max_steps=self.config.max_steps,
+                    last_action_summary=last_summary,
+                    recent_steps=recent_steps_copy,
+                    allowed_apps=self.config.allowed_apps,
+                    on_disclosure=self._on_disclosure,
+                    on_wait_status=_on_gemini_wait,
+                    deadline_monotonic=deadline_mono,
+                    stop_event=self._stop_event,
+                )
+            finally:
+                with self._lock:
+                    if self._planning_started_monotonic > 0:
+                        self._gemini_wait_seconds += max(0.0, time.monotonic() - self._planning_started_monotonic)
+                        self._planning_started_monotonic = 0.0
             plan_ms = int((time.monotonic() - t0) * 1000)
 
             if self._stop_event.is_set():
@@ -983,6 +1134,26 @@ class ControlSessionManager:
             )
             last_summary = exec_summary
 
+            if not ok_exec and extra_log.get("error_code") == "calculator_result_mismatch":
+                self.stop(reason="calculator_result_mismatch")
+                self._set_state(ControlState.STOPPED, exec_summary, clear_highlight=True)
+                return
+
+            if not ok_exec and action_enum in {AllowedAction.OPEN_APP, AllowedAction.FOCUS_APP} and extra_log.get("error_code") == "app_switch_failed":
+                target_key = normalize_app_key(str(proposal.params.get("app") or ""))
+                fail_count = self._consecutive_switch_failures.get(target_key, 0) + 1
+                self._consecutive_switch_failures[target_key] = fail_count
+                if fail_count >= 2:
+                    spec = ALLOWED_APP_SPECS.get(target_key) or self._session_approved_apps.get(target_key)
+                    display_name = spec.display_name if spec else (target_key.title() or "The app")
+                    self.stop(reason="app_switch_failed")
+                    self._set_state(
+                        ControlState.STOPPED,
+                        f"{display_name} did not come to the foreground after 2 tries. Please click {display_name} once, then press Start to retry.",
+                        clear_highlight=True,
+                    )
+                    return
+
             if not ok_exec and exec_summary in {"focus_lost", "tab_changed", "type_verification_failed"}:
                 if exec_summary == "type_verification_failed":
                     self.stop(reason="type_verification_failed")
@@ -1016,6 +1187,19 @@ class ControlSessionManager:
 
         if action in {AllowedAction.OPEN_APP, AllowedAction.FOCUS_APP}:
             target_key = normalize_app_key(str(proposal.params.get("app") or ""))
+            # Guard against carrying a wrong Calculator answer into another app.
+            if self._active_app_key == "calculator" and target_key != "calculator":
+                arith = extract_goal_arithmetic(self._goal, self._redirects)
+                if arith is not None:
+                    expr_str, expected_val = arith
+                    actual_val = parse_calculator_display(obs.document_text_preview)
+                    if actual_val is not None and not _decimals_match(actual_val, expected_val):
+                        extra["error_code"] = "calculator_result_mismatch"
+                        return (
+                            False,
+                            f"Stopped: Calculator showed {_fmt_decimal(actual_val)}, expected {_fmt_decimal(expected_val)} for {expr_str}. Refusing to type a wrong answer.",
+                            extra,
+                        )
             self._set_state(ControlState.ACTING, f"Step {step_no}: Switching to {target_key}")
             ok, msg = self._open_and_lock_app(target_key)
             if not ok:
@@ -1092,6 +1276,32 @@ class ControlSessionManager:
                 return (True, sv_msg, extra)
             if ok:
                 if cid is not None:
+                    ctrl_name_low = str(ctrl.name or "").strip().lower()
+                    ctrl_aid_low = str(ctrl.automation_id or "").strip().lower()
+                    is_calc_equals = self._active_app_key == "calculator" and (
+                        ctrl_name_low in {"equals", "="} or ctrl_aid_low == "equalbutton"
+                    )
+                    if is_calc_equals:
+                        arith = extract_goal_arithmetic(self._goal, self._redirects)
+                        if arith is not None:
+                            expr_str, expected_val = arith
+                            self._stop_event.wait(0.15)
+                            post_obs = self.backend.observe_uia(
+                                locked_pid=self._locked_pid,
+                                locked_hwnd=self._locked_hwnd,
+                                locked_tab_name="",
+                                allowed_saved_basenames=(),
+                                active_app_key="calculator",
+                                allowed_apps=self._effective_allowed_apps(),
+                            )
+                            actual_val = parse_calculator_display(post_obs.document_text_preview)
+                            if actual_val is None or not _decimals_match(actual_val, expected_val):
+                                shown = _fmt_decimal(actual_val) if actual_val is not None else "unreadable"
+                                return (
+                                    False,
+                                    f"Stopped: Calculator showed {shown}, expected {_fmt_decimal(expected_val)} for {expr_str}. Refusing to type a wrong answer.",
+                                    {"error_code": "calculator_result_mismatch"},
+                                )
                     safe_name = re.sub(r"[\x00-\x1f\x7f]+", " ", str(ctrl.name or "")).strip()[:48]
                     safe_type = re.sub(r"[\x00-\x1f\x7f]+", " ", str(ctrl.control_type or "Control")).strip()[:32]
                     label = (
