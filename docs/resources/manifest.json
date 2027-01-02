@@ -2679,6 +2679,26 @@
           "campuses": [
             "lahore"
           ]
+        },
+        {
+          "title": "PF Final Objective Solution (Fall 2026)",
+          "file": "PF_Final_Objective_Solution_Fall_2026_CFD.pdf",
+          "path": "./resources/p12/pf-exams/PF_Final_Objective_Solution_Fall_2026_CFD.pdf",
+          "size_kb": 230,
+          "category": "solution",
+          "campuses": [
+            "chiniot-faisalabad"
+          ]
+        },
+        {
+          "title": "PF Final Subjective Solution (Fall 2026)",
+          "file": "PF_Final_Subjective_Solution_Fall_2026_CFD.pdf",
+          "path": "./resources/p12/pf-exams/PF_Final_Subjective_Solution_Fall_2026_CFD.pdf",
+          "size_kb": 547,
+          "category": "solution",
+          "campuses": [
+            "chiniot-faisalabad"
+          ]
         }
       ]
     },
@@ -23168,6 +23188,76 @@
           "category": "mid",
           "campuses": [
             "karachi"
+          ]
+        },
+        {
+          "title": "ICT Final Fall 2019 (CL117)",
+          "file": "ICT_Final_Fall_2019_CL117.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Fall_2019_CL117.pdf",
+          "size_kb": 244,
+          "category": "final",
+          "campuses": [
+            "lahore"
+          ]
+        },
+        {
+          "title": "ICT Final Term Fall 2023 (CL1001)",
+          "file": "ICT_Final_Term_Fall_2023_CL1001_CFD.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Term_Fall_2023_CL1001_CFD.pdf",
+          "size_kb": 1254,
+          "category": "final",
+          "campuses": [
+            "chiniot-faisalabad"
+          ]
+        },
+        {
+          "title": "ICT Final Fall 2019 Solution (CL117)",
+          "file": "ICT_Final_Fall_2019_CL117_Solution.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Fall_2019_CL117_Solution.pdf",
+          "size_kb": 303,
+          "category": "solution",
+          "campuses": [
+            "lahore"
+          ]
+        },
+        {
+          "title": "ICT Final Objective MCQs Solution (45 Marks)",
+          "file": "ICT_Final_Objective_MCQs_Solution.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Objective_MCQs_Solution.pdf",
+          "size_kb": 90,
+          "category": "solution",
+          "campuses": [
+            "chiniot-faisalabad",
+            "islamabad",
+            "karachi",
+            "lahore",
+            "peshawar",
+            "multan"
+          ]
+        },
+        {
+          "title": "ICT Final Subjective Solution (12 Pages)",
+          "file": "ICT_Final_Subjective_Solution.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Subjective_Solution.pdf",
+          "size_kb": 770,
+          "category": "solution",
+          "campuses": [
+            "chiniot-faisalabad",
+            "islamabad",
+            "karachi",
+            "lahore",
+            "peshawar",
+            "multan"
+          ]
+        },
+        {
+          "title": "ICT Final Objective Part 1 Fall 2019 (Alternate)",
+          "file": "ICT_Final_Objective_Part1_Fall_2019_Alt.pdf",
+          "path": "./resources/p12/ict-exams/ICT_Final_Objective_Part1_Fall_2019_Alt.pdf",
+          "size_kb": 84,
+          "category": "final",
+          "campuses": [
+            "lahore"
           ]
         }
       ]
